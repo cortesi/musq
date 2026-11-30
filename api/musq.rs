@@ -1266,33 +1266,37 @@ impl DatabaseOptions {
 ///
 /// Multiple providers or subsystems opening the same canonical path receive
 /// clones of one [`Database`] instance (sharing one read pool and one
-/// serialized FIFO writer). If the file on disk is deleted or replaced, or if
-/// the cached pool is closed, the stale entry is evicted and a fresh handle is
-/// opened.
+/// serialized FIFO writer) while any clone of it lives. The registry keeps no
+/// database open: the drop of the last clone closes the database, its
+/// connections, and its writer thread, and the next open opens it again. If
+/// the file on disk is deleted or replaced, or if the shared pool is closed,
+/// the next open replaces the entry with a fresh handle.
 #[derive(Clone, Debug, Default)]
 pub struct DatabaseRegistry {/* private fields */}
 
 impl DatabaseRegistry {
-    /// Return `true` when no writable database entries are cached.
+    /// Return `true` when no clone keeps a registered database open.
     pub async fn is_empty(&self) -> bool;
 
-    /// Return the number of currently cached writable database entries.
+    /// Return the number of registered databases that a clone keeps open.
     pub async fn len(&self) -> usize;
 
     /// Construct an empty [`DatabaseRegistry`].
     #[must_use]
     pub fn new() -> Self;
 
-    /// Return a shared writable [`Database`] for `canonical`, opening it with
-    /// `options` on first use or reopening it if the file was deleted/replaced
-    /// or its pool was closed.
+    /// Return a shared writable [`Database`] for `canonical`: the live database
+    /// of the path, or a database opened with `options` when none lives, or
+    /// when the file was deleted/replaced or the pool of the live one was
+    /// closed.
     pub async fn open_writable(
         &self,
         canonical: &Path,
         options: DatabaseOptions,
     ) -> crate::Result<Database>;
 
-    /// Remove and return any cached [`Database`] registered for `canonical`.
+    /// Remove `canonical` from the registry, and return its database if a clone
+    /// of it lives.
     pub async fn remove(&self, canonical: &Path) -> Option<Database>;
 }
 

@@ -658,6 +658,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn database_registry_lets_the_last_clone_close_its_database() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let registry = DatabaseRegistry::new();
+        let paths = [dir.path().join("a.db"), dir.path().join("b.db")];
+        for path in &paths {
+            let db = registry.open_writable(path, DatabaseOptions::new()).await?;
+            db.write(async |tx| {
+                query("CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY)")
+                    .execute(&**tx)
+                    .await?;
+                Ok::<_, Error>(())
+            })
+            .await?;
+        }
+        // Each database dropped its last clone, so the registry holds none
+        // open.
+        assert!(registry.is_empty().await);
+        assert!(registry.remove(&paths[0]).await.is_none());
+
+        let reopened = registry
+            .open_writable(&paths[1], DatabaseOptions::new())
+            .await?;
+        assert_eq!(registry.len().await, 1);
+        let notes: i64 = query_scalar(
+            "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name = 'notes'",
+        )
+        .fetch_one(reopened.pool())
+        .await?;
+        assert_eq!(notes, 1);
+        drop(reopened);
+        assert!(registry.is_empty().await);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn open_already_initialized_database_does_not_block_on_active_writer()
     -> anyhow::Result<()> {
         let dir = tempdir()?;

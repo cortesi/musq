@@ -6,12 +6,13 @@ use std::{
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Weak},
 };
 
 use tokio::sync::Mutex;
 
-use crate::{Database, DatabaseOptions, Result};
+use super::{Database, DatabaseInner};
+use crate::{DatabaseOptions, Result};
 
 /// On-disk identity of a database file so deleted-and-recreated paths do not
 /// reuse a stale [`Database`] handle.
@@ -51,11 +52,12 @@ fn file_identity(path: &Path) -> Option<FileIdentity> {
     }
 }
 
-/// Cached writable [`Database`] entry in [`DatabaseRegistry`].
+/// Writable [`Database`] entry in [`DatabaseRegistry`].
 #[derive(Debug)]
 struct RegisteredDb {
-    /// Underlying shared database handle (single writer + shared read pool).
-    db: Database,
+    /// The shared database. The entry does not keep it open: the drop of its
+    /// last clone closes it.
+    db: Weak<DatabaseInner>,
     /// On-disk file identity recorded when the database was opened.
     identity: Option<FileIdentity>,
 }
@@ -64,12 +66,14 @@ struct RegisteredDb {
 ///
 /// Multiple providers or subsystems opening the same canonical path receive
 /// clones of one [`Database`] instance (sharing one read pool and one
-/// serialized FIFO writer). If the file on disk is deleted or replaced, or if
-/// the cached pool is closed, the stale entry is evicted and a fresh handle is
-/// opened.
+/// serialized FIFO writer) while any clone of it lives. The registry keeps no
+/// database open: the drop of the last clone closes the database, its
+/// connections, and its writer thread, and the next open opens it again. If
+/// the file on disk is deleted or replaced, or if the shared pool is closed,
+/// the next open replaces the entry with a fresh handle.
 #[derive(Clone, Debug, Default)]
 pub struct DatabaseRegistry {
-    /// Open writable databases keyed by canonical filesystem path.
+    /// Writable databases keyed by canonical filesystem path.
     databases: Arc<Mutex<HashMap<PathBuf, RegisteredDb>>>,
 }
 
@@ -80,52 +84,57 @@ impl DatabaseRegistry {
         Self::default()
     }
 
-    /// Return a shared writable [`Database`] for `canonical`, opening it with
-    /// `options` on first use or reopening it if the file was deleted/replaced
-    /// or its pool was closed.
+    /// Return a shared writable [`Database`] for `canonical`: the live database
+    /// of the path, or a database opened with `options` when none lives, or
+    /// when the file was deleted/replaced or the pool of the live one was
+    /// closed.
     pub async fn open_writable(
         &self,
         canonical: &Path,
         options: DatabaseOptions,
     ) -> Result<Database> {
         let mut guard = self.databases.lock().await;
-        if let Some(entry) = guard.get(canonical) {
-            let current_id = file_identity(canonical);
-            let same_file = entry.identity.is_some() && entry.identity == current_id;
-            if same_file && !entry.db.pool().is_closed() {
-                return Ok(entry.db.clone());
+        guard.retain(|_, entry| entry.db.strong_count() > 0);
+        if let Some(entry) = guard.get(canonical)
+            && let Some(inner) = entry.db.upgrade()
+        {
+            let db = Database(inner);
+            let same_file = entry.identity.is_some() && entry.identity == file_identity(canonical);
+            if same_file && !db.pool().is_closed() {
+                return Ok(db);
             }
-            guard.remove(canonical);
         }
+        guard.remove(canonical);
 
         let db = Database::open(canonical, options).await?;
-        let identity = file_identity(canonical);
         guard.insert(
             canonical.to_path_buf(),
             RegisteredDb {
-                db: db.clone(),
-                identity,
+                db: Arc::downgrade(&db.0),
+                identity: file_identity(canonical),
             },
         );
         Ok(db)
     }
 
-    /// Remove and return any cached [`Database`] registered for `canonical`.
+    /// Remove `canonical` from the registry, and return its database if a clone
+    /// of it lives.
     pub async fn remove(&self, canonical: &Path) -> Option<Database> {
-        self.databases
-            .lock()
-            .await
-            .remove(canonical)
-            .map(|entry| entry.db)
+        let entry = self.databases.lock().await.remove(canonical)?;
+        entry.db.upgrade().map(Database)
     }
 
-    /// Return the number of currently cached writable database entries.
+    /// Return the number of registered databases that a clone keeps open.
     pub async fn len(&self) -> usize {
-        self.databases.lock().await.len()
+        let guard = self.databases.lock().await;
+        guard
+            .values()
+            .filter(|entry| entry.db.strong_count() > 0)
+            .count()
     }
 
-    /// Return `true` when no writable database entries are cached.
+    /// Return `true` when no clone keeps a registered database open.
     pub async fn is_empty(&self) -> bool {
-        self.databases.lock().await.is_empty()
+        self.len().await == 0
     }
 }
