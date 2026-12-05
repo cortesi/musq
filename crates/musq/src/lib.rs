@@ -80,7 +80,8 @@ pub use crate::{
     conditions::Conditions,
     database::{
         Database, DatabaseOptions, DatabaseRegistry, Module, ModuleRecord, QuerySurface,
-        ReadOnlySandbox, SandboxPrepareHook, SandboxQueryOptions, SandboxQueryResult, fleet_query,
+        ReadOnlySandbox, SandboxColumnInfo, SandboxPrepareHook, SandboxQueryOptions,
+        SandboxQueryResult, SandboxTableInfo, SandboxTableSchema, ViewMetadata, fleet_query,
         validate_single_statement,
     },
     encode::Null,

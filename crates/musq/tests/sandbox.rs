@@ -13,8 +13,8 @@ mod tests {
 
     use musq::{
         Connection, Database, DatabaseOptions, Error, FunctionFlags, Module, QuerySurface,
-        ReadOnlySandbox, Result, SandboxError, SandboxQueryOptions, Text, Transaction, Value,
-        fleet_query, query, query_as,
+        ReadOnlySandbox, Result, SandboxColumnInfo, SandboxError, SandboxQueryOptions,
+        SandboxTableInfo, Text, Transaction, Value, fleet_query, query, query_as,
     };
     use tempfile::tempdir;
 
@@ -511,6 +511,446 @@ mod tests {
                 "expected colliding main view rejection for `{sql}`, got {err:?}"
             );
         }
+
+        db.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn empty_query_and_empty_fleet_query_preserve_columns() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let p1 = dir.path().join("empty1.db");
+        let p2 = dir.path().join("empty2.db");
+        let db1 = seed_db(&p1, "e1").await?;
+        let db2 = seed_db(&p2, "e2").await?;
+
+        let sandbox = ReadOnlySandbox::new(&db1);
+        let empty = BTreeMap::new();
+        let res = sandbox
+            .query(
+                "SELECT id, name AS item_label FROM v_a_items WHERE id = 9999",
+                &empty,
+                &SandboxQueryOptions::new(),
+            )
+            .await?;
+        assert!(res.rows.is_empty());
+        assert!(!res.truncated);
+        assert_eq!(res.columns, ["id", "item_label"]);
+
+        let capped_zero = sandbox
+            .query(
+                "SELECT id, name FROM v_a_items",
+                &empty,
+                &SandboxQueryOptions::new().max_rows(0),
+            )
+            .await?;
+        assert!(capped_zero.rows.is_empty());
+        assert!(capped_zero.truncated);
+        assert_eq!(capped_zero.columns, ["id", "name"]);
+
+        let surface = db1.query_surface();
+        db1.close().await?;
+        db2.close().await?;
+
+        let fleet_empty = fleet_query(
+            &[&p1, &p2],
+            &surface,
+            "SELECT id, name AS item_label FROM v_a_items WHERE id < 0",
+            &empty,
+            &SandboxQueryOptions::new(),
+        )
+        .await?;
+        assert!(fleet_empty.rows.is_empty());
+        assert!(!fleet_empty.truncated);
+        assert_eq!(fleet_empty.columns, ["source_file", "id", "item_label"]);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retain_views_excludes_views_from_queries_and_catalog() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let db_path = dir.path().join("retain.db");
+        let db = seed_db(&db_path, "ret").await?;
+
+        let wf_surface = QuerySurface::new()
+            .with_temp_view("CREATE TEMP VIEW v_wf_runs AS SELECT id, name FROM main.a_items;")
+            .with_allowed_view("v_wf_runs")
+            .describe_view("v_wf_runs", "Internal workflow runs");
+        let mut surface = QuerySurface::union([&db.query_surface(), &wf_surface]);
+        surface = surface.describe_view("v_a_items", "Public items");
+
+        surface.retain_views(|name| !name.starts_with("v_wf_"));
+
+        let sandbox = ReadOnlySandbox::from_surface(db.path(), false, surface);
+        let empty = BTreeMap::new();
+        let opts = SandboxQueryOptions::new();
+
+        // Retained views still work.
+        let ok = sandbox
+            .query("SELECT id FROM v_a_items WHERE id = 1", &empty, &opts)
+            .await?;
+        assert_eq!(ok.rows.len(), 1);
+
+        // Excluded view is rejected by the authorizer.
+        let denied = sandbox
+            .query("SELECT id FROM v_wf_runs", &empty, &opts)
+            .await
+            .unwrap_err();
+        assert!(matches!(denied, Error::Sandbox(SandboxError::Rejected(_))));
+
+        // Catalog lists only retained views and refuses excluded views.
+        let tables = sandbox.tables().await?;
+        let names: Vec<&str> = tables.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["v_a_items", "v_b_tags"]);
+        assert_eq!(tables[0].description.as_deref(), Some("Public items"));
+
+        let schema_err = sandbox.schema("v_wf_runs").await.unwrap_err();
+        assert!(matches!(
+            schema_err,
+            Error::Sandbox(SandboxError::Rejected(_))
+        ));
+
+        db.close().await?;
+        Ok(())
+    }
+
+    /// Seed a database with JSON payload and timestamp rows behind `v_docs`.
+    async fn seed_docs_sandbox(path: &Path) -> anyhow::Result<(Database, ReadOnlySandbox)> {
+        let db = Database::open(path, DatabaseOptions::new()).await?;
+        db.write(async |tx| {
+            query(
+                "CREATE TABLE docs (
+                    id INTEGER PRIMARY KEY,
+                    payload TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                 )",
+            )
+            .execute(&**tx)
+            .await?;
+            query(
+                r#"INSERT INTO docs (id, payload, created_at) VALUES
+                    (1, '{"owner":"ada","tags":["rust","sql"],"score":10}', '2026-05-01 12:30:00'),
+                    (2, '{"owner":"bob","tags":["db"],"score":25}', '2026-05-02 00:00:00')"#,
+            )
+            .execute(&**tx)
+            .await?;
+            Ok::<_, Error>(())
+        })
+        .await?;
+
+        let surface = QuerySurface::new()
+            .with_temp_view(
+                "CREATE TEMP VIEW v_docs AS SELECT id, payload, created_at FROM main.docs;",
+            )
+            .with_allowed_view("v_docs");
+        let sandbox = ReadOnlySandbox::from_surface(db.path(), false, surface);
+        Ok((db, sandbox))
+    }
+
+    #[tokio::test]
+    async fn expanded_scalar_and_aggregate_functions_work() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let (db, sandbox) = seed_docs_sandbox(&dir.path().join("funcs.db")).await?;
+        let empty = BTreeMap::new();
+        let opts = SandboxQueryOptions::new();
+
+        // `->`, `->>`, `iif`, `printf`, `format`, `strftime`, `date`,
+        // `unixepoch`, `json`.
+        let scalar_res = sandbox
+            .query(
+                r#"SELECT
+                    payload -> '$.owner' AS owner_json,
+                    payload ->> '$.owner' AS owner_text,
+                    iif((payload ->> '$.score') > 15, 'high', 'low') AS tier,
+                    printf('#%d:%s', id, payload ->> '$.owner') AS p_label,
+                    format('doc-%d', id) AS f_label,
+                    date(created_at) AS d,
+                    strftime('%Y/%m', created_at) AS ym,
+                    unixepoch(created_at) AS ts,
+                    json(' { "ok" : true } ') AS compact
+                 FROM v_docs
+                 ORDER BY id"#,
+                &empty,
+                &opts,
+            )
+            .await?;
+        assert_eq!(scalar_res.rows.len(), 2);
+        assert_eq!(scalar_res.rows[0][0].text()?, r#""ada""#);
+        assert_eq!(scalar_res.rows[0][1].text()?, "ada");
+        assert_eq!(scalar_res.rows[0][2].text()?, "low");
+        assert_eq!(scalar_res.rows[0][3].text()?, "#1:ada");
+        assert_eq!(scalar_res.rows[0][4].text()?, "doc-1");
+        assert_eq!(scalar_res.rows[0][5].text()?, "2026-05-01");
+        assert_eq!(scalar_res.rows[0][6].text()?, "2026/05");
+        assert_eq!(scalar_res.rows[0][7].int64()?, 1_777_638_600);
+        assert_eq!(scalar_res.rows[0][8].text()?, r#"{"ok":true}"#);
+        assert_eq!(scalar_res.rows[1][2].text()?, "high");
+
+        // `json_object`, `json_group_array`, `json_group_object`.
+        let agg_res = sandbox
+            .query(
+                "SELECT
+                    json_group_array(json_object('id', id, 'owner', payload ->> '$.owner')) AS arr,
+                    json_group_object(payload ->> '$.owner', id) AS obj
+                 FROM v_docs",
+                &empty,
+                &opts,
+            )
+            .await?;
+        assert_eq!(
+            agg_res.rows[0][0].text()?,
+            r#"[{"id":1,"owner":"ada"},{"id":2,"owner":"bob"}]"#
+        );
+        assert_eq!(agg_res.rows[0][1].text()?, r#"{"ada":1,"bob":2}"#);
+
+        db.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn json_each_and_json_tree_table_functions_work() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let (db, sandbox) = seed_docs_sandbox(&dir.path().join("json_vtab.db")).await?;
+        let empty = BTreeMap::new();
+        let opts = SandboxQueryOptions::new();
+
+        // `json_each` lateral join over view column.
+        let each_res = sandbox
+            .query(
+                "SELECT d.id, j.value AS tag
+                 FROM v_docs d, json_each(d.payload, '$.tags') j
+                 ORDER BY d.id, j.key",
+                &empty,
+                &opts,
+            )
+            .await?;
+        assert_eq!(each_res.rows.len(), 3);
+        assert_eq!(each_res.rows[0][1].text()?, "rust");
+        assert_eq!(each_res.rows[1][1].text()?, "sql");
+        assert_eq!(each_res.rows[2][1].text()?, "db");
+
+        // `json_tree` over view column.
+        let tree_res = sandbox
+            .query(
+                "SELECT t.fullkey, t.value
+                 FROM v_docs d, json_tree(d.payload) t
+                 WHERE d.id = 2 AND t.type = 'text'
+                 ORDER BY t.fullkey",
+                &empty,
+                &opts,
+            )
+            .await?;
+        assert_eq!(tree_res.rows.len(), 2);
+        assert_eq!(tree_res.rows[0][0].text()?, "$.owner");
+        assert_eq!(tree_res.rows[0][1].text()?, "bob");
+        assert_eq!(tree_res.rows[1][0].text()?, "$.tags[0]");
+        assert_eq!(tree_res.rows[1][1].text()?, "db");
+
+        // Standalone `json_each` with `count(*)`.
+        let count_each = sandbox
+            .query(
+                "SELECT count(*) AS n FROM json_each('[1, 2, 3]')",
+                &empty,
+                &opts,
+            )
+            .await?;
+        assert_eq!(count_each.rows[0][0].int64()?, 3);
+
+        db.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn forbidden_functions_and_colliding_table_functions_remain_denied() -> anyhow::Result<()>
+    {
+        let dir = tempdir()?;
+        let db_path = dir.path().join("denied_funcs.db");
+        let db = seed_db(&db_path, "df").await?;
+        let sandbox = ReadOnlySandbox::new(&db);
+        let empty = BTreeMap::new();
+        let opts = SandboxQueryOptions::new();
+
+        for sql in [
+            "SELECT load_extension('nonexistent')",
+            "SELECT random()",
+            "SELECT randomblob(8)",
+            "SELECT zeroblob(8)",
+            "SELECT changes()",
+            "SELECT total_changes()",
+            "SELECT last_insert_rowid()",
+            "SELECT sqlite_source_id()",
+            "SELECT sqlite_version()",
+            "SELECT sqlite_compileoption_used('JSON1')",
+            "PRAGMA table_info(v_a_items)",
+            "PRAGMA temp.table_info(v_a_items)",
+            "SELECT * FROM sqlite_schema",
+            "SELECT * FROM sqlite_master",
+            "SELECT * FROM temp.sqlite_schema",
+            "SELECT * FROM a_items",
+            "SELECT * FROM json_each((SELECT internal_secret FROM a_items))",
+        ] {
+            let err = sandbox.query(sql, &empty, &opts).await.unwrap_err();
+            assert!(
+                matches!(err, Error::Sandbox(SandboxError::Rejected(_))),
+                "expected SandboxError::Rejected for `{sql}`, got {err:?}"
+            );
+        }
+
+        // A colliding `main` table named `json_each` must be rejected so it
+        // cannot shadow SQLite's built-in `json_each` table-valued function.
+        db.write(async |tx| {
+            query("CREATE TABLE json_each (secret TEXT NOT NULL)")
+                .execute(&**tx)
+                .await?;
+            query("INSERT INTO json_each (secret) VALUES ('classified')")
+                .execute(&**tx)
+                .await?;
+            Ok::<_, Error>(())
+        })
+        .await?;
+
+        let err = sandbox
+            .query("SELECT * FROM json_each", &empty, &opts)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Sandbox(SandboxError::Rejected(_))));
+
+        db.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn host_catalog_introspects_allowlisted_views() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let db = seed_db(&dir.path().join("catalog.db"), "cat").await?;
+
+        let surface = db
+            .query_surface()
+            .with_temp_view(
+                "CREATE TEMP VIEW v_computed AS
+                 SELECT id, lower(name) AS lower_name, b_shout(name) AS shouted
+                 FROM main.a_items;",
+            )
+            .with_allowed_view("v_computed")
+            .describe_view("v_a_items", "Public items catalog.")
+            .describe_columns(
+                "v_a_items",
+                [("id", "Item ID."), ("name", "Display label.")],
+            )
+            .describe_view("v_computed", "Derived item labels.")
+            .describe_column("v_computed", "shouted", "Uppercased label with bang.");
+
+        let sandbox = ReadOnlySandbox::from_surface(db.path(), false, surface);
+
+        let tables = sandbox.tables().await?;
+        assert_eq!(
+            tables,
+            vec![
+                SandboxTableInfo {
+                    name: "v_a_items".to_owned(),
+                    description: Some("Public items catalog.".to_owned()),
+                    column_count: 2,
+                },
+                SandboxTableInfo {
+                    name: "v_b_tags".to_owned(),
+                    description: None,
+                    column_count: 3,
+                },
+                SandboxTableInfo {
+                    name: "v_computed".to_owned(),
+                    description: Some("Derived item labels.".to_owned()),
+                    column_count: 3,
+                },
+            ]
+        );
+
+        let items_schema = sandbox.schema("V_A_ITEMS").await?;
+        assert_eq!(items_schema.name, "v_a_items");
+        assert_eq!(
+            items_schema.description.as_deref(),
+            Some("Public items catalog.")
+        );
+        assert!(items_schema.sql.contains("CREATE VIEW v_a_items"));
+        assert_eq!(
+            items_schema.columns,
+            vec![
+                SandboxColumnInfo {
+                    name: "id".to_owned(),
+                    data_type: Some("INTEGER".to_owned()),
+                    description: Some("Item ID.".to_owned()),
+                },
+                SandboxColumnInfo {
+                    name: "name".to_owned(),
+                    data_type: Some("TEXT".to_owned()),
+                    description: Some("Display label.".to_owned()),
+                },
+            ]
+        );
+
+        let computed_schema = sandbox.schema("v_computed").await?;
+        assert_eq!(
+            computed_schema.columns,
+            vec![
+                SandboxColumnInfo {
+                    name: "id".to_owned(),
+                    data_type: Some("INTEGER".to_owned()),
+                    description: None,
+                },
+                SandboxColumnInfo {
+                    name: "lower_name".to_owned(),
+                    data_type: None,
+                    description: None,
+                },
+                SandboxColumnInfo {
+                    name: "shouted".to_owned(),
+                    data_type: None,
+                    description: Some("Uppercased label with bang.".to_owned()),
+                },
+            ]
+        );
+
+        db.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn host_catalog_refuses_non_allowlisted_and_missing_views() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let db = seed_db(&dir.path().join("catalog_refuse.db"), "cat").await?;
+        let sandbox = ReadOnlySandbox::new(&db);
+
+        for forbidden in [
+            "a_items",
+            "a_secrets",
+            "b_tags",
+            "sqlite_schema",
+            "sqlite_master",
+            "_musq_modules",
+            "v_missing",
+        ] {
+            let err = sandbox.schema(forbidden).await.unwrap_err();
+            assert!(
+                matches!(err, Error::Sandbox(SandboxError::Rejected(_))),
+                "expected SandboxError::Rejected for catalog schema `{forbidden}`, got {err:?}"
+            );
+        }
+
+        // Empty surface returns no tables.
+        let empty_sandbox = ReadOnlySandbox::from_surface(db.path(), false, QuerySurface::new());
+        assert!(empty_sandbox.tables().await?.is_empty());
+
+        // Allowlisted view without backing TEMP VIEW DDL is rejected.
+        let missing_ddl = ReadOnlySandbox::from_surface(
+            db.path(),
+            false,
+            QuerySurface::new().with_allowed_view("v_ghost"),
+        );
+        assert!(missing_ddl.tables().await?.is_empty());
+        assert!(matches!(
+            missing_ddl.schema("v_ghost").await.unwrap_err(),
+            Error::Sandbox(SandboxError::Rejected(_))
+        ));
 
         db.close().await?;
         Ok(())

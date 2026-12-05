@@ -2536,15 +2536,47 @@ pub struct QuerySurface {
     /// Pre-authorizer connection preparation hooks (for example, registering
     /// custom scalar functions or loading lookup state).
     pub prepare_hooks: Vec<SandboxPrepareHook>,
+    /// Optional view and column descriptions keyed by lowercased view name.
+    pub view_metadata: BTreeMap<String, ViewMetadata>,
 }
 
 impl QuerySurface {
-    /// Return `true` when this surface declares no views, tables, functions, or
-    /// hooks.
+    /// Return the host-supplied description for `column` of `view`, if present.
+    #[must_use]
+    pub fn column_description(&self, view: &str, column: &str) -> Option<&str>;
+
+    /// Attach a human-readable description to `column` of view `view`.
+    #[must_use]
+    pub fn describe_column(
+        self,
+        view: impl Into<String>,
+        column: impl Into<String>,
+        description: impl Into<String>,
+    ) -> Self;
+
+    /// Attach human-readable descriptions to multiple columns of view `view`.
+    #[must_use]
+    pub fn describe_columns<I, K, V>(self, view: impl Into<String>, descriptions: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<String>,
+        V: Into<String>;
+
+    /// Attach a human-readable description to view `view`.
+    #[must_use]
+    pub fn describe_view(self, view: impl Into<String>, description: impl Into<String>) -> Self;
+
+    /// Consume `self` and retain only allowlisted views matching `predicate`.
+    #[must_use]
+    pub fn filter_views(self, predicate: impl FnMut(&str) -> bool) -> Self;
+
+    /// Return `true` when this surface declares no views, tables, functions,
+    /// hooks, or view metadata.
     #[must_use]
     pub fn is_empty(&self) -> bool;
 
-    /// Merge `other` into `self`, deduplicating allowlist entries.
+    /// Merge `other` into `self`, deduplicating allowlist entries and combining
+    /// view metadata.
     pub fn merge(&mut self, other: &Self);
 
     /// Construct an empty [`QuerySurface`].
@@ -2554,6 +2586,19 @@ impl QuerySurface {
     /// Return the union of all surfaces in `surfaces`.
     #[must_use]
     pub fn r#union<'a>(surfaces: impl IntoIterator<Item = &'a Self>) -> Self;
+
+    /// Retain only allowlisted views matching `predicate` and drop metadata for
+    /// excluded views.
+    ///
+    /// Existing `temp_views` DDL scripts remain intact because a retained view
+    /// may reference a helper view or share a multi-view DDL script. Both the
+    /// sandbox authorizer and host catalog helpers strictly enforce
+    /// `allowed_views`.
+    pub fn retain_views(&mut self, predicate: impl FnMut(&str) -> bool);
+
+    /// Return the host-supplied description for `view`, if present.
+    #[must_use]
+    pub fn view_description(&self, view: &str) -> Option<&str>;
 
     /// Allow sandboxed queries to invoke SQL function `name`.
     #[must_use]
@@ -2655,9 +2700,23 @@ impl ReadOnlySandbox {
         options: &SandboxQueryOptions,
     ) -> crate::Result<SandboxQueryResult>;
 
+    /// Return detailed schema metadata for one allowlisted view named `name`.
+    ///
+    /// Runs on a trusted read-only connection without exposing `sqlite_schema`
+    /// or `PRAGMA` to sandboxed SQL. Returns [`SandboxError::Rejected`] when
+    /// `name` is not allowlisted on this sandbox or does not exist in `temp`.
+    pub async fn schema(&self, name: &str) -> crate::Result<SandboxTableSchema>;
+
     /// Return the active [`QuerySurface`].
     #[must_use]
     pub const fn surface(&self) -> &QuerySurface;
+
+    /// List allowlisted views exposed by this sandbox with their host-supplied
+    /// descriptions and projected column counts.
+    ///
+    /// Runs on a trusted read-only connection without exposing `sqlite_schema`
+    /// or `PRAGMA` to sandboxed SQL.
+    pub async fn tables(&self) -> crate::Result<Vec<SandboxTableInfo>>;
 }
 
 /// A specialized `Result` type for Musq.
@@ -2692,6 +2751,19 @@ impl Row {
 }
 
 impl<'r> FromRow<'r> for Row {}
+
+/// Metadata for one projected column of an allowlisted [`ReadOnlySandbox`]
+/// view.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SandboxColumnInfo {
+    /// Projected column name.
+    pub name: String,
+    /// Declared SQLite column type propagated by the view, or `None` for
+    /// untyped expressions.
+    pub data_type: Option<String>,
+    /// Optional host-supplied description of the column.
+    pub description: Option<String>,
+}
 
 /// Errors produced by [`crate::ReadOnlySandbox`] and [`crate::fleet_query`].
 #[derive(Debug, Display, std::error::Error)]
@@ -2800,6 +2872,31 @@ impl SandboxQueryResult {
     /// Convert every row into JSON values (blobs rendered as lowercase hex).
     #[must_use]
     pub fn rows_as_json(&self) -> Vec<Vec<serde_json::Value>>;
+}
+
+/// Summary metadata for one allowlisted view exposed by a [`ReadOnlySandbox`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SandboxTableInfo {
+    /// Allowlisted view name.
+    pub name: String,
+    /// Optional host-supplied description of the view.
+    pub description: Option<String>,
+    /// Number of columns projected by the view.
+    pub column_count: usize,
+}
+
+/// Detailed schema metadata for one allowlisted view exposed by a
+/// [`ReadOnlySandbox`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SandboxTableSchema {
+    /// Allowlisted view name.
+    pub name: String,
+    /// Optional host-supplied description of the view.
+    pub description: Option<String>,
+    /// Projected columns in result order.
+    pub columns: Vec<SandboxColumnInfo>,
+    /// `CREATE VIEW ...` SQL recorded in `temp.sqlite_schema`.
+    pub sql: String,
 }
 
 /// Data types supported by SQLite.
@@ -3282,6 +3379,16 @@ impl<'r> Decode<'r> for VecInt8 {}
 impl Encode for VecInt8 {}
 
 impl<T> IntoValuesEntry for VecInt8 where T: Encode {}
+
+/// Optional host-supplied documentation for one allowlisted sandbox view and
+/// its projected columns.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ViewMetadata {
+    /// Human-readable description of the view.
+    pub description: Option<String>,
+    /// Optional column descriptions keyed by lowercased column name.
+    pub columns: BTreeMap<String, String>,
+}
 
 /// Result of a WAL checkpoint operation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

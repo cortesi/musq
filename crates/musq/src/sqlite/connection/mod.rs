@@ -577,6 +577,12 @@ impl Connection {
         self.worker.prepare(sql).await
     }
 
+    /// Compile `sql`, warm the statement cache, and return the result column
+    /// names of the first statement without stepping it.
+    pub(crate) async fn prepare_columns(&self, sql: &str) -> Result<Vec<String>> {
+        self.worker.prepare_columns(sql).await
+    }
+
     /// Execute a query and stream only rows.
     pub(crate) fn fetch<'c, 'q: 'c, E>(&'c self, query: E) -> BoxStream<'c, Result<Row>>
     where

@@ -21,10 +21,10 @@ pub use self::{
     module::{Module, ModuleRecord},
     registry::DatabaseRegistry,
     sandbox::{
-        ReadOnlySandbox, SandboxQueryOptions, SandboxQueryResult, fleet_query,
-        validate_single_statement,
+        ReadOnlySandbox, SandboxColumnInfo, SandboxQueryOptions, SandboxQueryResult,
+        SandboxTableInfo, SandboxTableSchema, fleet_query, validate_single_statement,
     },
-    surface::{QuerySurface, SandboxPrepareHook},
+    surface::{QuerySurface, SandboxPrepareHook, ViewMetadata},
 };
 use crate::{
     AutoVacuum, Connection, Error, JournalMode, Musq, Pool, Result, Synchronous, Transaction,

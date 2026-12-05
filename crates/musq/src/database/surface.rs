@@ -1,6 +1,7 @@
 //! Declarative read-only SQL query surface contributed by modules and hosts.
 
 use std::{
+    collections::BTreeMap,
     fmt::{self, Debug, Formatter},
     sync::Arc,
 };
@@ -18,6 +19,16 @@ use crate::{Connection, FunctionFlags, Result, Value};
 /// of the incoming query.
 pub type SandboxPrepareHook =
     Arc<dyn for<'a> Fn(&'a mut Connection, &'a str) -> BoxFuture<'a, Result<()>> + Send + Sync>;
+
+/// Optional host-supplied documentation for one allowlisted sandbox view and
+/// its projected columns.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ViewMetadata {
+    /// Human-readable description of the view.
+    pub description: Option<String>,
+    /// Optional column descriptions keyed by lowercased column name.
+    pub columns: BTreeMap<String, String>,
+}
 
 /// Declarative read-only SQL surface exposed by a [`crate::Module`] or host to
 /// [`crate::ReadOnlySandbox`].
@@ -37,6 +48,8 @@ pub struct QuerySurface {
     /// Pre-authorizer connection preparation hooks (for example, registering
     /// custom scalar functions or loading lookup state).
     pub prepare_hooks: Vec<SandboxPrepareHook>,
+    /// Optional view and column descriptions keyed by lowercased view name.
+    pub view_metadata: BTreeMap<String, ViewMetadata>,
 }
 
 impl Debug for QuerySurface {
@@ -47,6 +60,7 @@ impl Debug for QuerySurface {
             .field("count_only_tables", &self.count_only_tables)
             .field("allowed_functions", &self.allowed_functions)
             .field("prepare_hooks", &self.prepare_hooks.len())
+            .field("view_metadata", &self.view_metadata)
             .finish()
     }
 }
@@ -58,8 +72,8 @@ impl QuerySurface {
         Self::default()
     }
 
-    /// Return `true` when this surface declares no views, tables, functions, or
-    /// hooks.
+    /// Return `true` when this surface declares no views, tables, functions,
+    /// hooks, or view metadata.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.temp_views.is_empty()
@@ -67,6 +81,7 @@ impl QuerySurface {
             && self.count_only_tables.is_empty()
             && self.allowed_functions.is_empty()
             && self.prepare_hooks.is_empty()
+            && self.view_metadata.is_empty()
     }
 
     /// Add a `CREATE TEMP VIEW ...` DDL script.
@@ -94,6 +109,95 @@ impl QuerySurface {
             push_unique_ascii_ci(&mut self.allowed_views, name.into());
         }
         self
+    }
+
+    /// Retain only allowlisted views matching `predicate` and drop metadata for
+    /// excluded views.
+    ///
+    /// Existing `temp_views` DDL scripts remain intact because a retained view
+    /// may reference a helper view or share a multi-view DDL script. Both the
+    /// sandbox authorizer and host catalog helpers strictly enforce
+    /// `allowed_views`.
+    pub fn retain_views(&mut self, mut predicate: impl FnMut(&str) -> bool) {
+        self.allowed_views.retain(|name| predicate(name));
+        let allowed = &self.allowed_views;
+        self.view_metadata.retain(|view_key, _| {
+            allowed
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(view_key))
+        });
+    }
+
+    /// Consume `self` and retain only allowlisted views matching `predicate`.
+    #[must_use]
+    pub fn filter_views(mut self, predicate: impl FnMut(&str) -> bool) -> Self {
+        self.retain_views(predicate);
+        self
+    }
+
+    /// Attach a human-readable description to view `view`.
+    #[must_use]
+    pub fn describe_view(
+        mut self,
+        view: impl Into<String>,
+        description: impl Into<String>,
+    ) -> Self {
+        let key = view.into().to_ascii_lowercase();
+        self.view_metadata.entry(key).or_default().description = Some(description.into());
+        self
+    }
+
+    /// Attach a human-readable description to `column` of view `view`.
+    #[must_use]
+    pub fn describe_column(
+        mut self,
+        view: impl Into<String>,
+        column: impl Into<String>,
+        description: impl Into<String>,
+    ) -> Self {
+        let view_key = view.into().to_ascii_lowercase();
+        let col_key = column.into().to_ascii_lowercase();
+        self.view_metadata
+            .entry(view_key)
+            .or_default()
+            .columns
+            .insert(col_key, description.into());
+        self
+    }
+
+    /// Attach human-readable descriptions to multiple columns of view `view`.
+    #[must_use]
+    pub fn describe_columns<I, K, V>(mut self, view: impl Into<String>, descriptions: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<String>,
+        V: Into<String>,
+    {
+        let view_key = view.into().to_ascii_lowercase();
+        let entry = self.view_metadata.entry(view_key).or_default();
+        for (col, desc) in descriptions {
+            entry
+                .columns
+                .insert(col.into().to_ascii_lowercase(), desc.into());
+        }
+        self
+    }
+
+    /// Return the host-supplied description for `view`, if present.
+    #[must_use]
+    pub fn view_description(&self, view: &str) -> Option<&str> {
+        self.view_metadata
+            .get(&view.to_ascii_lowercase())
+            .and_then(|meta| meta.description.as_deref())
+    }
+
+    /// Return the host-supplied description for `column` of `view`, if present.
+    #[must_use]
+    pub fn column_description(&self, view: &str, column: &str) -> Option<&str> {
+        self.view_metadata
+            .get(&view.to_ascii_lowercase())
+            .and_then(|meta| meta.columns.get(&column.to_ascii_lowercase()))
+            .map(String::as_str)
     }
 
     /// Allow SQLite's `count(*)` flattener probe on base table `name` in
@@ -178,7 +282,8 @@ impl QuerySurface {
         self
     }
 
-    /// Merge `other` into `self`, deduplicating allowlist entries.
+    /// Merge `other` into `self`, deduplicating allowlist entries and combining
+    /// view metadata.
     pub fn merge(&mut self, other: &Self) {
         self.temp_views.extend(other.temp_views.iter().cloned());
         for view in &other.allowed_views {
@@ -192,6 +297,20 @@ impl QuerySurface {
         }
         self.prepare_hooks
             .extend(other.prepare_hooks.iter().cloned());
+        for (view_key, meta) in &other.view_metadata {
+            let entry = self
+                .view_metadata
+                .entry(view_key.to_ascii_lowercase())
+                .or_default();
+            if let Some(desc) = &meta.description {
+                entry.description = Some(desc.clone());
+            }
+            for (col_key, col_desc) in &meta.columns {
+                entry
+                    .columns
+                    .insert(col_key.to_ascii_lowercase(), col_desc.clone());
+            }
+        }
     }
 
     /// Return the union of all surfaces in `surfaces`.
@@ -210,5 +329,63 @@ impl QuerySurface {
 fn push_unique_ascii_ci(list: &mut Vec<String>, value: String) {
     if !list.iter().any(|item| item.eq_ignore_ascii_case(&value)) {
         list.push(value);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::QuerySurface;
+
+    #[test]
+    fn retain_views_and_metadata_preserve_allowed_views_only() {
+        let base = QuerySurface::new()
+            .with_allowed_views(["v_items", "v_wf_runs", "v_wf_steps"])
+            .describe_view("v_items", "Public items")
+            .describe_columns("v_items", [("id", "Item ID"), ("name", "Item label")])
+            .describe_view("v_wf_runs", "Internal workflow runs")
+            .describe_column("v_wf_runs", "run_id", "Workflow run ID");
+
+        let filtered = base.clone().filter_views(|name| !name.starts_with("v_wf_"));
+        assert_eq!(filtered.allowed_views, ["v_items"]);
+        assert_eq!(filtered.view_description("V_ITEMS"), Some("Public items"));
+        assert_eq!(
+            filtered.column_description("v_items", "NAME"),
+            Some("Item label")
+        );
+        assert_eq!(filtered.view_description("v_wf_runs"), None);
+        assert_eq!(filtered.column_description("v_wf_runs", "run_id"), None);
+
+        let mut in_place = base;
+        in_place.retain_views(|name| name != "v_wf_steps");
+        assert_eq!(in_place.allowed_views, ["v_items", "v_wf_runs"]);
+        assert_eq!(
+            in_place.view_description("v_wf_runs"),
+            Some("Internal workflow runs")
+        );
+    }
+
+    #[test]
+    fn union_merges_view_and_column_descriptions() {
+        let a = QuerySurface::new()
+            .with_allowed_view("v_items")
+            .describe_view("v_items", "Items view")
+            .describe_column("v_items", "id", "Primary identifier");
+        let b = QuerySurface::new()
+            .with_allowed_view("v_tags")
+            .describe_column("V_ITEMS", "name", "Display name")
+            .describe_view("v_tags", "Tags view");
+
+        let merged = QuerySurface::union([&a, &b]);
+        assert_eq!(merged.allowed_views, ["v_items", "v_tags"]);
+        assert_eq!(merged.view_description("v_items"), Some("Items view"));
+        assert_eq!(
+            merged.column_description("v_items", "id"),
+            Some("Primary identifier")
+        );
+        assert_eq!(
+            merged.column_description("v_items", "name"),
+            Some("Display name")
+        );
+        assert_eq!(merged.view_description("v_tags"), Some("Tags view"));
     }
 }

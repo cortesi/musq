@@ -13,7 +13,7 @@ use serde_json::{Number as JsonNumber, Value as JsonValue};
 use super::{Database, surface::QuerySurface};
 use crate::{
     ActionCode, AuthResult, Connection, Error, Musq, Result, SandboxError, SqliteLimit, Text,
-    Value, error::PrimaryErrCode, query, query_scalar,
+    Value, error::PrimaryErrCode, query, query_as, quote_identifier,
 };
 
 /// Default maximum rows returned by [`ReadOnlySandbox::query`] and
@@ -33,19 +33,29 @@ pub const DEFAULT_SANDBOX_LIMIT_EXPR_DEPTH: u32 = 64;
 /// Default `SQLITE_LIMIT_COMPOUND_SELECT` cap.
 pub const DEFAULT_SANDBOX_LIMIT_COMPOUND_SELECT: u32 = 16;
 
-/// Built-in allowlist of safe read-only SQL scalar and aggregate functions.
+/// Built-in allowlist of safe read-only SQL scalar, operator, and aggregate
+/// functions.
 const BUILTIN_ALLOWED_FUNCTIONS: &[&str] = &[
+    "->",
+    "->>",
     "abs",
     "avg",
     "coalesce",
     "count",
+    "date",
+    "format",
     "glob",
     "group_concat",
     "hex",
     "ifnull",
+    "iif",
     "instr",
+    "json",
     "json_array_length",
     "json_extract",
+    "json_group_array",
+    "json_group_object",
+    "json_object",
     "json_type",
     "json_valid",
     "length",
@@ -55,17 +65,24 @@ const BUILTIN_ALLOWED_FUNCTIONS: &[&str] = &[
     "max",
     "min",
     "nullif",
+    "printf",
     "replace",
     "round",
     "rtrim",
+    "strftime",
     "substr",
     "substring",
     "sum",
     "total",
     "trim",
     "typeof",
+    "unixepoch",
     "upper",
 ];
+
+/// Built-in allowlist of safe read-only SQLite table-valued functions
+/// (eponymous virtual tables).
+const BUILTIN_ALLOWED_TABLE_FUNCTIONS: &[&str] = &["json_each", "json_tree"];
 
 /// Bounds and runtime limits for [`ReadOnlySandbox::query`] and
 /// [`fleet_query`].
@@ -195,6 +212,44 @@ impl SandboxQueryResult {
     }
 }
 
+/// Summary metadata for one allowlisted view exposed by a [`ReadOnlySandbox`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxTableInfo {
+    /// Allowlisted view name.
+    pub name: String,
+    /// Optional host-supplied description of the view.
+    pub description: Option<String>,
+    /// Number of columns projected by the view.
+    pub column_count: usize,
+}
+
+/// Metadata for one projected column of an allowlisted [`ReadOnlySandbox`]
+/// view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxColumnInfo {
+    /// Projected column name.
+    pub name: String,
+    /// Declared SQLite column type propagated by the view, or `None` for
+    /// untyped expressions.
+    pub data_type: Option<String>,
+    /// Optional host-supplied description of the column.
+    pub description: Option<String>,
+}
+
+/// Detailed schema metadata for one allowlisted view exposed by a
+/// [`ReadOnlySandbox`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxTableSchema {
+    /// Allowlisted view name.
+    pub name: String,
+    /// Optional host-supplied description of the view.
+    pub description: Option<String>,
+    /// Projected columns in result order.
+    pub columns: Vec<SandboxColumnInfo>,
+    /// `CREATE VIEW ...` SQL recorded in `temp.sqlite_schema`.
+    pub sql: String,
+}
+
 /// Hardened read-only SQL sandbox over a composed [`QuerySurface`].
 ///
 /// Each [`Self::query`] call opens a fresh unpooled read-only SQLite
@@ -254,15 +309,9 @@ impl ReadOnlySandbox {
         &self.surface
     }
 
-    /// Execute one bounded read-only SQL statement inside the sandbox.
-    pub async fn query(
-        &self,
-        sql: &str,
-        params: &BTreeMap<String, Value>,
-        options: &SandboxQueryOptions,
-    ) -> Result<SandboxQueryResult> {
-        validate_single_statement(sql)?;
-
+    /// Open a fresh hardened read-only SQLite connection configured with
+    /// `options`.
+    async fn open_conn(&self, options: &SandboxQueryOptions) -> Result<Connection> {
         let musq_opts = Musq::new()
             .filename(&self.path)
             .read_only(true)
@@ -274,8 +323,59 @@ impl ReadOnlySandbox {
             .pragma("cache_size", &options.cache_size_kib.to_string())
             .pragma("mmap_size", "0");
 
-        let mut conn = Connection::connect_with(&musq_opts).await?;
+        Connection::connect_with(&musq_opts).await
+    }
+
+    /// Execute one bounded read-only SQL statement inside the sandbox.
+    pub async fn query(
+        &self,
+        sql: &str,
+        params: &BTreeMap<String, Value>,
+        options: &SandboxQueryOptions,
+    ) -> Result<SandboxQueryResult> {
+        validate_single_statement(sql)?;
+
+        let mut conn = self.open_conn(options).await?;
         let outcome = execute_on_sandbox_conn(&mut conn, &self.surface, sql, params, options).await;
+        conn.close().await.ok();
+        outcome
+    }
+
+    /// List allowlisted views exposed by this sandbox with their host-supplied
+    /// descriptions and projected column counts.
+    ///
+    /// Runs on a trusted read-only connection without exposing `sqlite_schema`
+    /// or `PRAGMA` to sandboxed SQL.
+    pub async fn tables(&self) -> Result<Vec<SandboxTableInfo>> {
+        if self.surface.allowed_views.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut conn = self.open_conn(&SandboxQueryOptions::new()).await?;
+        let outcome = introspect_allowed_tables(&mut conn, &self.surface).await;
+        conn.close().await.ok();
+        outcome
+    }
+
+    /// Return detailed schema metadata for one allowlisted view named `name`.
+    ///
+    /// Runs on a trusted read-only connection without exposing `sqlite_schema`
+    /// or `PRAGMA` to sandboxed SQL. Returns [`SandboxError::Rejected`] when
+    /// `name` is not allowlisted on this sandbox or does not exist in `temp`.
+    pub async fn schema(&self, name: &str) -> Result<SandboxTableSchema> {
+        let Some(allowed_name) = self
+            .surface
+            .allowed_views
+            .iter()
+            .find(|view| view.eq_ignore_ascii_case(name))
+        else {
+            return Err(Error::Sandbox(SandboxError::Rejected(format!(
+                "view `{name}` is not exposed by this sandbox"
+            ))));
+        };
+
+        let mut conn = self.open_conn(&SandboxQueryOptions::new()).await?;
+        let outcome = introspect_allowed_schema(&mut conn, &self.surface, allowed_name).await;
         conn.close().await.ok();
         outcome
     }
@@ -552,6 +652,8 @@ impl AuthorizerPolicy {
         }
         let reading_allowed_temp_view = db_name == Some("temp")
             && arg1.is_some_and(|name| contains_ascii_ci(&self.allowed_views, name));
+        let reading_builtin_table_func =
+            matches!(db_name, Some("main") | None) && arg1.is_some_and(is_builtin_table_function);
         let via_allowed_view =
             trigger_or_view.is_some_and(|view| contains_ascii_ci(&self.allowed_views, view));
         let count_star_probe = db_name == Some("main")
@@ -559,12 +661,23 @@ impl AuthorizerPolicy {
             && trigger_or_view.is_none()
             && arg1.is_some_and(|table| contains_ascii_ci(&self.count_only_tables, table));
 
-        if reading_allowed_temp_view || via_allowed_view || count_star_probe {
+        if reading_allowed_temp_view
+            || reading_builtin_table_func
+            || via_allowed_view
+            || count_star_probe
+        {
             AuthResult::Ok
         } else {
             AuthResult::Deny
         }
     }
+}
+
+/// Return `true` for a built-in allowlisted SQLite table-valued function.
+fn is_builtin_table_function(name: &str) -> bool {
+    BUILTIN_ALLOWED_TABLE_FUNCTIONS
+        .iter()
+        .any(|func| func.eq_ignore_ascii_case(name))
 }
 
 /// Return `true` for `_musq_modules` or any `sqlite_*` catalog table.
@@ -583,6 +696,109 @@ fn contains_ascii_ci(haystack: &[String], needle: &str) -> bool {
         .any(|item| item.eq_ignore_ascii_case(needle))
 }
 
+/// Run pre-authorizer hooks, create `TEMP` views, reject colliding `main`
+/// objects, and enable `PRAGMA query_only = ON`.
+async fn install_surface_views(
+    conn: &mut Connection,
+    surface: &QuerySurface,
+    sql_hint: &str,
+) -> Result<()> {
+    for hook in &surface.prepare_hooks {
+        hook(conn, sql_hint).await?;
+    }
+
+    for ddl in &surface.temp_views {
+        if !ddl.trim().is_empty() {
+            query(ddl).execute(&*conn).await?;
+        }
+    }
+
+    reject_colliding_main_objects(conn, &surface.allowed_views).await?;
+    query("PRAGMA query_only = ON").execute(&*conn).await?;
+    Ok(())
+}
+
+/// Introspect all allowlisted views on a trusted read-only connection.
+async fn introspect_allowed_tables(
+    conn: &mut Connection,
+    surface: &QuerySurface,
+) -> Result<Vec<SandboxTableInfo>> {
+    install_surface_views(conn, surface, "").await?;
+    let mut tables = Vec::with_capacity(surface.allowed_views.len());
+    for view_name in &surface.allowed_views {
+        if let Some(schema) = introspect_view_schema(conn, surface, view_name).await? {
+            tables.push(SandboxTableInfo {
+                name: schema.name,
+                description: schema.description,
+                column_count: schema.columns.len(),
+            });
+        }
+    }
+    Ok(tables)
+}
+
+/// Introspect one allowlisted view on a trusted read-only connection.
+async fn introspect_allowed_schema(
+    conn: &mut Connection,
+    surface: &QuerySurface,
+    allowed_name: &str,
+) -> Result<SandboxTableSchema> {
+    install_surface_views(conn, surface, "").await?;
+    introspect_view_schema(conn, surface, allowed_name)
+        .await?
+        .ok_or_else(|| {
+            Error::Sandbox(SandboxError::Rejected(format!(
+                "allowlisted view `{allowed_name}` does not exist in temp schema"
+            )))
+        })
+}
+
+/// Read `temp.sqlite_schema` and `PRAGMA temp.table_info(...)` for one
+/// allowlisted view on a trusted connection.
+async fn introspect_view_schema(
+    conn: &Connection,
+    surface: &QuerySurface,
+    view_name: &str,
+) -> Result<Option<SandboxTableSchema>> {
+    let entry: Option<(String, String)> = query_as(
+        "SELECT name, sql FROM temp.sqlite_schema
+         WHERE type = 'view' AND lower(name) = lower(?1)",
+    )
+    .bind(view_name)
+    .fetch_optional(conn)
+    .await?;
+
+    let Some((actual_name, sql)) = entry else {
+        return Ok(None);
+    };
+
+    let pragma_sql = format!("PRAGMA temp.table_info({})", quote_identifier(&actual_name));
+    let col_rows = query(&pragma_sql).fetch_all(conn).await?;
+    let mut columns = Vec::with_capacity(col_rows.len());
+    for row in col_rows {
+        let col_name: String = row.get_value("name")?;
+        let raw_type: Option<String> = row.get_value("type")?;
+        let data_type = raw_type.filter(|ty| !ty.trim().is_empty());
+        let description = surface
+            .column_description(&actual_name, &col_name)
+            .map(ToOwned::to_owned);
+        columns.push(SandboxColumnInfo {
+            name: col_name,
+            data_type,
+            description,
+        });
+    }
+
+    Ok(Some(SandboxTableSchema {
+        description: surface
+            .view_description(&actual_name)
+            .map(ToOwned::to_owned),
+        name: actual_name,
+        columns,
+        sql,
+    }))
+}
+
 /// Prepare a fresh sandbox connection, install limits and the authorizer, and
 /// stream rows within `options` bounds.
 async fn execute_on_sandbox_conn(
@@ -592,19 +808,7 @@ async fn execute_on_sandbox_conn(
     params: &BTreeMap<String, Value>,
     options: &SandboxQueryOptions,
 ) -> Result<SandboxQueryResult> {
-    for hook in &surface.prepare_hooks {
-        hook(conn, sql).await?;
-    }
-
-    for ddl in &surface.temp_views {
-        if !ddl.trim().is_empty() {
-            query(ddl).execute(&*conn).await?;
-        }
-    }
-
-    reject_colliding_main_views(conn, &surface.allowed_views).await?;
-
-    query("PRAGMA query_only = ON").execute(&*conn).await?;
+    install_surface_views(conn, surface, sql).await?;
 
     conn.set_limit(SqliteLimit::Length, options.limit_length)
         .await?;
@@ -622,25 +826,19 @@ async fn execute_on_sandbox_conn(
     })
     .await?;
 
+    let columns = conn.prepare_columns(sql).await.map_err(map_sandbox_error)?;
+
     let mut stmt = query(sql);
     for (name, val) in params {
         stmt = stmt.try_bind_named(name, val.clone())?;
     }
 
     let mut stream = stmt.fetch(&*conn);
-    let mut columns: Vec<String> = Vec::new();
     let mut rows: Vec<Vec<Value>> = Vec::with_capacity(options.max_rows.min(1024));
     let mut approx_bytes = 0_usize;
     let mut truncated = false;
 
     while let Some(row) = stream.try_next().await.map_err(map_sandbox_error)? {
-        if columns.is_empty() {
-            columns = row
-                .column_names()
-                .into_iter()
-                .map(ToOwned::to_owned)
-                .collect();
-        }
         if rows.len() >= options.max_rows {
             truncated = true;
             break;
@@ -668,20 +866,23 @@ async fn execute_on_sandbox_conn(
 }
 
 /// Reject execution when `main.sqlite_schema` defines a persistent view whose
-/// name collides with an allowlisted `TEMP` view, preventing `main.<view>` from
-/// spoofing `trigger_or_view` in SQLite's authorizer callback.
-async fn reject_colliding_main_views(conn: &Connection, allowed_views: &[String]) -> Result<()> {
-    if allowed_views.is_empty() {
-        return Ok(());
-    }
-    let main_views: Vec<String> =
-        query_scalar("SELECT name FROM main.sqlite_schema WHERE type = 'view'")
+/// name collides with an allowlisted `TEMP` view (which could spoof
+/// `trigger_or_view`), or a table or view whose name collides with a built-in
+/// table-valued function such as `json_each` or `json_tree`.
+async fn reject_colliding_main_objects(conn: &Connection, allowed_views: &[String]) -> Result<()> {
+    let main_objects: Vec<(String, String)> =
+        query_as("SELECT type, name FROM main.sqlite_schema WHERE type IN ('table', 'view')")
             .fetch_all(conn)
             .await?;
-    for view_name in main_views {
-        if contains_ascii_ci(allowed_views, &view_name) {
+    for (obj_type, obj_name) in main_objects {
+        if obj_type == "view" && contains_ascii_ci(allowed_views, &obj_name) {
             return Err(Error::Sandbox(SandboxError::Rejected(format!(
-                "main schema contains view `{view_name}` colliding with sandbox TEMP view"
+                "main schema contains view `{obj_name}` colliding with sandbox TEMP view"
+            ))));
+        }
+        if is_builtin_table_function(&obj_name) {
+            return Err(Error::Sandbox(SandboxError::Rejected(format!(
+                "main schema contains {obj_type} `{obj_name}` colliding with built-in table function"
             ))));
         }
     }
@@ -795,7 +996,12 @@ fn encode_hex(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::validate_single_statement;
+    use std::collections::BTreeMap;
+
+    use super::{
+        QuerySurface, SandboxQueryOptions, execute_on_sandbox_conn, validate_single_statement,
+    };
+    use crate::{Connection, Musq, query};
 
     #[test]
     fn single_statement_validator_accepts_one_and_rejects_multi() {
@@ -807,5 +1013,33 @@ mod tests {
         assert!(validate_single_statement("SELECT 1; SELECT 2").is_err());
         assert!(validate_single_statement("SELECT 1; DROP TABLE a_items").is_err());
         assert!(validate_single_statement("/* unclosed").is_err());
+    }
+
+    #[tokio::test]
+    async fn empty_result_preserves_column_names() -> anyhow::Result<()> {
+        let mut conn = Connection::connect_with(&Musq::new()).await?;
+        query("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL)")
+            .execute(&conn)
+            .await?;
+
+        let surface = QuerySurface::new()
+            .with_temp_view("CREATE TEMP VIEW v_items AS SELECT id, name FROM main.items;")
+            .with_allowed_view("v_items");
+
+        let res = execute_on_sandbox_conn(
+            &mut conn,
+            &surface,
+            "SELECT id, name AS label, lower(name) AS lower_name FROM v_items WHERE id < 0",
+            &BTreeMap::new(),
+            &SandboxQueryOptions::new(),
+        )
+        .await?;
+
+        assert!(!res.truncated);
+        assert!(res.rows.is_empty());
+        assert_eq!(res.columns, ["id", "label", "lower_name"]);
+
+        conn.close().await?;
+        Ok(())
     }
 }
