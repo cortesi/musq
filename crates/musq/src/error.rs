@@ -6,7 +6,7 @@ use std::{
 
 pub use crate::sqlite::error::{ExtendedErrCode, PrimaryErrCode};
 use crate::{
-    ForeignKeyViolation, SqliteDataType,
+    ActionCode, ForeignKeyViolation, SqliteDataType,
     sqlite::{Value, error::SqliteError},
 };
 
@@ -174,14 +174,55 @@ pub enum ModuleError {
     },
 }
 
+/// Structured denial metadata recorded by [`crate::ReadOnlySandbox`] when the
+/// SQLite authorizer refuses an operation during statement preparation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxDenial {
+    /// SQLite authorizer action code that was denied.
+    pub action: ActionCode,
+    /// Database name reported by SQLite (such as `"main"` or `"temp"`), if any.
+    pub db_name: Option<String>,
+    /// Denied table or view name reported by SQLite, if any.
+    pub table_name: Option<String>,
+    /// Denied column name reported by SQLite when non-empty, if any.
+    pub column_name: Option<String>,
+    /// Denied SQL function name reported by SQLite on [`ActionCode::Function`],
+    /// if any.
+    pub function_name: Option<String>,
+    /// SQLite error message reported when preparation aborted.
+    pub message: String,
+}
+
+impl SandboxDenial {
+    /// Return `true` when [`Self::action`] is a write, DDL, transaction,
+    /// `ATTACH`/`DETACH`, or `PRAGMA` operation rather than a read or function
+    /// call.
+    #[must_use]
+    pub const fn is_write_or_admin(&self) -> bool {
+        !matches!(
+            self.action,
+            ActionCode::Read
+                | ActionCode::Select
+                | ActionCode::Recursive
+                | ActionCode::Function
+                | ActionCode::Unknown(_)
+        )
+    }
+}
+
 /// Errors produced by [`crate::ReadOnlySandbox`] and [`crate::fleet_query`].
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum SandboxError {
-    /// Query was rejected by single-statement validation or the SQLite
-    /// authorizer.
+    /// Query was rejected before SQLite execution (for example by
+    /// single-statement validation, CTE collision checks, or view allowlist
+    /// lookup).
     #[error("sandbox query rejected: {0}")]
     Rejected(String),
+
+    /// Query was denied by the SQLite authorizer during statement preparation.
+    #[error("sandbox query denied: {}", .0.message)]
+    Denied(Box<SandboxDenial>),
 
     /// Query exceeded the configured statement timeout.
     #[error("sandbox query timed out: {0}")]

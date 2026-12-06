@@ -7,13 +7,15 @@ mod tests {
         ffi::OsString,
         fs,
         future::Ready,
+        io::ErrorKind,
         path::{Path, PathBuf},
         time::Duration,
     };
 
     use musq::{
-        Connection, Database, DatabaseOptions, DatabaseRegistry, Error, FunctionFlags, Musq,
-        Transaction, TransactionBehavior, Value, query, query_scalar,
+        Connection, Database, DatabaseOptions, DatabaseRegistry, Error, FunctionFlags, Module,
+        ModuleError, Musq, Transaction, TransactionBehavior, Value, ensure_no_live_wal, query,
+        query_scalar,
     };
     use tempfile::tempdir;
     use tokio::{sync::oneshot, time::timeout};
@@ -834,6 +836,128 @@ mod tests {
         assert!(matches!(mismatched, Error::IncompatibleFormat { .. }));
 
         db.close().await?;
+        Ok(())
+    }
+
+    /// Minimal test module for [`DatabaseRegistry::open_existing_with_module`].
+    struct GateTestModule;
+
+    impl Module for GateTestModule {
+        const ID: &str = "gate_test";
+        const TABLE_PREFIX: &str = "gt_";
+        const SCHEMA_VERSION: u32 = 1;
+
+        async fn install(tx: &mut Transaction<&mut Connection>) -> musq::Result<()> {
+            query("CREATE TABLE gt_items (id INTEGER PRIMARY KEY, label TEXT NOT NULL)")
+                .execute(&**tx)
+                .await?;
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn open_existing_writable_and_with_module_never_create_or_mutate_foreign_files()
+    -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let absent = dir.path().join("absent.db");
+        let empty_file = dir.path().join("empty.db");
+        let text_file = dir.path().join("text.db");
+        let foreign_db = dir.path().join("foreign.db");
+        let valid_db = dir.path().join("valid.db");
+        fs::write(&empty_file, b"")?;
+        fs::write(&text_file, b"not a sqlite database")?;
+
+        let registry = DatabaseRegistry::new();
+
+        let absent_err = registry
+            .open_existing_writable(&absent, DatabaseOptions::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(absent_err, Error::Io(ref e) if e.kind() == ErrorKind::NotFound));
+        assert!(!absent.exists());
+
+        let empty_err = registry
+            .open_existing_writable(&empty_file, DatabaseOptions::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(empty_err, Error::IncompatibleFormat { .. }));
+        assert_eq!(fs::metadata(&empty_file)?.len(), 0);
+
+        let text_err = registry
+            .open_existing_writable(&text_file, DatabaseOptions::new())
+            .await
+            .unwrap_err();
+        assert!(text_err.as_sqlite().is_some());
+        assert_eq!(fs::read(&text_file)?, b"not a sqlite database");
+        assert!(registry.is_empty().await);
+
+        {
+            let fdb = Database::open(&foreign_db, DatabaseOptions::new()).await?;
+            fdb.close().await?;
+            let vdb = Database::open(&valid_db, DatabaseOptions::new()).await?;
+            vdb.mount(GateTestModule).await?;
+            vdb.write(async |tx| {
+                query("INSERT INTO gt_items (id, label) VALUES (1, 'ok')")
+                    .execute(&**tx)
+                    .await?;
+                Ok::<_, Error>(())
+            })
+            .await?;
+            vdb.close().await?;
+        }
+
+        assert!(matches!(
+            registry
+                .open_existing_with_module::<GateTestModule>(&absent, DatabaseOptions::new())
+                .await
+                .unwrap_err(),
+            Error::Io(ref e) if e.kind() == ErrorKind::NotFound
+        ));
+        assert!(matches!(
+            registry
+                .open_existing_with_module::<GateTestModule>(&empty_file, DatabaseOptions::new())
+                .await
+                .unwrap_err(),
+            Error::Module(ModuleError::NotInstalled { .. })
+        ));
+        assert_eq!(fs::metadata(&empty_file)?.len(), 0);
+        assert!(
+            registry
+                .open_existing_with_module::<GateTestModule>(&text_file, DatabaseOptions::new())
+                .await
+                .unwrap_err()
+                .as_sqlite()
+                .is_some()
+        );
+        assert_eq!(fs::read(&text_file)?, b"not a sqlite database");
+        assert!(matches!(
+            registry
+                .open_existing_with_module::<GateTestModule>(&foreign_db, DatabaseOptions::new())
+                .await
+                .unwrap_err(),
+            Error::Module(ModuleError::NotInstalled { .. })
+        ));
+        assert!(registry.is_empty().await);
+
+        let first = registry
+            .open_existing_with_module::<GateTestModule>(&valid_db, DatabaseOptions::new())
+            .await?;
+        assert_eq!(registry.len().await, 1);
+        let second = registry
+            .open_existing_with_module::<GateTestModule>(&valid_db, DatabaseOptions::new())
+            .await?;
+        assert_eq!(registry.len().await, 1);
+        let label: String = query_scalar("SELECT label FROM gt_items WHERE id = 1")
+            .fetch_one(second.pool())
+            .await?;
+        assert_eq!(label, "ok");
+
+        assert!(ensure_no_live_wal(&valid_db).is_err());
+        let archive = dir.path().join("valid-archive.db");
+        first.export_archive(&archive).await?;
+        ensure_no_live_wal(&archive)?;
+
+        first.close().await?;
         Ok(())
     }
 }

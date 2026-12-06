@@ -1111,6 +1111,16 @@ impl Database {
     /// bootstrap and `_musq_modules` registry initialization.
     pub async fn open(path: impl AsRef<Path>, options: DatabaseOptions) -> crate::Result<Self>;
 
+    /// Open an existing SQLite database file writable without creating missing
+    /// files or mutating absent, empty, non-SQLite, or header-mismatched files.
+    ///
+    /// Probes the file read-only first to verify SQLite validity and configured
+    /// header expectations before opening the writable pool.
+    pub async fn open_existing(
+        path: impl AsRef<Path>,
+        options: DatabaseOptions,
+    ) -> crate::Result<Self>;
+
     /// Open an existing database file read-only using default options.
     ///
     /// Does not enforce `application_id` or `user_version`, allowing read-only
@@ -1284,6 +1294,28 @@ impl DatabaseRegistry {
     /// Construct an empty [`DatabaseRegistry`].
     #[must_use]
     pub fn new() -> Self;
+
+    /// Return a shared writable [`Database`] for an already-existing SQLite
+    /// file at `canonical` only if module `M` is already installed on it.
+    ///
+    /// When `canonical` is already live in this registry, verifies `M` on the
+    /// live read pool with no extra disk open. On a cache miss, probes
+    /// read-only before opening writable so absent, empty, non-SQLite, or
+    /// foreign databases are neither created, mutated, nor cached.
+    pub async fn open_existing_with_module<M: Module>(
+        &self,
+        canonical: &Path,
+        options: DatabaseOptions,
+    ) -> crate::Result<Database>;
+
+    /// Return a shared writable [`Database`] for an already-existing SQLite
+    /// file at `canonical` without creating missing files or mutating absent,
+    /// empty, non-SQLite, or header-mismatched files.
+    pub async fn open_existing_writable(
+        &self,
+        canonical: &Path,
+        options: DatabaseOptions,
+    ) -> crate::Result<Database>;
 
     /// Return a shared writable [`Database`] for `canonical`: the live database
     /// of the path, or a database opened with `options` when none lives, or
@@ -2765,14 +2797,45 @@ pub struct SandboxColumnInfo {
     pub description: Option<String>,
 }
 
+/// Structured denial metadata recorded by [`crate::ReadOnlySandbox`] when the
+/// SQLite authorizer refuses an operation during statement preparation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SandboxDenial {
+    /// SQLite authorizer action code that was denied.
+    pub action: ActionCode,
+    /// Database name reported by SQLite (such as `"main"` or `"temp"`), if any.
+    pub db_name: Option<String>,
+    /// Denied table or view name reported by SQLite, if any.
+    pub table_name: Option<String>,
+    /// Denied column name reported by SQLite when non-empty, if any.
+    pub column_name: Option<String>,
+    /// Denied SQL function name reported by SQLite on [`ActionCode::Function`],
+    /// if any.
+    pub function_name: Option<String>,
+    /// SQLite error message reported when preparation aborted.
+    pub message: String,
+}
+
+impl SandboxDenial {
+    /// Return `true` when [`Self::action`] is a write, DDL, transaction,
+    /// `ATTACH`/`DETACH`, or `PRAGMA` operation rather than a read or function
+    /// call.
+    #[must_use]
+    pub const fn is_write_or_admin(&self) -> bool;
+}
+
 /// Errors produced by [`crate::ReadOnlySandbox`] and [`crate::fleet_query`].
 #[derive(Debug, Display, std::error::Error)]
 #[non_exhaustive]
 pub enum SandboxError {
-    /// Query was rejected by single-statement validation or the SQLite
-    /// authorizer.
+    /// Query was rejected before SQLite execution (for example by
+    /// single-statement validation, CTE collision checks, or view allowlist
+    /// lookup).
     #[error("sandbox query rejected: {0}")]
     Rejected(String),
+    /// Query was denied by the SQLite authorizer during statement preparation.
+    #[error("sandbox query denied: {}", .0.message)]
+    Denied(Box<SandboxDenial>),
     /// Query exceeded the configured statement timeout.
     #[error("sandbox query timed out: {0}")]
     Timeout(String),
@@ -3418,6 +3481,13 @@ pub enum WalCheckpointMode {
     Truncate,
 }
 
+/// Refuse an immutable open when `path` has a live `-wal` or `-shm` sidecar.
+///
+/// SQLite reads an `immutable=1` database from its main file alone and ignores
+/// write-ahead log sidecars. Open without `immutable`, or checkpoint and export
+/// a standalone archive first.
+pub fn ensure_no_live_wal(path: &Path) -> crate::Result<()>;
+
 /// Execute one bounded read-only SQL query across multiple database files and
 /// merge rows with a leading `source_file` column while enforcing global row
 /// and byte caps.
@@ -3635,7 +3705,9 @@ pub mod error {
     //! Error types and result helpers.
     //! Types for working with errors produced by Musq.
 
-    pub use crate::{DecodeError, EncodeError, Error, ModuleError, Result, SandboxError};
+    pub use crate::{
+        DecodeError, EncodeError, Error, ModuleError, Result, SandboxDenial, SandboxError,
+    };
 
     /// Extended Sqlite error codes.
     ///

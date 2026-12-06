@@ -3,7 +3,7 @@
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::{Mutex, PoisonError},
+    sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
 
@@ -11,10 +11,10 @@ use futures_util::TryStreamExt;
 #[cfg(feature = "json")]
 use serde_json::{Number as JsonNumber, Value as JsonValue};
 
-use super::{Database, surface::QuerySurface};
+use super::{Database, ensure_no_live_wal, surface::QuerySurface};
 use crate::{
-    ActionCode, AuthResult, Connection, Error, Musq, Result, SandboxError, SqliteLimit, Text,
-    Value, error::PrimaryErrCode, query, query_as, quote_identifier,
+    ActionCode, AuthResult, Connection, Error, Musq, Result, SandboxDenial, SandboxError,
+    SqliteLimit, Text, Value, error::PrimaryErrCode, query, query_as, quote_identifier,
 };
 
 /// Default maximum rows returned by [`ReadOnlySandbox::query`] and
@@ -313,6 +313,9 @@ impl ReadOnlySandbox {
     /// Open a fresh hardened read-only SQLite connection configured with
     /// `options`.
     async fn open_conn(&self, options: &SandboxQueryOptions) -> Result<Connection> {
+        if self.immutable {
+            ensure_no_live_wal(&self.path)?;
+        }
         let musq_opts = Musq::new()
             .filename(&self.path)
             .read_only(true)
@@ -850,6 +853,8 @@ struct AuthorizerPolicy {
     /// Lowercased `main` table names already authorized through an allowlisted
     /// `TEMP` view during the active statement prepare.
     view_authorized_tables: Mutex<Vec<String>>,
+    /// First authorizer denial observed during the active statement prepare.
+    denied: Arc<Mutex<Option<SandboxDenial>>>,
 }
 
 impl AuthorizerPolicy {
@@ -859,6 +864,7 @@ impl AuthorizerPolicy {
         surface: &QuerySurface,
         cte_defs: &[CteDef],
         main_tables: &[String],
+        denied: Arc<Mutex<Option<SandboxDenial>>>,
     ) -> Self {
         let allowed_views = surface
             .allowed_views
@@ -900,6 +906,7 @@ impl AuthorizerPolicy {
             cte_names,
             readable_cte_names,
             view_authorized_tables: Mutex::new(Vec::new()),
+            denied,
         }
     }
 
@@ -934,7 +941,7 @@ impl AuthorizerPolicy {
         db_name: Option<&str>,
         trigger_or_view: Option<&str>,
     ) -> AuthResult {
-        match action {
+        let decision = match action {
             ActionCode::Select | ActionCode::Recursive => AuthResult::Ok,
             ActionCode::Read => self.authorize_read(arg1, arg2, db_name, trigger_or_view),
             ActionCode::Function => {
@@ -945,7 +952,26 @@ impl AuthorizerPolicy {
                 }
             }
             _ => AuthResult::Deny,
+        };
+        if decision == AuthResult::Deny {
+            self.record_denial(action, arg1, arg2, db_name);
         }
+        decision
+    }
+
+    /// Capture structured metadata for the first denied authorizer callback.
+    fn record_denial(
+        &self,
+        action: ActionCode,
+        arg1: Option<&str>,
+        arg2: Option<&str>,
+        db_name: Option<&str>,
+    ) {
+        let mut guard = self.denied.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.is_some() {
+            return;
+        }
+        *guard = Some(build_sandbox_denial(action, arg1, arg2, db_name));
     }
 
     /// Evaluate a `SQLITE_READ` callback, unconditionally denying
@@ -1170,25 +1196,40 @@ async fn execute_on_sandbox_conn(
         .await?;
     conn.set_limit(SqliteLimit::Attached, 0).await?;
 
-    let policy = AuthorizerPolicy::from_surface_for_query(surface, &cte_defs, &schema.main_tables);
+    let last_denial: Arc<Mutex<Option<SandboxDenial>>> = Arc::new(Mutex::new(None));
+    let policy = AuthorizerPolicy::from_surface_for_query(
+        surface,
+        &cte_defs,
+        &schema.main_tables,
+        Arc::clone(&last_denial),
+    );
     conn.set_authorizer(move |action, arg1, arg2, db_name, trigger_or_view| {
         policy.authorize(action, arg1, arg2, db_name, trigger_or_view)
     })
     .await?;
 
-    let columns = conn.prepare_columns(sql).await.map_err(map_sandbox_error)?;
+    clear_denial(&last_denial);
+    let columns = conn
+        .prepare_columns(sql)
+        .await
+        .map_err(|err| map_sandbox_error(err, &last_denial))?;
 
     let mut stmt = query(sql);
     for (name, val) in params {
         stmt = stmt.try_bind_named(name, val.clone())?;
     }
 
+    clear_denial(&last_denial);
     let mut stream = stmt.fetch(&*conn);
     let mut rows: Vec<Vec<Value>> = Vec::with_capacity(options.max_rows.min(1024));
     let mut approx_bytes = 0_usize;
     let mut truncated = false;
 
-    while let Some(row) = stream.try_next().await.map_err(map_sandbox_error)? {
+    while let Some(row) = stream
+        .try_next()
+        .await
+        .map_err(|err| map_sandbox_error(err, &last_denial))?
+    {
         if rows.len() >= options.max_rows {
             truncated = true;
             break;
@@ -1279,10 +1320,83 @@ async fn reject_colliding_main_objects(
     Ok(main_tables)
 }
 
+/// Convert an optional non-empty SQLite authorizer string into an owned
+/// [`String`].
+fn non_empty_str(value: Option<&str>) -> Option<String> {
+    value.filter(|s| !s.is_empty()).map(ToOwned::to_owned)
+}
+
+/// Build a [`SandboxDenial`] from one denied SQLite authorizer callback.
+fn build_sandbox_denial(
+    action: ActionCode,
+    arg1: Option<&str>,
+    arg2: Option<&str>,
+    db_name: Option<&str>,
+) -> SandboxDenial {
+    let (table_name, column_name, function_name) = match action {
+        ActionCode::Function => (None, None, non_empty_str(arg2)),
+        ActionCode::Read | ActionCode::Update => (non_empty_str(arg1), non_empty_str(arg2), None),
+        ActionCode::CreateIndex
+        | ActionCode::DropIndex
+        | ActionCode::CreateTempIndex
+        | ActionCode::DropTempIndex
+        | ActionCode::CreateTrigger
+        | ActionCode::DropTrigger
+        | ActionCode::CreateTempTrigger
+        | ActionCode::DropTempTrigger => (non_empty_str(arg2), None, None),
+        ActionCode::Insert
+        | ActionCode::Delete
+        | ActionCode::CreateTable
+        | ActionCode::DropTable
+        | ActionCode::CreateTempTable
+        | ActionCode::DropTempTable
+        | ActionCode::CreateView
+        | ActionCode::DropView
+        | ActionCode::CreateTempView
+        | ActionCode::DropTempView
+        | ActionCode::AlterTable
+        | ActionCode::Analyze
+        | ActionCode::Reindex
+        | ActionCode::CreateVtable
+        | ActionCode::DropVtable
+        | ActionCode::Copy => (non_empty_str(arg1), None, None),
+        ActionCode::Pragma
+        | ActionCode::Attach
+        | ActionCode::Detach
+        | ActionCode::Transaction
+        | ActionCode::Savepoint
+        | ActionCode::Select
+        | ActionCode::Recursive
+        | ActionCode::Unknown(_) => (None, None, None),
+    };
+    SandboxDenial {
+        action,
+        db_name: non_empty_str(db_name),
+        table_name,
+        column_name,
+        function_name,
+        message: String::new(),
+    }
+}
+
+/// Reset any previously captured authorizer denial before preparing SQL.
+fn clear_denial(slot: &Mutex<Option<SandboxDenial>>) {
+    *slot.lock().unwrap_or_else(PoisonError::into_inner) = None;
+}
+
+/// Take the captured authorizer denial, if any.
+fn take_denial(slot: &Mutex<Option<SandboxDenial>>) -> Option<SandboxDenial> {
+    slot.lock().unwrap_or_else(PoisonError::into_inner).take()
+}
+
 /// Map SQLite sandbox enforcement errors to typed [`SandboxError`] variants.
-fn map_sandbox_error(err: Error) -> Error {
+fn map_sandbox_error(err: Error, last_denial: &Mutex<Option<SandboxDenial>>) -> Error {
     if let Some(sqlite) = err.as_sqlite() {
         if sqlite.primary == PrimaryErrCode::Auth || sqlite.message.contains("not authorized") {
+            if let Some(mut denial) = take_denial(last_denial) {
+                denial.message = sqlite.message.clone();
+                return Error::Sandbox(SandboxError::Denied(Box::new(denial)));
+            }
             return Error::Sandbox(SandboxError::Rejected(sqlite.message.clone()));
         }
         if sqlite.primary == PrimaryErrCode::Interrupt {

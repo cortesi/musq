@@ -238,6 +238,38 @@ impl Database {
         })))
     }
 
+    /// Open an existing SQLite database file writable without creating missing
+    /// files or mutating absent, empty, non-SQLite, or header-mismatched files.
+    ///
+    /// Probes the file read-only first to verify SQLite validity and configured
+    /// header expectations before opening the writable pool.
+    pub async fn open_existing(path: impl AsRef<Path>, options: DatabaseOptions) -> Result<Self> {
+        let path = path.as_ref();
+        ensure_existing_nonempty_file(path)?;
+        let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        probe_existing_sqlite(&canonical, &options).await?;
+
+        let musq = build_writable_musq(&options).create_if_missing(false);
+        let pool = musq.clone().open(&canonical).await?;
+
+        if let Err(err) = init_writable_database(&pool, &canonical, &options).await {
+            let () = pool.close().await;
+            return Err(err);
+        }
+
+        let writer_opts = musq.filename(&canonical);
+        let writer = LazyWriter::new(writer_opts, options.writer_thread_name);
+
+        Ok(Self(Arc::new(DatabaseInner {
+            path: canonical,
+            pool,
+            writer: Some(writer),
+            surfaces: RwLock::new(IndexMap::new()),
+            read_only: false,
+            immutable: false,
+        })))
+    }
+
     /// Open an existing database file read-only using default options.
     ///
     /// Does not enforce `application_id` or `user_version`, allowing read-only
@@ -265,7 +297,7 @@ impl Database {
             )));
         }
         if immutable {
-            refuse_unsettled_wal(path)?;
+            ensure_no_live_wal(path)?;
         }
 
         let musq = Musq::new()
@@ -740,19 +772,93 @@ fn remove_sidecars(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Refuses an immutable open of `path` while its write-ahead log holds
-/// frames: SQLite reads an immutable database from its main file alone, so
-/// it would miss each commit that no checkpoint has copied there.
-fn refuse_unsettled_wal(path: &Path) -> Result<()> {
-    let wal = sidecar_path(path, "-wal");
-    match fs::metadata(&wal) {
-        Ok(meta) if meta.len() > 0 => Err(Error::Configuration(format!(
-            "database file `{}` has a write-ahead log with frames, which an immutable open \
-             does not read: open it without `immutable`, or export or checkpoint it first",
+/// Verify that `path` exists, is a regular file, and is non-empty.
+pub fn ensure_existing_file(path: &Path) -> Result<u64> {
+    let meta = fs::metadata(path)?;
+    if !meta.is_file() {
+        return Err(Error::Configuration(format!(
+            "database path `{}` is not a regular file",
             path.display()
-        ))),
-        _ => Ok(()),
+        )));
     }
+    Ok(meta.len())
+}
+
+/// Verify that `path` exists as a non-empty regular file.
+fn ensure_existing_nonempty_file(path: &Path) -> Result<()> {
+    if ensure_existing_file(path)? == 0 {
+        return Err(Error::IncompatibleFormat {
+            path: path.to_path_buf(),
+            reason: "database file is empty".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Probe an existing database read-only to confirm it is a readable SQLite file
+/// whose headers satisfy `options`, without mutating the file on disk.
+async fn probe_existing_sqlite(path: &Path, options: &DatabaseOptions) -> Result<()> {
+    let probe = Musq::new()
+        .read_only(true)
+        .busy_timeout(options.busy_timeout)
+        .max_connections(1)
+        .acquire_timeout(options.acquire_timeout)
+        .open(path)
+        .await?;
+    let check = async {
+        let _: i64 = query_scalar("SELECT COUNT(*) FROM sqlite_schema")
+            .fetch_one(&probe)
+            .await?;
+        verify_read_only_header(&probe, path, options).await
+    }
+    .await;
+    let () = probe.close().await;
+    check
+}
+
+/// Probe an existing database read-only to confirm module `M` is installed and
+/// headers satisfy `options`, without creating or mutating any file on disk.
+pub async fn probe_existing_with_module<M: Module>(
+    path: &Path,
+    options: &DatabaseOptions,
+) -> Result<()> {
+    if ensure_existing_file(path)? == 0 {
+        return Err(Error::Module(crate::ModuleError::NotInstalled {
+            module_id: M::ID.to_owned(),
+        }));
+    }
+    let probe = Musq::new()
+        .read_only(true)
+        .busy_timeout(options.busy_timeout)
+        .max_connections(1)
+        .acquire_timeout(options.acquire_timeout)
+        .open(path)
+        .await?;
+    let check = async {
+        module::verify_module_from_pool::<M>(&probe).await?;
+        verify_read_only_header(&probe, path, options).await
+    }
+    .await;
+    let () = probe.close().await;
+    check
+}
+
+/// Refuse an immutable open when `path` has a live `-wal` or `-shm` sidecar.
+///
+/// SQLite reads an `immutable=1` database from its main file alone and ignores
+/// write-ahead log sidecars. Open without `immutable`, or checkpoint and export
+/// a standalone archive first.
+pub fn ensure_no_live_wal(path: &Path) -> Result<()> {
+    let wal = sidecar_path(path, "-wal");
+    let shm = sidecar_path(path, "-shm");
+    if wal.exists() || shm.exists() {
+        return Err(Error::Configuration(format!(
+            "immutable=true is not permitted for live WAL database `{}`: open without \
+             `immutable`, or checkpoint and export a standalone archive first",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 /// Compute a SQLite sidecar path without requiring UTF-8 filenames.

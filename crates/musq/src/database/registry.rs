@@ -11,7 +11,7 @@ use std::{
 
 use tokio::sync::Mutex;
 
-use super::{Database, DatabaseInner};
+use super::{Database, DatabaseInner, Module, probe_existing_with_module};
 use crate::{DatabaseOptions, Result};
 
 /// On-disk identity of a database file so deleted-and-recreated paths do not
@@ -94,19 +94,69 @@ impl DatabaseRegistry {
         options: DatabaseOptions,
     ) -> Result<Database> {
         let mut guard = self.databases.lock().await;
-        guard.retain(|_, entry| entry.db.strong_count() > 0);
-        if let Some(entry) = guard.get(canonical)
-            && let Some(inner) = entry.db.upgrade()
-        {
-            let db = Database(inner);
-            let same_file = entry.identity.is_some() && entry.identity == file_identity(canonical);
-            if same_file && !db.pool().is_closed() {
-                return Ok(db);
-            }
+        if let Some(db) = live_entry(&mut guard, canonical) {
+            return Ok(db);
         }
-        guard.remove(canonical);
 
         let db = Database::open(canonical, options).await?;
+        guard.insert(
+            canonical.to_path_buf(),
+            RegisteredDb {
+                db: Arc::downgrade(&db.0),
+                identity: file_identity(canonical),
+            },
+        );
+        Ok(db)
+    }
+
+    /// Return a shared writable [`Database`] for an already-existing SQLite
+    /// file at `canonical` without creating missing files or mutating absent,
+    /// empty, non-SQLite, or header-mismatched files.
+    pub async fn open_existing_writable(
+        &self,
+        canonical: &Path,
+        options: DatabaseOptions,
+    ) -> Result<Database> {
+        let mut guard = self.databases.lock().await;
+        if let Some(db) = live_entry(&mut guard, canonical) {
+            return Ok(db);
+        }
+
+        let db = Database::open_existing(canonical, options).await?;
+        guard.insert(
+            canonical.to_path_buf(),
+            RegisteredDb {
+                db: Arc::downgrade(&db.0),
+                identity: file_identity(canonical),
+            },
+        );
+        Ok(db)
+    }
+
+    /// Return a shared writable [`Database`] for an already-existing SQLite
+    /// file at `canonical` only if module `M` is already installed on it.
+    ///
+    /// When `canonical` is already live in this registry, verifies `M` on the
+    /// live read pool with no extra disk open. On a cache miss, probes
+    /// read-only before opening writable so absent, empty, non-SQLite, or
+    /// foreign databases are neither created, mutated, nor cached.
+    pub async fn open_existing_with_module<M: Module>(
+        &self,
+        canonical: &Path,
+        options: DatabaseOptions,
+    ) -> Result<Database> {
+        let mut guard = self.databases.lock().await;
+        if let Some(db) = live_entry(&mut guard, canonical) {
+            db.verify_module::<M>().await?;
+            return Ok(db);
+        }
+
+        probe_existing_with_module::<M>(canonical, &options).await?;
+        let db = Database::open_existing(canonical, options).await?;
+        if let Err(err) = db.verify_module::<M>().await {
+            db.close().await.ok();
+            return Err(err);
+        }
         guard.insert(
             canonical.to_path_buf(),
             RegisteredDb {
@@ -137,4 +187,21 @@ impl DatabaseRegistry {
     pub async fn is_empty(&self) -> bool {
         self.len().await == 0
     }
+}
+
+/// Prune dropped handles and return a live [`Database`] for `canonical` when
+/// its on-disk identity still matches and its pool is open.
+fn live_entry(guard: &mut HashMap<PathBuf, RegisteredDb>, canonical: &Path) -> Option<Database> {
+    guard.retain(|_, entry| entry.db.strong_count() > 0);
+    if let Some(entry) = guard.get(canonical)
+        && let Some(inner) = entry.db.upgrade()
+    {
+        let db = Database(inner);
+        let same_file = entry.identity.is_some() && entry.identity == file_identity(canonical);
+        if same_file && !db.pool().is_closed() {
+            return Some(db);
+        }
+    }
+    guard.remove(canonical);
+    None
 }

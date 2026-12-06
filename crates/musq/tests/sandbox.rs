@@ -12,9 +12,10 @@ mod tests {
     };
 
     use musq::{
-        Connection, Database, DatabaseOptions, Error, FunctionFlags, Module, QuerySurface,
-        ReadOnlySandbox, Result, SandboxColumnInfo, SandboxError, SandboxQueryOptions,
-        SandboxTableInfo, Text, Transaction, Value, fleet_query, query, query_as,
+        ActionCode, Connection, Database, DatabaseOptions, Error, FunctionFlags, Module,
+        QuerySurface, ReadOnlySandbox, Result, SandboxColumnInfo, SandboxError,
+        SandboxQueryOptions, SandboxTableInfo, Text, Transaction, Value, ensure_no_live_wal,
+        fleet_query, query, query_as,
     };
     use tempfile::tempdir;
 
@@ -233,7 +234,7 @@ mod tests {
         let empty = BTreeMap::new();
         let opts = SandboxQueryOptions::new();
 
-        let forbidden_queries = [
+        let authorizer_denied_queries = [
             "SELECT * FROM _musq_modules",
             "SELECT * FROM sqlite_schema",
             "SELECT * FROM sqlite_master",
@@ -247,12 +248,23 @@ mod tests {
             "PRAGMA user_version",
             "ATTACH DATABASE ':memory:' AS extra",
             "SELECT sqlite_version()",
+        ];
+
+        for sql in authorizer_denied_queries {
+            let err = sandbox.query(sql, &empty, &opts).await.unwrap_err();
+            assert!(
+                matches!(err, Error::Sandbox(SandboxError::Denied(_))),
+                "expected SandboxError::Denied for `{sql}`, got: {err:?}"
+            );
+        }
+
+        let pre_rejected_queries = [
             "SELECT * FROM v_a_items; SELECT * FROM v_b_tags",
             "   ;  ",
             "/* unterminated",
         ];
 
-        for sql in forbidden_queries {
+        for sql in pre_rejected_queries {
             let err = sandbox.query(sql, &empty, &opts).await.unwrap_err();
             assert!(
                 matches!(err, Error::Sandbox(SandboxError::Rejected(_))),
@@ -274,7 +286,7 @@ mod tests {
         ] {
             let err = hard_sandbox.query(sql, &empty, &opts).await.unwrap_err();
             assert!(
-                matches!(err, Error::Sandbox(SandboxError::Rejected(_))),
+                matches!(err, Error::Sandbox(SandboxError::Denied(_))),
                 "expected hard denial for `{sql}`, got: {err:?}"
             );
         }
@@ -482,7 +494,7 @@ mod tests {
             .query("SELECT secret FROM main.v_evil", &empty, &opts)
             .await
             .unwrap_err();
-        assert!(matches!(err, Error::Sandbox(SandboxError::Rejected(_))));
+        assert!(matches!(err, Error::Sandbox(SandboxError::Denied(_))));
         let ok_res = table_sandbox
             .query("SELECT ok FROM v_evil", &empty, &opts)
             .await?;
@@ -592,12 +604,12 @@ mod tests {
             .await?;
         assert_eq!(ok.rows.len(), 1);
 
-        // Excluded view is rejected by the authorizer.
+        // Excluded view is denied by the authorizer.
         let denied = sandbox
             .query("SELECT id FROM v_wf_runs", &empty, &opts)
             .await
             .unwrap_err();
-        assert!(matches!(denied, Error::Sandbox(SandboxError::Rejected(_))));
+        assert!(matches!(denied, Error::Sandbox(SandboxError::Denied(_))));
 
         // Catalog lists only retained views and refuses excluded views.
         let tables = sandbox.tables().await?;
@@ -792,8 +804,8 @@ mod tests {
         ] {
             let err = sandbox.query(sql, &empty, &opts).await.unwrap_err();
             assert!(
-                matches!(err, Error::Sandbox(SandboxError::Rejected(_))),
-                "expected SandboxError::Rejected for `{sql}`, got {err:?}"
+                matches!(err, Error::Sandbox(SandboxError::Denied(_))),
+                "expected SandboxError::Denied for `{sql}`, got {err:?}"
             );
         }
 
@@ -1181,10 +1193,117 @@ mod tests {
         for sql in forbidden_cte_queries {
             let err = sandbox.query(sql, &empty, &opts).await.unwrap_err();
             assert!(
-                matches!(err, Error::Sandbox(SandboxError::Rejected(_))),
-                "expected SandboxError::Rejected for `{sql}`, got: {err:?}"
+                matches!(
+                    err,
+                    Error::Sandbox(SandboxError::Rejected(_) | SandboxError::Denied(_))
+                ),
+                "expected SandboxError::Rejected or Denied for `{sql}`, got: {err:?}"
             );
         }
+
+        db.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn authorizer_denials_return_structured_sandbox_denial_metadata() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let db_path = dir.path().join("structured_denial.db");
+        let db = seed_db(&db_path, "sd").await?;
+        let sandbox = ReadOnlySandbox::new(&db);
+        let empty = BTreeMap::new();
+        let opts = SandboxQueryOptions::new();
+
+        let err = sandbox
+            .query("SELECT payload FROM a_secrets", &empty, &opts)
+            .await
+            .unwrap_err();
+        match err {
+            Error::Sandbox(SandboxError::Denied(denial)) => {
+                assert_eq!(denial.action, ActionCode::Read);
+                assert_eq!(denial.db_name.as_deref(), Some("main"));
+                assert_eq!(denial.table_name.as_deref(), Some("a_secrets"));
+                assert_eq!(denial.column_name.as_deref(), Some("payload"));
+                assert_eq!(denial.function_name, None);
+                assert!(!denial.is_write_or_admin());
+                assert!(!denial.message.is_empty());
+            }
+            other => panic!("expected SandboxError::Denied, got {other:?}"),
+        }
+
+        let err = sandbox
+            .query(
+                "WITH c AS (SELECT id FROM v_a_items)
+                 SELECT * FROM c JOIN (SELECT count(*) AS n FROM a_secrets)",
+                &empty,
+                &opts,
+            )
+            .await
+            .unwrap_err();
+        match err {
+            Error::Sandbox(SandboxError::Denied(denial)) => {
+                assert_eq!(denial.action, ActionCode::Read);
+                assert_eq!(denial.db_name, None);
+                assert_eq!(denial.table_name.as_deref(), Some("a_secrets"));
+                assert_eq!(denial.column_name, None);
+                assert_eq!(denial.function_name, None);
+                assert!(!denial.is_write_or_admin());
+            }
+            other => panic!("expected SandboxError::Denied, got {other:?}"),
+        }
+
+        let err = sandbox
+            .query("SELECT sqlite_version()", &empty, &opts)
+            .await
+            .unwrap_err();
+        match err {
+            Error::Sandbox(SandboxError::Denied(denial)) => {
+                assert_eq!(denial.action, ActionCode::Function);
+                assert_eq!(denial.function_name.as_deref(), Some("sqlite_version"));
+                assert_eq!(denial.table_name, None);
+                assert!(!denial.is_write_or_admin());
+            }
+            other => panic!("expected SandboxError::Denied, got {other:?}"),
+        }
+
+        let err = sandbox
+            .query("DELETE FROM a_items", &empty, &opts)
+            .await
+            .unwrap_err();
+        match err {
+            Error::Sandbox(SandboxError::Denied(denial)) => {
+                assert_eq!(denial.action, ActionCode::Delete);
+                assert_eq!(denial.table_name.as_deref(), Some("a_items"));
+                assert!(denial.is_write_or_admin());
+            }
+            other => panic!("expected SandboxError::Denied, got {other:?}"),
+        }
+
+        let err = sandbox
+            .query("PRAGMA user_version", &empty, &opts)
+            .await
+            .unwrap_err();
+        match err {
+            Error::Sandbox(SandboxError::Denied(denial)) => {
+                assert_eq!(denial.action, ActionCode::Pragma);
+                assert!(denial.is_write_or_admin());
+            }
+            other => panic!("expected SandboxError::Denied, got {other:?}"),
+        }
+
+        ensure_no_live_wal(&db_path).expect_err("live WAL sidecars refused");
+        let imm_live = ReadOnlySandbox::from_surface(&db_path, true, db.query_surface());
+        let wal_err = imm_live.query("SELECT 1", &empty, &opts).await.unwrap_err();
+        assert!(matches!(wal_err, Error::Configuration(_)), "{wal_err:?}");
+
+        let archive = dir.path().join("archive.db");
+        db.export_archive(&archive).await?;
+        ensure_no_live_wal(&archive)?;
+        let imm_archive = ReadOnlySandbox::from_surface(&archive, true, db.query_surface());
+        let res = imm_archive
+            .query("SELECT count(*) FROM v_a_items", &empty, &opts)
+            .await?;
+        assert_eq!(res.rows[0][0].int64()?, 5);
 
         db.close().await?;
         Ok(())
