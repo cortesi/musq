@@ -3,6 +3,7 @@
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
+    sync::{Mutex, PoisonError},
     time::Duration,
 };
 
@@ -575,7 +576,264 @@ fn advance_sql_token(bytes: &[u8], pos: usize) -> usize {
     pos + 1
 }
 
-/// Authorizer allowlists derived from a [`QuerySurface`].
+/// Common Table Expression (`WITH`) definition extracted from a SQL statement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CteDef {
+    /// Unquoted CTE identifier name as resolved by SQLite.
+    name: String,
+    /// `true` when defined at parenthesis depth 0 (in scope for the entire
+    /// statement, shadowing any unqualified `main` table of the same name).
+    top_level: bool,
+}
+
+/// Minimal SQL token used to scan `WITH` clauses and CTE names.
+enum SqlToken {
+    /// Unquoted identifier or keyword.
+    Word(String),
+    /// Quoted identifier (`"..."`, `` `...` ``, or `[...]`), unescaped.
+    QuotedIdent(String),
+    /// Opening parenthesis `(`.
+    LParen,
+    /// Closing parenthesis `)`.
+    RParen,
+    /// Comma `,`.
+    Comma,
+    /// String literal or punctuation other than `(`, `)`, `,`.
+    Other,
+}
+
+/// Extract all Common Table Expression definitions declared by `WITH` clauses
+/// anywhere in `sql` (including nested subqueries).
+fn extract_cte_defs(sql: &str) -> Result<Vec<CteDef>> {
+    let tokens = tokenize_cte_sql(sql)?;
+    let mut defs = Vec::new();
+    parse_cte_defs(&tokens, 0, &mut defs);
+    Ok(defs)
+}
+
+/// Tokenize `sql` into coarse tokens for `WITH` clause scanning while ignoring
+/// comments and string literals.
+fn tokenize_cte_sql(sql: &str) -> Result<Vec<SqlToken>> {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut pos = 0;
+    let mut tokens = Vec::new();
+
+    while pos < len {
+        let ch = bytes[pos];
+        if ch.is_ascii_whitespace() {
+            pos += 1;
+            continue;
+        }
+        if let Some(next_pos) = skip_comment(bytes, pos)? {
+            pos = next_pos;
+            continue;
+        }
+        if ch == b'\'' {
+            pos = advance_sql_token(bytes, pos);
+            tokens.push(SqlToken::Other);
+            continue;
+        }
+        if matches!(ch, b'"' | b'`') {
+            let (ident, next_pos) = read_quoted_ident(sql, pos, ch);
+            tokens.push(SqlToken::QuotedIdent(ident));
+            pos = next_pos;
+            continue;
+        }
+        if ch == b'[' {
+            let (ident, next_pos) = read_bracketed_ident(sql, pos);
+            tokens.push(SqlToken::QuotedIdent(ident));
+            pos = next_pos;
+            continue;
+        }
+        if ch.is_ascii_alphabetic() || ch == b'_' {
+            let start = pos;
+            pos += 1;
+            while pos < len
+                && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_' || bytes[pos] == b'$')
+            {
+                pos += 1;
+            }
+            tokens.push(SqlToken::Word(sql[start..pos].to_owned()));
+            continue;
+        }
+        tokens.push(match ch {
+            b'(' => SqlToken::LParen,
+            b')' => SqlToken::RParen,
+            b',' => SqlToken::Comma,
+            _ => SqlToken::Other,
+        });
+        pos += 1;
+    }
+
+    Ok(tokens)
+}
+
+/// Read a double-quoted or backtick-quoted SQL identifier starting at `pos`,
+/// unescaping doubled quote characters.
+fn read_quoted_ident(sql: &str, pos: usize, quote: u8) -> (String, usize) {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut cursor = pos + 1;
+    let mut out = String::new();
+    while cursor < len {
+        if bytes[cursor] == quote {
+            if cursor + 1 < len && bytes[cursor + 1] == quote {
+                out.push(quote as char);
+                cursor += 2;
+            } else {
+                return (out, cursor + 1);
+            }
+        } else {
+            let ch = sql[cursor..].chars().next().unwrap_or_default();
+            out.push(ch);
+            cursor += ch.len_utf8();
+        }
+    }
+    (out, len)
+}
+
+/// Read a bracketed `[...]` SQL identifier starting at `pos`.
+fn read_bracketed_ident(sql: &str, pos: usize) -> (String, usize) {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut cursor = pos + 1;
+    while cursor < len {
+        if bytes[cursor] == b']' {
+            return (sql[pos + 1..cursor].to_owned(), cursor + 1);
+        }
+        cursor += 1;
+    }
+    (sql[pos + 1..len].to_owned(), len)
+}
+
+/// Scan `tokens` starting at parenthesis nesting `base_depth` and append every
+/// `WITH`-declared [`CteDef`] into `out`.
+fn parse_cte_defs(tokens: &[SqlToken], base_depth: usize, out: &mut Vec<CteDef>) {
+    let mut idx = 0;
+    let mut depth = base_depth;
+    while idx < tokens.len() {
+        match &tokens[idx] {
+            SqlToken::LParen => {
+                depth += 1;
+                idx += 1;
+            }
+            SqlToken::RParen => {
+                depth = depth.saturating_sub(1);
+                idx += 1;
+            }
+            SqlToken::Word(word) if word.eq_ignore_ascii_case("WITH") => {
+                idx = parse_with_clause(tokens, idx + 1, depth, out);
+            }
+            _ => {
+                idx += 1;
+            }
+        }
+    }
+}
+
+/// Parse one `WITH [RECURSIVE] cte_1 AS (...), cte_2 AS (...)` clause starting
+/// immediately after the `WITH` token, returning the index after the clause.
+fn parse_with_clause(
+    tokens: &[SqlToken],
+    mut idx: usize,
+    depth: usize,
+    out: &mut Vec<CteDef>,
+) -> usize {
+    if matches!(
+        tokens.get(idx),
+        Some(SqlToken::Word(word)) if word.eq_ignore_ascii_case("RECURSIVE")
+    ) {
+        idx += 1;
+    }
+
+    while let Some(name) = token_ident(tokens.get(idx)) {
+        idx += 1;
+
+        // Skip optional `(col1, col2, ...)` column list.
+        if matches!(tokens.get(idx), Some(SqlToken::LParen)) {
+            idx = skip_balanced_parens(tokens, idx);
+        }
+
+        if !matches!(
+            tokens.get(idx),
+            Some(SqlToken::Word(word)) if word.eq_ignore_ascii_case("AS")
+        ) {
+            break;
+        }
+        idx += 1;
+
+        out.push(CteDef {
+            name: name.to_owned(),
+            top_level: depth == 0,
+        });
+
+        // Skip optional `[NOT] MATERIALIZED` modifier.
+        if matches!(
+            tokens.get(idx),
+            Some(SqlToken::Word(word)) if word.eq_ignore_ascii_case("NOT")
+        ) {
+            idx += 1;
+        }
+        if matches!(
+            tokens.get(idx),
+            Some(SqlToken::Word(word)) if word.eq_ignore_ascii_case("MATERIALIZED")
+        ) {
+            idx += 1;
+        }
+
+        if !matches!(tokens.get(idx), Some(SqlToken::LParen)) {
+            break;
+        }
+        let body_start = idx + 1;
+        let body_end = skip_balanced_parens(tokens, idx);
+        if body_end > body_start {
+            let inner_end = body_end.saturating_sub(1);
+            parse_cte_defs(&tokens[body_start..inner_end], depth + 1, out);
+        }
+        idx = body_end;
+
+        if matches!(tokens.get(idx), Some(SqlToken::Comma)) {
+            idx += 1;
+        } else {
+            break;
+        }
+    }
+
+    idx
+}
+
+/// Return the identifier text of a `Word` or `QuotedIdent` token.
+fn token_ident(token: Option<&SqlToken>) -> Option<&str> {
+    match token {
+        Some(SqlToken::Word(name) | SqlToken::QuotedIdent(name)) => Some(name.as_str()),
+        _ => None,
+    }
+}
+
+/// Advance from an opening `LParen` at `start` to the token immediately after
+/// its matching `RParen` (or `tokens.len()` if unbalanced).
+fn skip_balanced_parens(tokens: &[SqlToken], start: usize) -> usize {
+    let mut idx = start;
+    let mut nested = 0_usize;
+    while idx < tokens.len() {
+        match tokens[idx] {
+            SqlToken::LParen => nested += 1,
+            SqlToken::RParen => {
+                nested = nested.saturating_sub(1);
+                if nested == 0 {
+                    return idx + 1;
+                }
+            }
+            _ => {}
+        }
+        idx += 1;
+    }
+    tokens.len()
+}
+
+/// Authorizer allowlists derived from a [`QuerySurface`] and the active query's
+/// `WITH` clauses.
 struct AuthorizerPolicy {
     /// Lowercased `TEMP` view names exposed to queries.
     allowed_views: Vec<String>,
@@ -583,11 +841,25 @@ struct AuthorizerPolicy {
     count_only_tables: Vec<String>,
     /// Lowercased SQL function names allowed in expressions.
     allowed_functions: Vec<String>,
+    /// Lowercased CTE names declared anywhere in the query (used to recognize
+    /// SQLite's `trigger_or_view` context during post-flattening probes).
+    cte_names: Vec<String>,
+    /// Lowercased CTE names safe to authorize for SQLite's unflattened-CTE
+    /// empty-column probes (`db_name == None && arg2 == ""`).
+    readable_cte_names: Vec<String>,
+    /// Lowercased `main` table names already authorized through an allowlisted
+    /// `TEMP` view during the active statement prepare.
+    view_authorized_tables: Mutex<Vec<String>>,
 }
 
 impl AuthorizerPolicy {
-    /// Compile an [`AuthorizerPolicy`] from `surface`.
-    fn from_surface(surface: &QuerySurface) -> Self {
+    /// Compile an [`AuthorizerPolicy`] from `surface`, extracted `cte_defs`,
+    /// and persistent `main` table names.
+    fn from_surface_for_query(
+        surface: &QuerySurface,
+        cte_defs: &[CteDef],
+        main_tables: &[String],
+    ) -> Self {
         let allowed_views = surface
             .allowed_views
             .iter()
@@ -608,11 +880,49 @@ impl AuthorizerPolicy {
                 allowed_functions.push(lower);
             }
         }
+        let mut cte_names = Vec::new();
+        let mut readable_cte_names = Vec::new();
+        for def in cte_defs {
+            let lower = def.name.to_ascii_lowercase();
+            if !cte_names.contains(&lower) {
+                cte_names.push(lower.clone());
+            }
+            if (def.top_level || !contains_ascii_ci(main_tables, &def.name))
+                && !readable_cte_names.contains(&lower)
+            {
+                readable_cte_names.push(lower);
+            }
+        }
         Self {
             allowed_views,
             count_only_tables,
             allowed_functions,
+            cte_names,
+            readable_cte_names,
+            view_authorized_tables: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Record a `main` table name that was explicitly authorized via an
+    /// allowlisted `TEMP` view during this prepare.
+    fn record_view_authorized_table(&self, table: &str) {
+        let mut guard = self
+            .view_authorized_tables
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !contains_ascii_ci(&guard, table) {
+            guard.push(table.to_ascii_lowercase());
+        }
+    }
+
+    /// Return `true` if `table` was already authorized via an allowlisted
+    /// `TEMP` view during this prepare.
+    fn is_view_authorized_table(&self, table: &str) -> bool {
+        let guard = self
+            .view_authorized_tables
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        contains_ascii_ci(&guard, table)
     }
 
     /// Evaluate one SQLite authorizer callback invocation.
@@ -656,15 +966,33 @@ impl AuthorizerPolicy {
             matches!(db_name, Some("main") | None) && arg1.is_some_and(is_builtin_table_function);
         let via_allowed_view =
             trigger_or_view.is_some_and(|view| contains_ascii_ci(&self.allowed_views, view));
-        let count_star_probe = db_name == Some("main")
+
+        if via_allowed_view
+            && db_name == Some("main")
+            && let Some(table) = arg1
+        {
+            self.record_view_authorized_table(table);
+        }
+
+        let in_outer_or_cte_context = trigger_or_view.is_none()
+            || trigger_or_view.is_some_and(|ctx| contains_ascii_ci(&self.cte_names, ctx));
+        let reading_cte = db_name.is_none()
             && arg2 == Some("")
-            && trigger_or_view.is_none()
-            && arg1.is_some_and(|table| contains_ascii_ci(&self.count_only_tables, table));
+            && in_outer_or_cte_context
+            && arg1.is_some_and(|name| contains_ascii_ci(&self.readable_cte_names, name));
+        let flattened_view_or_count_probe = db_name == Some("main")
+            && arg2 == Some("")
+            && in_outer_or_cte_context
+            && arg1.is_some_and(|table| {
+                contains_ascii_ci(&self.count_only_tables, table)
+                    || self.is_view_authorized_table(table)
+            });
 
         if reading_allowed_temp_view
             || reading_builtin_table_func
             || via_allowed_view
-            || count_star_probe
+            || reading_cte
+            || flattened_view_or_count_probe
         {
             AuthResult::Ok
         } else {
@@ -696,13 +1024,23 @@ fn contains_ascii_ci(haystack: &[String], needle: &str) -> bool {
         .any(|item| item.eq_ignore_ascii_case(needle))
 }
 
+/// Schema names inspected on a sandbox connection before attaching the
+/// authorizer.
+struct SandboxSchemaNames {
+    /// Persistent `main` table names (used to distinguish nested CTEs from
+    /// unqualified `main` table reads).
+    main_tables: Vec<String>,
+    /// `TEMP` view names currently defined on the connection.
+    temp_views: Vec<String>,
+}
+
 /// Run pre-authorizer hooks, create `TEMP` views, reject colliding `main`
 /// objects, and enable `PRAGMA query_only = ON`.
 async fn install_surface_views(
     conn: &mut Connection,
     surface: &QuerySurface,
     sql_hint: &str,
-) -> Result<()> {
+) -> Result<SandboxSchemaNames> {
     for hook in &surface.prepare_hooks {
         hook(conn, sql_hint).await?;
     }
@@ -713,9 +1051,19 @@ async fn install_surface_views(
         }
     }
 
-    reject_colliding_main_objects(conn, &surface.allowed_views).await?;
+    let main_tables = reject_colliding_main_objects(conn, &surface.allowed_views).await?;
+    let temp_views: Vec<String> =
+        query_as::<(String,)>("SELECT name FROM temp.sqlite_schema WHERE type = 'view'")
+            .fetch_all(&*conn)
+            .await?
+            .into_iter()
+            .map(|(name,)| name)
+            .collect();
     query("PRAGMA query_only = ON").execute(&*conn).await?;
-    Ok(())
+    Ok(SandboxSchemaNames {
+        main_tables,
+        temp_views,
+    })
 }
 
 /// Introspect all allowlisted views on a trusted read-only connection.
@@ -723,7 +1071,7 @@ async fn introspect_allowed_tables(
     conn: &mut Connection,
     surface: &QuerySurface,
 ) -> Result<Vec<SandboxTableInfo>> {
-    install_surface_views(conn, surface, "").await?;
+    let _schema = install_surface_views(conn, surface, "").await?;
     let mut tables = Vec::with_capacity(surface.allowed_views.len());
     for view_name in &surface.allowed_views {
         if let Some(schema) = introspect_view_schema(conn, surface, view_name).await? {
@@ -743,7 +1091,7 @@ async fn introspect_allowed_schema(
     surface: &QuerySurface,
     allowed_name: &str,
 ) -> Result<SandboxTableSchema> {
-    install_surface_views(conn, surface, "").await?;
+    let _schema = install_surface_views(conn, surface, "").await?;
     introspect_view_schema(conn, surface, allowed_name)
         .await?
         .ok_or_else(|| {
@@ -808,7 +1156,9 @@ async fn execute_on_sandbox_conn(
     params: &BTreeMap<String, Value>,
     options: &SandboxQueryOptions,
 ) -> Result<SandboxQueryResult> {
-    install_surface_views(conn, surface, sql).await?;
+    let schema = install_surface_views(conn, surface, sql).await?;
+    let cte_defs = extract_cte_defs(sql)?;
+    reject_colliding_cte_names(&cte_defs, &surface.allowed_views, &schema.temp_views)?;
 
     conn.set_limit(SqliteLimit::Length, options.limit_length)
         .await?;
@@ -820,7 +1170,7 @@ async fn execute_on_sandbox_conn(
         .await?;
     conn.set_limit(SqliteLimit::Attached, 0).await?;
 
-    let policy = AuthorizerPolicy::from_surface(surface);
+    let policy = AuthorizerPolicy::from_surface_for_query(surface, &cte_defs, &schema.main_tables);
     conn.set_authorizer(move |action, arg1, arg2, db_name, trigger_or_view| {
         policy.authorize(action, arg1, arg2, db_name, trigger_or_view)
     })
@@ -865,15 +1215,52 @@ async fn execute_on_sandbox_conn(
     })
 }
 
+/// Reject CTE names that collide with an allowlisted or `TEMP` sandbox view
+/// (which would spoof SQLite's `trigger_or_view` authorizer context) or with a
+/// built-in table-valued function such as `json_each` or `json_tree`.
+fn reject_colliding_cte_names(
+    cte_defs: &[CteDef],
+    allowed_views: &[String],
+    temp_views: &[String],
+) -> Result<()> {
+    for def in cte_defs {
+        if contains_ascii_ci(allowed_views, &def.name) || contains_ascii_ci(temp_views, &def.name) {
+            return Err(Error::Sandbox(SandboxError::Rejected(format!(
+                "CTE `{}` collides with a sandbox view",
+                def.name
+            ))));
+        }
+        if is_forbidden_catalog_table(&def.name) {
+            return Err(Error::Sandbox(SandboxError::Rejected(format!(
+                "CTE `{}` collides with a forbidden catalog table",
+                def.name
+            ))));
+        }
+        if is_builtin_table_function(&def.name) {
+            return Err(Error::Sandbox(SandboxError::Rejected(format!(
+                "CTE `{}` collides with a built-in table function",
+                def.name
+            ))));
+        }
+    }
+    Ok(())
+}
+
 /// Reject execution when `main.sqlite_schema` defines a persistent view whose
 /// name collides with an allowlisted `TEMP` view (which could spoof
 /// `trigger_or_view`), or a table or view whose name collides with a built-in
 /// table-valued function such as `json_each` or `json_tree`.
-async fn reject_colliding_main_objects(conn: &Connection, allowed_views: &[String]) -> Result<()> {
+///
+/// Returns the names of persistent tables in `main.sqlite_schema`.
+async fn reject_colliding_main_objects(
+    conn: &Connection,
+    allowed_views: &[String],
+) -> Result<Vec<String>> {
     let main_objects: Vec<(String, String)> =
         query_as("SELECT type, name FROM main.sqlite_schema WHERE type IN ('table', 'view')")
             .fetch_all(conn)
             .await?;
+    let mut main_tables = Vec::new();
     for (obj_type, obj_name) in main_objects {
         if obj_type == "view" && contains_ascii_ci(allowed_views, &obj_name) {
             return Err(Error::Sandbox(SandboxError::Rejected(format!(
@@ -885,8 +1272,11 @@ async fn reject_colliding_main_objects(conn: &Connection, allowed_views: &[Strin
                 "main schema contains {obj_type} `{obj_name}` colliding with built-in table function"
             ))));
         }
+        if obj_type == "table" {
+            main_tables.push(obj_name);
+        }
     }
-    Ok(())
+    Ok(main_tables)
 }
 
 /// Map SQLite sandbox enforcement errors to typed [`SandboxError`] variants.
@@ -999,7 +1389,8 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::{
-        QuerySurface, SandboxQueryOptions, execute_on_sandbox_conn, validate_single_statement,
+        CteDef, QuerySurface, SandboxQueryOptions, execute_on_sandbox_conn, extract_cte_defs,
+        validate_single_statement,
     };
     use crate::{Connection, Musq, query};
 
@@ -1040,6 +1431,50 @@ mod tests {
         assert_eq!(res.columns, ["id", "label", "lower_name"]);
 
         conn.close().await?;
+        Ok(())
+    }
+
+    #[test]
+    fn cte_extractor_parses_top_level_nested_quoted_and_materialized_ctes() -> anyhow::Result<()> {
+        let simple = extract_cte_defs(
+            "WITH RECURSIVE c1(a, b) AS MATERIALIZED (SELECT 1, 2), \
+             \"c\"\"2\" AS NOT MATERIALIZED (SELECT a FROM c1), \
+             [c3] AS (WITH inner_cte AS (SELECT 1) SELECT * FROM inner_cte) \
+             SELECT * FROM [c3] WHERE 'WITH fake AS (SELECT 1)' != ''",
+        )?;
+        assert_eq!(
+            simple,
+            vec![
+                CteDef {
+                    name: "c1".to_owned(),
+                    top_level: true,
+                },
+                CteDef {
+                    name: "c\"2".to_owned(),
+                    top_level: true,
+                },
+                CteDef {
+                    name: "c3".to_owned(),
+                    top_level: true,
+                },
+                CteDef {
+                    name: "inner_cte".to_owned(),
+                    top_level: false,
+                },
+            ]
+        );
+
+        let explained = extract_cte_defs(
+            "EXPLAIN QUERY PLAN /* comment */ WITH `bt` AS (SELECT 1) SELECT * FROM `bt`",
+        )?;
+        assert_eq!(
+            explained,
+            vec![CteDef {
+                name: "bt".to_owned(),
+                top_level: true,
+            }]
+        );
+
         Ok(())
     }
 }

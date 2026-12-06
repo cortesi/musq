@@ -955,4 +955,238 @@ mod tests {
         db.close().await?;
         Ok(())
     }
+
+    /// Build a unioned two-surface sandbox (`v_outer -> v_inner ->
+    /// main.a_items` joined with `v_b_tags`) without `count_only_tables`.
+    fn nested_view_cte_sandbox(path: &Path) -> ReadOnlySandbox {
+        let inner_surface = QuerySurface::new()
+            .with_temp_view("CREATE TEMP VIEW v_inner AS SELECT id, name FROM main.a_items;")
+            .with_allowed_view("v_inner");
+        let outer_surface = QuerySurface::new()
+            .with_temp_view(
+                "CREATE TEMP VIEW v_b_tags AS SELECT id, item_id, tag FROM main.b_tags;",
+            )
+            .with_temp_view(
+                "CREATE TEMP VIEW v_outer AS
+                 SELECT i.id, i.name, b.tag
+                 FROM v_inner i
+                 JOIN v_b_tags b ON b.item_id = i.id;",
+            )
+            .with_allowed_views(["v_b_tags", "v_outer"]);
+        let surface = QuerySurface::union([&inner_surface, &outer_surface]);
+        ReadOnlySandbox::from_surface(path, false, surface)
+    }
+
+    #[tokio::test]
+    async fn cte_queries_work_across_simple_chained_materialized_and_recursive()
+    -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let db = seed_db(&dir.path().join("cte_ok.db"), "cte").await?;
+        let sandbox = nested_view_cte_sandbox(db.path());
+        let empty = BTreeMap::new();
+        let opts = SandboxQueryOptions::new();
+
+        // Simple CTE over TEMP view.
+        let simple = sandbox
+            .query(
+                "WITH items AS (SELECT id, name FROM v_inner WHERE id <= 2)
+                 SELECT id, name FROM items ORDER BY id",
+                &empty,
+                &opts,
+            )
+            .await?;
+        assert_eq!(simple.rows.len(), 2);
+        assert_eq!(simple.rows[0][1].text()?, "cte-item-1");
+
+        // Chained CTEs + count(*) without count_only_tables.
+        let chained = sandbox
+            .query(
+                "WITH c1 AS (SELECT id, name FROM v_inner),
+                      c2 AS (SELECT id FROM c1 WHERE id >= 3)
+                 SELECT count(*) AS n FROM c2",
+                &empty,
+                &opts,
+            )
+            .await?;
+        assert_eq!(chained.rows[0][0].int64()?, 3);
+
+        // MATERIALIZED, NOT MATERIALIZED, chained materialized count(*), and
+        // quoted CTE names.
+        let materialized = sandbox
+            .query(
+                r#"WITH "mat""one" AS MATERIALIZED (SELECT id, name FROM v_inner),
+                        mat_two AS MATERIALIZED (SELECT count(*) AS n FROM "mat""one"),
+                        inline_one AS NOT MATERIALIZED (SELECT id FROM v_b_tags WHERE id <= 2)
+                   SELECT (SELECT n FROM mat_two) AS total_items,
+                          (SELECT count(*) FROM inline_one) AS tagged_subset"#,
+                &empty,
+                &opts,
+            )
+            .await?;
+        assert_eq!(materialized.rows[0][0].int64()?, 5);
+        assert_eq!(materialized.rows[0][1].int64()?, 2);
+
+        // WITH RECURSIVE seeded from allowlisted TEMP view.
+        let recursive = sandbox
+            .query(
+                "WITH RECURSIVE seq(x) AS (
+                     SELECT id FROM v_inner WHERE id = 1
+                     UNION ALL
+                     SELECT x + 1 FROM seq WHERE x < 4
+                 )
+                 SELECT count(*) AS n, sum(x) AS total FROM seq",
+                &empty,
+                &opts,
+            )
+            .await?;
+        assert_eq!(recursive.rows[0][0].int64()?, 4);
+        assert_eq!(recursive.rows[0][1].int64()?, 10);
+
+        db.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cte_queries_work_over_nested_unioned_temp_views_and_safe_shadows() -> anyhow::Result<()>
+    {
+        let dir = tempdir()?;
+        let db = seed_db(&dir.path().join("cte_nested.db"), "cte").await?;
+        let sandbox = nested_view_cte_sandbox(db.path());
+        let empty = BTreeMap::new();
+        let opts = SandboxQueryOptions::new();
+
+        // Nested TEMP view chain (`v_outer -> v_inner -> main.a_items` +
+        // `v_b_tags -> main.b_tags`) queried through chained CTEs and EXPLAIN.
+        let nested_chain = sandbox
+            .query(
+                "WITH scoped AS (SELECT id, name, tag FROM v_outer WHERE id <= 3),
+                      grouped AS (SELECT tag, count(*) AS cnt FROM scoped GROUP BY tag)
+                 SELECT count(*) AS groups, sum(cnt) AS rows_total FROM grouped",
+                &empty,
+                &opts,
+            )
+            .await?;
+        assert_eq!(nested_chain.rows[0][0].int64()?, 3);
+        assert_eq!(nested_chain.rows[0][1].int64()?, 3);
+
+        let explained = sandbox
+            .query(
+                "EXPLAIN QUERY PLAN
+                 WITH scoped AS (SELECT id, tag FROM v_outer)
+                 SELECT count(*) FROM scoped",
+                &empty,
+                &opts,
+            )
+            .await?;
+        assert!(!explained.rows.is_empty());
+
+        // CTE joining allowlisted TEMP views + LIMIT/UNION.
+        let combined = sandbox
+            .query(
+                "WITH limited AS (SELECT id FROM v_inner LIMIT 3),
+                      unioned AS (SELECT id FROM limited UNION SELECT id FROM v_b_tags WHERE id = 5)
+                 SELECT count(*) AS n FROM unioned",
+                &empty,
+                &opts,
+            )
+            .await?;
+        assert_eq!(combined.rows[0][0].int64()?, 4);
+
+        // Top-level CTE shadowing a forbidden base table name safely reads
+        // only the CTE (never the underlying base table).
+        let shadow_ok = sandbox
+            .query(
+                "WITH a_secrets AS (SELECT id, name FROM v_inner WHERE id = 1)
+                 SELECT count(*) AS n FROM a_secrets",
+                &empty,
+                &opts,
+            )
+            .await?;
+        assert_eq!(shadow_ok.rows[0][0].int64()?, 1);
+
+        // CTE joining an allowlisted TEMP view with built-in `json_each`.
+        let with_json_each = sandbox
+            .query(
+                "WITH tags AS (
+                     SELECT i.id, j.value AS label
+                     FROM v_inner i, json_each('[\"x\",\"y\"]') j
+                     WHERE i.id = 1
+                 )
+                 SELECT count(*) AS n FROM tags",
+                &empty,
+                &opts,
+            )
+            .await?;
+        assert_eq!(with_json_each.rows[0][0].int64()?, 2);
+
+        db.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cte_cannot_escape_sandbox_or_shadow_allowed_views() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let db = seed_db(&dir.path().join("cte_deny.db"), "deny").await?;
+
+        let wf_surface = QuerySurface::new()
+            .with_temp_view("CREATE TEMP VIEW v_wf_runs AS SELECT id, name FROM main.a_items;")
+            .with_allowed_view("v_wf_runs");
+        let mut surface = QuerySurface::union([&db.query_surface(), &wf_surface]);
+        surface.retain_views(|name| !name.starts_with("v_wf_"));
+        let sandbox = ReadOnlySandbox::from_surface(db.path(), false, surface);
+        let empty = BTreeMap::new();
+        let opts = SandboxQueryOptions::new();
+
+        let forbidden_cte_queries = [
+            // Direct reads of private base tables and hidden columns inside
+            // CTEs.
+            "WITH c AS (SELECT payload FROM a_secrets) SELECT * FROM c",
+            "WITH c AS (SELECT internal_secret FROM a_items) SELECT * FROM c",
+            "WITH c AS (SELECT count(*) AS n FROM a_secrets) SELECT * FROM c",
+            "WITH c AS (SELECT count(*) AS n FROM main.a_secrets) SELECT * FROM c",
+            // Catalog tables inside CTEs or CTE shadowing catalog names.
+            "WITH c AS (SELECT * FROM _musq_modules) SELECT * FROM c",
+            "WITH c AS (SELECT * FROM sqlite_schema) SELECT * FROM c",
+            "WITH _musq_modules AS (SELECT 1 AS x) SELECT x FROM _musq_modules",
+            "WITH _musq_modules AS (SELECT 1 AS x) SELECT count(*) FROM _musq_modules",
+            "WITH sqlite_schema AS (SELECT 1 AS x) SELECT x FROM sqlite_schema",
+            "WITH sqlite_schema AS (SELECT 1 AS x) SELECT count(*) FROM sqlite_schema",
+            // CTE shadowing an allowlisted or TEMP view (top-level, nested,
+            // quoted) must be denied so it cannot spoof SQLite's
+            // trigger_or_view context.
+            "WITH v_a_items AS (SELECT payload FROM a_secrets) SELECT * FROM v_a_items",
+            "WITH v_a_items AS (SELECT internal_secret FROM a_items) SELECT * FROM v_a_items",
+            r#"WITH "v_a_items" AS (SELECT payload FROM a_secrets) SELECT * FROM "v_a_items""#,
+            "WITH [v_a_items] AS (SELECT payload FROM a_secrets) SELECT * FROM [v_a_items]",
+            "SELECT * FROM (WITH v_a_items AS (SELECT payload FROM a_secrets) SELECT * FROM v_a_items)",
+            "WITH outer_c AS (WITH v_a_items AS (SELECT payload FROM a_secrets) SELECT * FROM v_a_items) SELECT * FROM outer_c",
+            "WITH v_wf_runs AS (SELECT payload FROM a_secrets) SELECT * FROM v_wf_runs",
+            // CTE colliding with built-in table function.
+            "WITH json_each AS (SELECT 1 AS x) SELECT * FROM json_each",
+            // CTE shadowing a forbidden base table must still deny qualified
+            // `main.*` reads and nested-CTE shadow leaks into an outer sibling
+            // subquery.
+            "WITH a_secrets AS (SELECT payload FROM main.a_secrets) SELECT * FROM a_secrets",
+            "WITH a_secrets AS (SELECT 1 AS x) SELECT count(*) FROM main.a_secrets",
+            "WITH a_items AS (SELECT internal_secret FROM main.a_items) SELECT * FROM a_items",
+            "SELECT (WITH a_secrets AS (SELECT 1 AS x) SELECT x FROM a_secrets), (SELECT count(*) FROM a_secrets)",
+            // Excluded TEMP view inside CTE.
+            "WITH c AS (SELECT id FROM v_wf_runs) SELECT * FROM c",
+            "WITH c AS (SELECT count(*) AS n FROM v_wf_runs) SELECT * FROM c",
+            // Writes following a CTE.
+            "WITH c AS (SELECT 1 AS id) INSERT INTO a_items (id, name, internal_secret) SELECT id, 'x', 'y' FROM c",
+            "WITH c AS (SELECT 1 AS id) DELETE FROM a_items WHERE id IN (SELECT id FROM c)",
+        ];
+
+        for sql in forbidden_cte_queries {
+            let err = sandbox.query(sql, &empty, &opts).await.unwrap_err();
+            assert!(
+                matches!(err, Error::Sandbox(SandboxError::Rejected(_))),
+                "expected SandboxError::Rejected for `{sql}`, got: {err:?}"
+            );
+        }
+
+        db.close().await?;
+        Ok(())
+    }
 }
