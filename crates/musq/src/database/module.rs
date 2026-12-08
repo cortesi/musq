@@ -1,7 +1,13 @@
 //! Composable schema modules, `_musq_modules` registry, prefix ownership
 //! verification, migrations, and read-only module discovery.
 
-use std::{collections::HashMap, future::Future};
+use std::{
+    collections::HashMap,
+    fmt::{self, Debug, Formatter},
+    future::Future,
+};
+
+use futures_core::future::BoxFuture;
 
 use super::surface::QuerySurface;
 use crate::{
@@ -88,6 +94,114 @@ pub trait Module {
     }
 }
 
+/// Type-erased [`Module::install`] function pointer.
+type InstallFn =
+    for<'a, 'c> fn(&'a mut Transaction<&'c mut Connection>) -> BoxFuture<'a, Result<()>>;
+
+/// Type-erased [`Module::migrate`] function pointer.
+type MigrateFn =
+    for<'a, 'c> fn(&'a mut Transaction<&'c mut Connection>, u32) -> BoxFuture<'a, Result<()>>;
+
+/// Static schema metadata shared by typed and type-erased module mount paths.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ModuleMeta {
+    /// Stable module identifier (`M::ID`).
+    pub(super) id: &'static str,
+    /// Table prefix owned by this module (`M::TABLE_PREFIX`).
+    pub(super) table_prefix: &'static str,
+    /// Target schema version (`M::SCHEMA_VERSION`).
+    pub(super) schema_version: u32,
+    /// Module identifiers that must already be installed (`M::DEPENDS_ON`).
+    pub(super) depends_on: &'static [&'static str],
+}
+
+impl ModuleMeta {
+    /// Capture static schema metadata from concrete module type `M`.
+    const fn of<M: Module>() -> Self {
+        Self {
+            id: M::ID,
+            table_prefix: M::TABLE_PREFIX,
+            schema_version: M::SCHEMA_VERSION,
+            depends_on: M::DEPENDS_ON,
+        }
+    }
+}
+
+/// Transaction-side specification of one module in an atomic multi-module mount.
+#[derive(Clone)]
+pub(super) struct ModuleSpec {
+    /// Static module identity and dependency metadata.
+    pub(super) meta: ModuleMeta,
+    /// Metadata JSON recorded in `_musq_modules.meta_json`.
+    meta_json: String,
+    /// Type-erased `M::install` hook.
+    install: InstallFn,
+    /// Type-erased `M::migrate` hook.
+    migrate: MigrateFn,
+}
+
+/// Type-erased [`Module`] specification for atomic multi-module mounting via
+/// [`crate::Database::mount_all`].
+///
+/// Construct one value with [`Self::new`] for each concrete [`Module`] in a
+/// batch.
+#[derive(Clone)]
+pub struct ModuleMount {
+    /// Transaction-side schema identity, metadata, and DDL hooks.
+    pub(super) spec: ModuleSpec,
+    /// Read-only query surface registered only after mount commit succeeds.
+    pub(super) query_surface: QuerySurface,
+}
+
+impl Debug for ModuleMount {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ModuleMount")
+            .field("id", &self.spec.meta.id)
+            .field("table_prefix", &self.spec.meta.table_prefix)
+            .field("schema_version", &self.spec.meta.schema_version)
+            .field("depends_on", &self.spec.meta.depends_on)
+            .field("meta_json", &self.spec.meta_json)
+            .field("query_surface", &self.query_surface)
+            .finish()
+    }
+}
+
+impl ModuleMount {
+    /// Capture the schema metadata, DDL hooks, and [`QuerySurface`] of `module`
+    /// for atomic mounting via [`crate::Database::mount_all`].
+    #[must_use]
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "matches Database::mount by-value signature for ergonomic module arguments"
+    )]
+    pub fn new<M: Module + 'static>(module: M) -> Self {
+        Self {
+            spec: ModuleSpec {
+                meta: ModuleMeta::of::<M>(),
+                meta_json: module.meta_json(),
+                install: run_install::<M>,
+                migrate: run_migrate::<M>,
+            },
+            query_surface: module.query_surface(),
+        }
+    }
+}
+
+/// Invoke `M::install` through a type-erased boxed future.
+fn run_install<'a, M: Module + 'static>(
+    tx: &'a mut Transaction<&mut Connection>,
+) -> BoxFuture<'a, Result<()>> {
+    Box::pin(M::install(tx))
+}
+
+/// Invoke `M::migrate` through a type-erased boxed future.
+fn run_migrate<'a, M: Module + 'static>(
+    tx: &'a mut Transaction<&mut Connection>,
+    from_version: u32,
+) -> BoxFuture<'a, Result<()>> {
+    Box::pin(M::migrate(tx, from_version))
+}
+
 /// Row loaded from `sqlite_schema` for prefix and target-table ownership
 /// checks.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -160,30 +274,33 @@ enum MountStep {
     Upgrade(u32),
 }
 
-/// Decide the mount step of `M` from `installed`, or return the error that
+/// Decide the mount step for `meta` from `installed`, or return the error that
 /// refuses the mount.
-fn mount_step<M: Module>(installed: Vec<ModuleRecord>) -> Result<MountStep> {
-    check_dependencies::<M>(&installed)?;
-    check_prefix_conflict::<M>(&installed)?;
+fn mount_step(meta: ModuleMeta, installed: &[ModuleRecord]) -> Result<MountStep> {
+    check_dependencies(meta, installed)?;
+    check_prefix_conflict(meta, installed)?;
 
-    let Some(existing) = installed.into_iter().find(|rec| rec.module_id == M::ID) else {
+    let Some(existing) = installed.iter().find(|rec| rec.module_id == meta.id) else {
         return Ok(MountStep::Install);
     };
-    if !existing.table_prefix.eq_ignore_ascii_case(M::TABLE_PREFIX) {
+    if !existing
+        .table_prefix
+        .eq_ignore_ascii_case(meta.table_prefix)
+    {
         return Err(Error::Module(ModuleError::PrefixMismatch {
-            module_id: M::ID.to_owned(),
-            installed_prefix: existing.table_prefix,
-            expected_prefix: M::TABLE_PREFIX.to_owned(),
+            module_id: meta.id.to_owned(),
+            installed_prefix: existing.table_prefix.clone(),
+            expected_prefix: meta.table_prefix.to_owned(),
         }));
     }
-    if existing.schema_version == M::SCHEMA_VERSION {
-        return Ok(MountStep::Done(existing));
+    if existing.schema_version == meta.schema_version {
+        return Ok(MountStep::Done(existing.clone()));
     }
-    if existing.schema_version > M::SCHEMA_VERSION {
+    if existing.schema_version > meta.schema_version {
         return Err(Error::Module(ModuleError::Downgrade {
-            module_id: M::ID.to_owned(),
+            module_id: meta.id.to_owned(),
             installed_version: existing.schema_version,
-            target_version: M::SCHEMA_VERSION,
+            target_version: meta.schema_version,
         }));
     }
     Ok(MountStep::Upgrade(existing.schema_version))
@@ -198,10 +315,31 @@ fn mount_step<M: Module>(installed: Vec<ModuleRecord>) -> Result<MountStep> {
 /// returns each refusal and each error, so a mount needs only the writer.
 pub async fn done_mount_from_pool<M: Module>(pool: &Pool) -> Option<ModuleRecord> {
     let installed = load_modules_from_pool(pool).await.ok()?;
-    match mount_step::<M>(installed) {
+    match mount_step(ModuleMeta::of::<M>(), &installed) {
         Ok(MountStep::Done(record)) => Some(record),
         Ok(MountStep::Install | MountStep::Upgrade(_)) | Err(_) => None,
     }
+}
+
+/// Return the records of every module in `specs` when the read pool of a
+/// writable host shows all of them already mounted at their target schema
+/// versions with dependencies and prefixes intact.
+///
+/// Return `None` if any module needs an install, upgrade, or refusal, or if
+/// reading `_musq_modules` fails.
+pub(super) async fn done_mounts_from_pool(
+    pool: &Pool,
+    specs: &[ModuleSpec],
+) -> Option<Vec<ModuleRecord>> {
+    let installed = load_modules_from_pool(pool).await.ok()?;
+    let mut records = Vec::with_capacity(specs.len());
+    for spec in specs {
+        match mount_step(spec.meta, &installed) {
+            Ok(MountStep::Done(record)) => records.push(record),
+            Ok(MountStep::Install | MountStep::Upgrade(_)) | Err(_) => return None,
+        }
+    }
+    Some(records)
 }
 
 /// Execute module mount (fresh install, idempotent check, or upgrade) inside an
@@ -210,44 +348,91 @@ pub async fn mount_in_tx<M: Module>(
     tx: &mut Transaction<&mut Connection>,
     meta_json: &str,
 ) -> Result<ModuleRecord> {
+    let meta = ModuleMeta::of::<M>();
     let installed = load_modules_in_tx(tx).await?;
-    match mount_step::<M>(installed)? {
+    match mount_step(meta, &installed)? {
         MountStep::Done(existing) => Ok(existing),
-        MountStep::Install => install_module_in_tx::<M>(tx, meta_json).await,
+        MountStep::Install => install_module_in_tx::<M>(tx, meta, meta_json).await,
         MountStep::Upgrade(from_version) => {
-            upgrade_module_in_tx::<M>(tx, from_version, meta_json).await
+            upgrade_module_in_tx::<M>(tx, meta, from_version, meta_json).await
         }
     }
+}
+
+/// Execute every mount in `specs` sequentially inside one active
+/// `BEGIN IMMEDIATE` transaction.
+///
+/// If any module fails validation, dependency checks, prefix checks, DDL
+/// execution, schema verification, or foreign-key checks, returns that error so
+/// the caller rolls back the entire transaction.
+pub(super) async fn mount_specs_in_tx(
+    tx: &mut Transaction<&mut Connection>,
+    specs: &[ModuleSpec],
+) -> Result<Vec<ModuleRecord>> {
+    let mut records = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let installed = load_modules_in_tx(tx).await?;
+        let record = match mount_step(spec.meta, &installed)? {
+            MountStep::Done(existing) => existing,
+            MountStep::Install => {
+                let before = snapshot_schema(tx).await?;
+                (spec.install)(tx).await?;
+                finish_install_in_tx(tx, spec.meta, &spec.meta_json, &before).await?
+            }
+            MountStep::Upgrade(from_version) => {
+                let before = snapshot_schema(tx).await?;
+                query("PRAGMA defer_foreign_keys = ON")
+                    .execute(&**tx)
+                    .await?;
+                (spec.migrate)(tx, from_version).await?;
+                finish_upgrade_in_tx(tx, spec.meta, &spec.meta_json, &before).await?
+            }
+        };
+        records.push(record);
+    }
+    Ok(records)
 }
 
 /// Fresh-install `M` inside `tx`, verifying every newly created schema object
 /// and checking foreign keys before recording `_musq_modules`.
 async fn install_module_in_tx<M: Module>(
     tx: &mut Transaction<&mut Connection>,
+    meta: ModuleMeta,
     meta_json: &str,
 ) -> Result<ModuleRecord> {
     let before = snapshot_schema(tx).await?;
     M::install(tx).await?;
+    finish_install_in_tx(tx, meta, meta_json, &before).await
+}
+
+/// Verify schema ownership and foreign keys after `install` DDL and record
+/// `meta` in `_musq_modules`.
+async fn finish_install_in_tx(
+    tx: &Transaction<&mut Connection>,
+    meta: ModuleMeta,
+    meta_json: &str,
+    before: &[SchemaObject],
+) -> Result<ModuleRecord> {
     let after = snapshot_schema(tx).await?;
 
-    verify_schema_changes(M::ID, M::TABLE_PREFIX, &before, &after)?;
-    check_foreign_keys(tx, M::ID).await?;
+    verify_schema_changes(meta.id, meta.table_prefix, before, &after)?;
+    check_foreign_keys(tx, meta.id).await?;
 
     query(
         "INSERT INTO _musq_modules (module_id, table_prefix, schema_version, installed_at, meta_json)
          VALUES (?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), ?)",
     )
-    .bind(M::ID)
-    .bind(M::TABLE_PREFIX)
-    .bind(i64::from(M::SCHEMA_VERSION))
+    .bind(meta.id)
+    .bind(meta.table_prefix)
+    .bind(i64::from(meta.schema_version))
     .bind(meta_json)
     .execute(&**tx)
     .await?;
 
-    load_module_in_tx(tx, M::ID).await?.ok_or_else(|| {
+    load_module_in_tx(tx, meta.id).await?.ok_or_else(|| {
         Error::Protocol(format!(
             "module `{}` missing from `_musq_modules` immediately after install",
-            M::ID
+            meta.id
         ))
     })
 }
@@ -256,6 +441,7 @@ async fn install_module_in_tx<M: Module>(
 /// `PRAGMA defer_foreign_keys = ON` and post-migration `foreign_key_check`.
 async fn upgrade_module_in_tx<M: Module>(
     tx: &mut Transaction<&mut Connection>,
+    meta: ModuleMeta,
     from_version: u32,
     meta_json: &str,
 ) -> Result<ModuleRecord> {
@@ -264,10 +450,24 @@ async fn upgrade_module_in_tx<M: Module>(
         .execute(&**tx)
         .await?;
     M::migrate(tx, from_version).await?;
+    finish_upgrade_in_tx(tx, meta, meta_json, &before).await
+}
+
+/// Verify schema ownership and foreign keys after `migrate` DDL, reset
+/// `PRAGMA defer_foreign_keys = OFF`, and update `_musq_modules`.
+async fn finish_upgrade_in_tx(
+    tx: &Transaction<&mut Connection>,
+    meta: ModuleMeta,
+    meta_json: &str,
+    before: &[SchemaObject],
+) -> Result<ModuleRecord> {
     let after = snapshot_schema(tx).await?;
 
-    verify_schema_changes(M::ID, M::TABLE_PREFIX, &before, &after)?;
-    check_foreign_keys(tx, M::ID).await?;
+    verify_schema_changes(meta.id, meta.table_prefix, before, &after)?;
+    check_foreign_keys(tx, meta.id).await?;
+    query("PRAGMA defer_foreign_keys = OFF")
+        .execute(&**tx)
+        .await?;
 
     query(
         "UPDATE _musq_modules
@@ -276,28 +476,29 @@ async fn upgrade_module_in_tx<M: Module>(
              meta_json = ?
          WHERE module_id = ?",
     )
-    .bind(i64::from(M::SCHEMA_VERSION))
+    .bind(i64::from(meta.schema_version))
     .bind(meta_json)
-    .bind(M::ID)
+    .bind(meta.id)
     .execute(&**tx)
     .await?;
 
-    load_module_in_tx(tx, M::ID).await?.ok_or_else(|| {
+    load_module_in_tx(tx, meta.id).await?.ok_or_else(|| {
         Error::Protocol(format!(
             "module `{}` missing from `_musq_modules` immediately after migration",
-            M::ID
+            meta.id
         ))
     })
 }
 
-/// Verify that every dependency in `M::DEPENDS_ON` is already present in
+/// Verify that every dependency in `meta.depends_on` is already present in
 /// `installed`.
-fn check_dependencies<M: Module>(installed: &[ModuleRecord]) -> Result<()> {
-    for &dep_id in M::DEPENDS_ON {
-        let present = dep_id != M::ID && installed.iter().any(|record| record.module_id == dep_id);
+fn check_dependencies(meta: ModuleMeta, installed: &[ModuleRecord]) -> Result<()> {
+    for &dep_id in meta.depends_on {
+        let present =
+            dep_id != meta.id && installed.iter().any(|record| record.module_id == dep_id);
         if !present {
             return Err(Error::Module(ModuleError::DependencyMissing {
-                module_id: M::ID.to_owned(),
+                module_id: meta.id.to_owned(),
                 dependency_id: dep_id.to_owned(),
             }));
         }
@@ -306,12 +507,13 @@ fn check_dependencies<M: Module>(installed: &[ModuleRecord]) -> Result<()> {
 }
 
 /// Verify that no other module already owns an overlapping `TABLE_PREFIX`.
-fn check_prefix_conflict<M: Module>(installed: &[ModuleRecord]) -> Result<()> {
+fn check_prefix_conflict(meta: ModuleMeta, installed: &[ModuleRecord]) -> Result<()> {
     for record in installed {
-        if record.module_id != M::ID && prefixes_overlap(&record.table_prefix, M::TABLE_PREFIX) {
+        if record.module_id != meta.id && prefixes_overlap(&record.table_prefix, meta.table_prefix)
+        {
             return Err(Error::Module(ModuleError::PrefixConflict {
-                module_id: M::ID.to_owned(),
-                prefix: M::TABLE_PREFIX.to_owned(),
+                module_id: meta.id.to_owned(),
+                prefix: meta.table_prefix.to_owned(),
                 existing_module_id: record.module_id.clone(),
             }));
         }

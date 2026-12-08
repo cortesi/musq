@@ -18,7 +18,7 @@ use indexmap::IndexMap;
 pub use self::sandbox::{json_params_to_values, value_to_json};
 use self::writer::{Commit, LazyWriter};
 pub use self::{
-    module::{Module, ModuleRecord},
+    module::{Module, ModuleMount, ModuleRecord},
     registry::DatabaseRegistry,
     sandbox::{
         ReadOnlySandbox, SandboxColumnInfo, SandboxQueryOptions, SandboxQueryResult,
@@ -429,6 +429,62 @@ impl Database {
         Ok(record)
     }
 
+    /// Atomically mount every module in `modules` onto this writable database
+    /// host in a single write transaction.
+    ///
+    /// Validates every module identity up front. When every module is already
+    /// installed in `_musq_modules` at its target [`Module::SCHEMA_VERSION`]
+    /// with its dependencies and prefix intact, reads the registry through the
+    /// read pool and queues no writer job. Otherwise runs one `BEGIN IMMEDIATE`
+    /// transaction that mounts each module in order, enforcing `DEPENDS_ON`
+    /// ordering, unique `TABLE_PREFIX` ownership, `sqlite_schema` ownership
+    /// checks, `PRAGMA defer_foreign_keys = ON` on upgrades, and
+    /// `PRAGMA foreign_key_check`.
+    ///
+    /// If any module fails validation, prefix checks, dependency checks,
+    /// version checks, or DDL execution, the transaction rolls back completely
+    /// and leaves `_musq_modules` and this handle's registered
+    /// [`QuerySurface`]s unchanged. Every module's [`QuerySurface`] is
+    /// registered together only after the transaction commits (or after an
+    /// all-done read-pool check succeeds).
+    ///
+    /// Returns [`ModuleRecord`] values in the same order as `modules`, or
+    /// [`Error::ReadOnly`] on read-only hosts.
+    pub async fn mount_all(
+        &self,
+        modules: impl IntoIterator<Item = ModuleMount>,
+    ) -> Result<Vec<ModuleRecord>> {
+        if self.is_read_only() {
+            return Err(Error::ReadOnly);
+        }
+
+        let modules: Vec<ModuleMount> = modules.into_iter().collect();
+        for entry in &modules {
+            module::validate_module_identity(entry.spec.meta.id, entry.spec.meta.table_prefix)?;
+        }
+        if modules.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut specs = Vec::with_capacity(modules.len());
+        let mut surfaces = Vec::with_capacity(modules.len());
+        for entry in modules {
+            surfaces.push((entry.spec.meta.id, entry.query_surface));
+            specs.push(entry.spec);
+        }
+
+        let records = match module::done_mounts_from_pool(&self.0.pool, &specs).await {
+            Some(records) => records,
+            None => {
+                self.write(async move |tx| module::mount_specs_in_tx(tx, &specs).await)
+                    .await?
+            }
+        };
+
+        self.register_query_surfaces(surfaces);
+        Ok(records)
+    }
+
     /// List all modules recorded in `_musq_modules`, ordered by `module_id`.
     ///
     /// Returns an empty vector if `_musq_modules` does not exist.
@@ -460,6 +516,22 @@ impl Database {
             .write()
             .unwrap_or_else(PoisonError::into_inner);
         guard.insert(module_id.into(), surface);
+    }
+
+    /// Register or replace every `(module_id, surface)` pair in `surfaces`
+    /// under one write lock so readers never observe a partial batch.
+    fn register_query_surfaces(
+        &self,
+        surfaces: impl IntoIterator<Item = (&'static str, QuerySurface)>,
+    ) {
+        let mut guard = self
+            .0
+            .surfaces
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        for (module_id, surface) in surfaces {
+            guard.insert(module_id.to_owned(), surface);
+        }
     }
 
     /// Return the combined [`QuerySurface`] union of every mounted or

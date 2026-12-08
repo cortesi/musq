@@ -79,8 +79,8 @@ pub use crate::types::vec::{VecBit, VecF32, VecInt8};
 pub use crate::{
     conditions::Conditions,
     database::{
-        Database, DatabaseOptions, DatabaseRegistry, Module, ModuleRecord, QuerySurface,
-        ReadOnlySandbox, SandboxColumnInfo, SandboxPrepareHook, SandboxQueryOptions,
+        Database, DatabaseOptions, DatabaseRegistry, Module, ModuleMount, ModuleRecord,
+        QuerySurface, ReadOnlySandbox, SandboxColumnInfo, SandboxPrepareHook, SandboxQueryOptions,
         SandboxQueryResult, SandboxTableInfo, SandboxTableSchema, ViewMetadata, ensure_no_live_wal,
         fleet_query, validate_single_statement,
     },

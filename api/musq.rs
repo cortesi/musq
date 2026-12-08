@@ -1102,6 +1102,32 @@ impl Database {
     /// missing dependency), and a mount whose read of the registry failed.
     pub async fn mount<M: Module>(&self, module: M) -> crate::Result<ModuleRecord>;
 
+    /// Atomically mount every module in `modules` onto this writable database
+    /// host in a single write transaction.
+    ///
+    /// Validates every module identity up front. When every module is already
+    /// installed in `_musq_modules` at its target [`Module::SCHEMA_VERSION`]
+    /// with its dependencies and prefix intact, reads the registry through the
+    /// read pool and queues no writer job. Otherwise runs one `BEGIN IMMEDIATE`
+    /// transaction that mounts each module in order, enforcing `DEPENDS_ON`
+    /// ordering, unique `TABLE_PREFIX` ownership, `sqlite_schema` ownership
+    /// checks, `PRAGMA defer_foreign_keys = ON` on upgrades, and
+    /// `PRAGMA foreign_key_check`.
+    ///
+    /// If any module fails validation, prefix checks, dependency checks,
+    /// version checks, or DDL execution, the transaction rolls back completely
+    /// and leaves `_musq_modules` and this handle's registered
+    /// [`QuerySurface`]s unchanged. Every module's [`QuerySurface`] is
+    /// registered together only after the transaction commits (or after an
+    /// all-done read-pool check succeeds).
+    ///
+    /// Returns [`ModuleRecord`] values in the same order as `modules`, or
+    /// [`Error::ReadOnly`] on read-only hosts.
+    pub async fn mount_all(
+        &self,
+        modules: impl IntoIterator<Item = ModuleMount>,
+    ) -> crate::Result<Vec<ModuleRecord>>;
+
     /// List all modules recorded in `_musq_modules`, ordered by `module_id`.
     ///
     /// Returns an empty vector if `_musq_modules` does not exist.
@@ -1758,6 +1784,21 @@ violations.len())]
         /// Foreign-key violations reported by SQLite.
         violations: Vec<ForeignKeyViolation>,
     },
+}
+
+/// Type-erased [`Module`] specification for atomic multi-module mounting via
+/// [`crate::Database::mount_all`].
+///
+/// Construct one value with [`Self::new`] for each concrete [`Module`] in a
+/// batch.
+#[derive(Clone, Debug)]
+pub struct ModuleMount {/* private fields */}
+
+impl ModuleMount {
+    /// Capture the schema metadata, DDL hooks, and [`QuerySurface`] of `module`
+    /// for atomic mounting via [`crate::Database::mount_all`].
+    #[must_use]
+    pub fn new<M: 'static + Module>(module: M) -> Self;
 }
 
 /// Registry entry recorded in `_musq_modules`.

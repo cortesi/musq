@@ -3,11 +3,16 @@
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{
+        collections::BTreeMap,
+        sync::{Mutex, OnceLock},
+        time::Duration,
+    };
 
     use musq::{
-        Connection, Database, DatabaseOptions, Error, Module, ModuleError, ModuleRecord, Musq,
-        QuerySurface, Result, Transaction, TransactionBehavior, query, query_scalar,
+        Connection, Database, DatabaseOptions, Error, Module, ModuleError, ModuleMount,
+        ModuleRecord, Musq, QuerySurface, ReadOnlySandbox, Result, SandboxQueryOptions,
+        Transaction, TransactionBehavior, query, query_scalar,
     };
     use tempfile::tempdir;
     use tokio::{sync::oneshot, task::JoinHandle, time::timeout};
@@ -1014,6 +1019,496 @@ mod tests {
         assert_eq!(upgraded.schema_version, 2);
         let verified_v2 = db.verify_module::<ModReadCompatV2>().await?;
         assert_eq!(verified_v2.schema_version, 2);
+        db.close().await?;
+        Ok(())
+    }
+
+    /// Independent module C owning prefix `c_` and contributing a sandboxed
+    /// `TEMP` view over `c_tags`.
+    struct ModC;
+
+    impl Module for ModC {
+        const ID: &'static str = "test.mod_c";
+        const TABLE_PREFIX: &'static str = "c_";
+        const SCHEMA_VERSION: u32 = 1;
+
+        async fn install(tx: &mut Transaction<&mut Connection>) -> Result<()> {
+            query(
+                "CREATE TABLE c_tags (
+                    id INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL
+                 )",
+            )
+            .execute(&**tx)
+            .await?;
+            Ok(())
+        }
+
+        fn query_surface(&self) -> QuerySurface {
+            QuerySurface::new()
+                .with_temp_view("CREATE TEMP VIEW v_c_tags AS SELECT id, name FROM main.c_tags")
+                .with_allowed_view("v_c_tags")
+        }
+    }
+
+    /// Dependent module D owning prefix `d_` with a FK to `c_tags` and a
+    /// sandboxed `TEMP` view over `d_links`.
+    struct ModD;
+
+    impl Module for ModD {
+        const ID: &'static str = "test.mod_d";
+        const TABLE_PREFIX: &'static str = "d_";
+        const SCHEMA_VERSION: u32 = 1;
+        const DEPENDS_ON: &'static [&'static str] = &["test.mod_c"];
+
+        async fn install(tx: &mut Transaction<&mut Connection>) -> Result<()> {
+            query(
+                "CREATE TABLE d_links (
+                    id INTEGER PRIMARY KEY,
+                    tag_id INTEGER NOT NULL REFERENCES c_tags(id),
+                    label TEXT NOT NULL
+                 )",
+            )
+            .execute(&**tx)
+            .await?;
+            Ok(())
+        }
+
+        fn query_surface(&self) -> QuerySurface {
+            QuerySurface::new()
+                .with_temp_view(
+                    "CREATE TEMP VIEW v_d_links AS SELECT id, tag_id, label FROM main.d_links",
+                )
+                .with_allowed_view("v_d_links")
+        }
+    }
+
+    /// Module whose `install` fails with a SQLite DDL syntax error.
+    struct ModBadDdl;
+
+    impl Module for ModBadDdl {
+        const ID: &'static str = "test.bad_ddl";
+        const TABLE_PREFIX: &'static str = "bd_";
+        const SCHEMA_VERSION: u32 = 1;
+
+        async fn install(tx: &mut Transaction<&mut Connection>) -> Result<()> {
+            query("CREATE TABLE bd_ok (id INTEGER PRIMARY KEY)")
+                .execute(&**tx)
+                .await?;
+            query("CREATE TABL bd_broken (id INTEGER PRIMARY KEY)")
+                .execute(&**tx)
+                .await?;
+            Ok(())
+        }
+
+        fn query_surface(&self) -> QuerySurface {
+            QuerySurface::new().with_allowed_view("v_bd_ok")
+        }
+    }
+
+    /// Deterministic rendezvous gate shared with [`ModPaused::install`].
+    struct PauseGate {
+        /// Fired when `ModPaused::install` enters the transaction.
+        entered: oneshot::Sender<()>,
+        /// Awaited before `ModPaused::install` creates its table and returns.
+        release: oneshot::Receiver<()>,
+    }
+
+    /// Global slot holding the active [`PauseGate`] for [`ModPaused`].
+    fn pause_gate_slot() -> &'static Mutex<Option<PauseGate>> {
+        static SLOT: OnceLock<Mutex<Option<PauseGate>>> = OnceLock::new();
+        SLOT.get_or_init(|| Mutex::new(None))
+    }
+
+    /// Module that pauses inside `install` until released by the test harness.
+    struct ModPaused;
+
+    impl Module for ModPaused {
+        const ID: &'static str = "test.mod_paused";
+        const TABLE_PREFIX: &'static str = "p_";
+        const SCHEMA_VERSION: u32 = 1;
+        const DEPENDS_ON: &'static [&'static str] = &["test.mod_a"];
+
+        async fn install(tx: &mut Transaction<&mut Connection>) -> Result<()> {
+            let gate = pause_gate_slot()
+                .lock()
+                .expect("pause gate lock")
+                .take()
+                .expect("pause gate installed before ModPaused::install");
+            gate.entered.send(()).ok();
+            gate.release.await.ok();
+            query("CREATE TABLE p_events (id INTEGER PRIMARY KEY)")
+                .execute(&**tx)
+                .await?;
+            Ok(())
+        }
+
+        fn query_surface(&self) -> QuerySurface {
+            QuerySurface::new().with_allowed_view("v_p_events")
+        }
+    }
+
+    #[tokio::test]
+    async fn mount_all_installs_multiple_modules_atomically_and_exposes_surfaces()
+    -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let db_path = dir.path().join("atomic.db");
+        let db = Database::open(&db_path, DatabaseOptions::new()).await?;
+
+        // Empty batch succeeds without mutating surfaces or `_musq_modules`.
+        assert!(db.mount_all([]).await?.is_empty());
+        assert!(db.mounted_modules().await?.is_empty());
+        assert!(db.query_surface().is_empty());
+
+        let records = db
+            .mount_all([ModuleMount::new(ModC), ModuleMount::new(ModD)])
+            .await?;
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].module_id, ModC::ID);
+        assert_eq!(records[1].module_id, ModD::ID);
+
+        let surface = db.query_surface();
+        assert_eq!(surface.allowed_views, ["v_c_tags", "v_d_links"]);
+
+        db.write(async |tx| {
+            query("INSERT INTO c_tags (id, name) VALUES (1, 'urgent')")
+                .execute(&**tx)
+                .await?;
+            query("INSERT INTO d_links (id, tag_id, label) VALUES (10, 1, 'primary')")
+                .execute(&**tx)
+                .await?;
+            Ok::<_, Error>(())
+        })
+        .await?;
+
+        // Sandbox sees both post-commit QuerySurfaces immediately.
+        let sandbox = ReadOnlySandbox::new(&db);
+        let result = sandbox
+            .query(
+                "SELECT t.name, l.label FROM v_c_tags t JOIN v_d_links l ON l.tag_id = t.id",
+                &BTreeMap::new(),
+                &SandboxQueryOptions::new(),
+            )
+            .await?;
+        assert_eq!(result.rows.len(), 1);
+
+        db.close().await?;
+
+        // Read-only handles reject mount_all (both non-empty and empty).
+        let ro = Database::open_read_only(&db_path, false).await?;
+        assert!(matches!(ro.mount_all([]).await, Err(Error::ReadOnly)));
+        assert!(matches!(
+            ro.mount_all([ModuleMount::new(ModA)]).await,
+            Err(Error::ReadOnly)
+        ));
+        ro.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mount_all_registers_surfaces_only_after_transaction_commits() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let db = Database::open(dir.path().join("post_commit.db"), DatabaseOptions::new()).await?;
+
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        *pause_gate_slot().lock().expect("pause gate lock") = Some(PauseGate {
+            entered: entered_tx,
+            release: release_rx,
+        });
+
+        let mounter = db.clone();
+        let task = tokio::spawn(async move {
+            mounter
+                .mount_all([ModuleMount::new(ModA), ModuleMount::new(ModPaused)])
+                .await
+        });
+
+        // Wait until ModA has installed inside the transaction and ModPaused
+        // has entered the same transaction before commit.
+        entered_rx.await.expect("ModPaused entered install");
+
+        assert!(
+            db.mounted_modules().await?.is_empty(),
+            "read pool must not see uncommitted ModA before transaction commits"
+        );
+        assert!(
+            db.query_surface().is_empty(),
+            "ModA QuerySurface must not register before transaction commits"
+        );
+
+        release_tx.send(()).ok();
+        let records = task.await??;
+        assert_eq!(records.len(), 2);
+        assert_eq!(db.mounted_modules().await?.len(), 2);
+        assert_eq!(
+            db.query_surface().allowed_views,
+            ["v_a_items", "v_p_events"]
+        );
+
+        db.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mount_all_rolls_back_on_validation_prefix_and_ddl_failures() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let db = Database::open(dir.path().join("rollback.db"), DatabaseOptions::new()).await?;
+
+        // Invalid prefix fails up front with zero side effects.
+        assert!(matches!(
+            db.mount_all([ModuleMount::new(ModA), ModuleMount::new(ModReservedPrefix)])
+                .await
+                .unwrap_err(),
+            Error::Module(ModuleError::InvalidPrefix { .. })
+        ));
+        assert!(db.mounted_modules().await?.is_empty());
+        assert!(db.query_surface().is_empty());
+
+        // Intra-batch prefix conflicts (exact, shorter, longer) roll back ModA.
+        for conflicting in [
+            ModuleMount::new(ModConflictPrefix),
+            ModuleMount::new(ModShorterOverlapA),
+            ModuleMount::new(ModLongerOverlapA),
+        ] {
+            assert!(matches!(
+                db.mount_all([ModuleMount::new(ModA), conflicting])
+                    .await
+                    .unwrap_err(),
+                Error::Module(ModuleError::PrefixConflict {
+                    ref existing_module_id,
+                    ..
+                }) if existing_module_id == ModA::ID
+            ));
+            let a_exists: i64 =
+                query_scalar("SELECT COUNT(*) FROM sqlite_schema WHERE name = 'a_items'")
+                    .fetch_one(db.pool())
+                    .await?;
+            assert_eq!(a_exists, 0);
+            assert!(db.mounted_modules().await?.is_empty());
+            assert!(db.query_surface().is_empty());
+        }
+
+        // DDL syntax error on second module rolls back ModA and surfaces.
+        assert!(matches!(
+            db.mount_all([ModuleMount::new(ModA), ModuleMount::new(ModBadDdl)])
+                .await
+                .unwrap_err(),
+            Error::Sqlite(_)
+        ));
+        let leftover: i64 =
+            query_scalar("SELECT COUNT(*) FROM sqlite_schema WHERE name IN ('a_items', 'bd_ok')")
+                .fetch_one(db.pool())
+                .await?;
+        assert_eq!(leftover, 0);
+        assert!(db.mounted_modules().await?.is_empty());
+        assert!(db.query_surface().is_empty());
+
+        // Schema ownership violations on second module roll back ModA.
+        assert!(matches!(
+            db.mount_all([ModuleMount::new(ModA), ModuleMount::new(ModUnprefixedTable)])
+                .await
+                .unwrap_err(),
+            Error::Module(ModuleError::SchemaViolation { .. })
+        ));
+        assert!(matches!(
+            db.mount_all([ModuleMount::new(ModA), ModuleMount::new(ModForeignIndex)])
+                .await
+                .unwrap_err(),
+            Error::Module(ModuleError::SchemaViolation { .. })
+        ));
+        assert!(db.mounted_modules().await?.is_empty());
+        assert!(db.query_surface().is_empty());
+
+        // Reversed dependency order rolls back cleanly.
+        assert!(matches!(
+            db.mount_all([ModuleMount::new(ModBV1), ModuleMount::new(ModA)])
+                .await
+                .unwrap_err(),
+            Error::Module(ModuleError::DependencyMissing { .. })
+        ));
+        assert!(db.mounted_modules().await?.is_empty());
+        assert!(db.query_surface().is_empty());
+
+        db.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mount_all_rolls_back_on_version_failure_and_preserves_existing_state()
+    -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let db_path = dir.path().join("version_rollback.db");
+
+        // Install ModA + ModBV2 and close.
+        let db = Database::open(&db_path, DatabaseOptions::new()).await?;
+        db.mount_all([ModuleMount::new(ModA), ModuleMount::new(ModBV2)])
+            .await?;
+        db.close().await?;
+
+        // Re-open fresh handle (no surfaces registered yet).
+        let db = Database::open(&db_path, DatabaseOptions::new()).await?;
+        assert!(db.query_surface().is_empty());
+
+        // Downgrade on second module rejects without registering ModA's surface.
+        assert!(matches!(
+            db.mount_all([ModuleMount::new(ModA), ModuleMount::new(ModBV1)])
+                .await
+                .unwrap_err(),
+            Error::Module(ModuleError::Downgrade {
+                installed_version: 2,
+                target_version: 1,
+                ..
+            })
+        ));
+        assert!(db.query_surface().is_empty());
+        assert_eq!(db.verify_module::<ModBV2>().await?.schema_version, 2);
+
+        // Unsupported migration on second module rejects without leaking surface.
+        assert!(matches!(
+            db.mount_all([ModuleMount::new(ModA), ModuleMount::new(ModBV3NoMigrate)])
+                .await
+                .unwrap_err(),
+            Error::Module(ModuleError::MigrationUnsupported {
+                from_version: 2,
+                to_version: 3,
+                ..
+            })
+        ));
+        assert!(db.query_surface().is_empty());
+
+        // Mounting ModC succeeds and registers v_c_tags; a later failing batch
+        // preserves ModC's surface and does not leak ModA's surface.
+        db.mount(ModC).await?;
+        assert_eq!(db.query_surface().allowed_views, ["v_c_tags"]);
+
+        assert!(matches!(
+            db.mount_all([ModuleMount::new(ModA), ModuleMount::new(ModBadDdl)])
+                .await
+                .unwrap_err(),
+            Error::Sqlite(_)
+        ));
+        assert_eq!(db.query_surface().allowed_views, ["v_c_tags"]);
+        assert!(db.module_record(ModBadDdl::ID).await?.is_none());
+
+        db.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mount_all_rolls_back_upgrade_when_later_module_fails() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let db = Database::open(
+            dir.path().join("upgrade_rollback.db"),
+            DatabaseOptions::new(),
+        )
+        .await?;
+
+        db.mount_all([ModuleMount::new(ModA), ModuleMount::new(ModBV1)])
+            .await?;
+        db.write(async |tx| {
+            query("INSERT INTO a_items (id, slug) VALUES (1, 'alpha')")
+                .execute(&**tx)
+                .await?;
+            query("INSERT INTO b_notes (id, item_id, body) VALUES (1, 1, 'keep')")
+                .execute(&**tx)
+                .await?;
+            Ok::<_, Error>(())
+        })
+        .await?;
+
+        // Upgrade ModB v1 -> v2 alongside a failing third module rolls back the
+        // upgrade completely.
+        assert!(matches!(
+            db.mount_all([
+                ModuleMount::new(ModA),
+                ModuleMount::new(ModBV2),
+                ModuleMount::new(ModBadDdl),
+            ])
+            .await
+            .unwrap_err(),
+            Error::Sqlite(_)
+        ));
+
+        assert_eq!(db.verify_module::<ModBV1>().await?.schema_version, 1);
+        assert!(db.module_record(ModBadDdl::ID).await?.is_none());
+        let body: String = query_scalar("SELECT body FROM b_notes WHERE id = 1")
+            .fetch_one(db.pool())
+            .await?;
+        assert_eq!(body, "keep");
+        let has_tag_col: i64 =
+            query_scalar("SELECT COUNT(*) FROM pragma_table_info('b_notes') WHERE name = 'tag'")
+                .fetch_one(db.pool())
+                .await?;
+        assert_eq!(has_tag_col, 0);
+
+        // Now upgrade ModB v1 -> v2 and install ModC together in one transaction.
+        let upgraded = db
+            .mount_all([
+                ModuleMount::new(ModA),
+                ModuleMount::new(ModBV2),
+                ModuleMount::new(ModC),
+            ])
+            .await?;
+        assert_eq!(upgraded[1].schema_version, 2);
+        assert_eq!(upgraded[2].module_id, ModC::ID);
+        assert_eq!(db.query_surface().allowed_views, ["v_a_items", "v_c_tags"]);
+
+        db.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mount_all_idempotent_reopen_uses_fast_path_and_restores_surfaces() -> anyhow::Result<()>
+    {
+        let dir = tempdir()?;
+        let db_path = dir.path().join("reopen.db");
+
+        // First open mounts only ModC.
+        let db = Database::open(&db_path, DatabaseOptions::new()).await?;
+        let rec_c = db.mount(ModC).await?;
+        db.close().await?;
+
+        // Re-open and mount [ModC, ModD]: preserves ModC's installed_at and
+        // installs ModD atomically.
+        let db = Database::open(&db_path, DatabaseOptions::new()).await?;
+        assert!(db.query_surface().is_empty());
+        let first_batch = db
+            .mount_all([ModuleMount::new(ModC), ModuleMount::new(ModD)])
+            .await?;
+        assert_eq!(first_batch[0].installed_at, rec_c.installed_at);
+        assert_eq!(db.query_surface().allowed_views, ["v_c_tags", "v_d_links"]);
+        db.close().await?;
+
+        // Re-open again: both modules are already installed, so mount_all takes
+        // the read-pool fast path without waiting on a held writer and restores
+        // all QuerySurfaces.
+        let db = Database::open(&db_path, DatabaseOptions::new()).await?;
+        assert!(db.query_surface().is_empty());
+
+        let (release, hold) = hold_writer(&db).await;
+        let reopened = timeout(
+            Duration::from_secs(10),
+            db.mount_all([ModuleMount::new(ModC), ModuleMount::new(ModD)]),
+        )
+        .await
+        .expect("all-done mount_all waited for the writer")?;
+        assert_eq!(reopened, first_batch);
+        assert_eq!(db.query_surface().allowed_views, ["v_c_tags", "v_d_links"]);
+
+        release.send(()).ok();
+        hold.await??;
+
+        let sandbox = ReadOnlySandbox::new(&db);
+        let result = sandbox
+            .query(
+                "SELECT (SELECT COUNT(*) FROM v_c_tags) + (SELECT COUNT(*) FROM v_d_links)",
+                &BTreeMap::new(),
+                &SandboxQueryOptions::new(),
+            )
+            .await?;
+        assert_eq!(result.rows.len(), 1);
+
         db.close().await?;
         Ok(())
     }
