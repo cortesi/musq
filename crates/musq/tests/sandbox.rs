@@ -351,8 +351,11 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            matches!(timeout_err, Error::Sandbox(SandboxError::Timeout(_))),
-            "expected Timeout, got {timeout_err:?}"
+            matches!(
+                &timeout_err,
+                Error::Sandbox(SandboxError::Timeout(msg)) if msg.contains("0.025s")
+            ),
+            "expected Timeout naming 0.025s limit, got {timeout_err:?}"
         );
 
         db.close().await?;

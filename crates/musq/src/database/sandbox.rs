@@ -1212,7 +1212,7 @@ async fn execute_on_sandbox_conn(
     let columns = conn
         .prepare_columns(sql)
         .await
-        .map_err(|err| map_sandbox_error(err, &last_denial))?;
+        .map_err(|err| map_sandbox_error(err, &last_denial, options.timeout))?;
 
     let mut stmt = query(sql);
     for (name, val) in params {
@@ -1228,7 +1228,7 @@ async fn execute_on_sandbox_conn(
     while let Some(row) = stream
         .try_next()
         .await
-        .map_err(|err| map_sandbox_error(err, &last_denial))?
+        .map_err(|err| map_sandbox_error(err, &last_denial, options.timeout))?
     {
         if rows.len() >= options.max_rows {
             truncated = true;
@@ -1389,8 +1389,28 @@ fn take_denial(slot: &Mutex<Option<SandboxDenial>>) -> Option<SandboxDenial> {
     slot.lock().unwrap_or_else(PoisonError::into_inner).take()
 }
 
+/// Format a sandbox query timeout as a compact seconds string (for example
+/// `5s` or `0.025s`).
+fn format_timeout_seconds(timeout: Duration) -> String {
+    let secs = timeout.as_secs();
+    let nanos = timeout.subsec_nanos();
+    if nanos == 0 {
+        return format!("{secs}s");
+    }
+    let frac = if nanos.is_multiple_of(1_000_000) {
+        format!("{:03}", timeout.subsec_millis())
+    } else {
+        format!("{nanos:09}")
+    };
+    format!("{secs}.{}s", frac.trim_end_matches('0'))
+}
+
 /// Map SQLite sandbox enforcement errors to typed [`SandboxError`] variants.
-fn map_sandbox_error(err: Error, last_denial: &Mutex<Option<SandboxDenial>>) -> Error {
+fn map_sandbox_error(
+    err: Error,
+    last_denial: &Mutex<Option<SandboxDenial>>,
+    timeout: Duration,
+) -> Error {
     if let Some(sqlite) = err.as_sqlite() {
         if sqlite.primary == PrimaryErrCode::Auth || sqlite.message.contains("not authorized") {
             if let Some(mut denial) = take_denial(last_denial) {
@@ -1400,7 +1420,10 @@ fn map_sandbox_error(err: Error, last_denial: &Mutex<Option<SandboxDenial>>) -> 
             return Error::Sandbox(SandboxError::Rejected(sqlite.message.clone()));
         }
         if sqlite.primary == PrimaryErrCode::Interrupt {
-            return Error::Sandbox(SandboxError::Timeout(sqlite.message.clone()));
+            return Error::Sandbox(SandboxError::Timeout(format!(
+                "query timed out after {}",
+                format_timeout_seconds(timeout)
+            )));
         }
         if sqlite.primary == PrimaryErrCode::TooBig
             || sqlite.message.contains("too large")
