@@ -127,7 +127,8 @@ impl ModuleMeta {
     }
 }
 
-/// Transaction-side specification of one module in an atomic multi-module mount.
+/// Transaction-side specification of one module in an atomic multi-module
+/// mount.
 #[derive(Clone)]
 pub(super) struct ModuleSpec {
     /// Static module identity and dependency metadata.

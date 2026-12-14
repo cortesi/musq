@@ -2747,6 +2747,18 @@ impl QuerySurface {
 pub struct ReadOnlySandbox {/* private fields */}
 
 impl ReadOnlySandbox {
+    /// List the function names that the authorizer permits, including
+    /// operators, aggregates, window functions and additions from the query
+    /// surface. Names are lowercase and sorted. The connection must also
+    /// provide each function. This list does not run preparation hooks or open
+    /// the database.
+    #[must_use]
+    pub fn allowed_functions(&self) -> Vec<String>;
+
+    /// List the built-in table functions that the authorizer permits.
+    #[must_use]
+    pub const fn allowed_table_functions(&self) -> &'static [&'static str];
+
     /// Create a [`ReadOnlySandbox`] for `path` using an explicit
     /// [`QuerySurface`].
     #[must_use]

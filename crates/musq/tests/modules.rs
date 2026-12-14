@@ -1350,7 +1350,8 @@ mod tests {
         let db = Database::open(&db_path, DatabaseOptions::new()).await?;
         assert!(db.query_surface().is_empty());
 
-        // Downgrade on second module rejects without registering ModA's surface.
+        // Downgrade on second module rejects without registering ModA's
+        // surface.
         assert!(matches!(
             db.mount_all([ModuleMount::new(ModA), ModuleMount::new(ModBV1)])
                 .await
@@ -1364,7 +1365,8 @@ mod tests {
         assert!(db.query_surface().is_empty());
         assert_eq!(db.verify_module::<ModBV2>().await?.schema_version, 2);
 
-        // Unsupported migration on second module rejects without leaking surface.
+        // Unsupported migration on second module rejects without leaking
+        // surface.
         assert!(matches!(
             db.mount_all([ModuleMount::new(ModA), ModuleMount::new(ModBV3NoMigrate)])
                 .await
@@ -1442,7 +1444,8 @@ mod tests {
                 .await?;
         assert_eq!(has_tag_col, 0);
 
-        // Now upgrade ModB v1 -> v2 and install ModC together in one transaction.
+        // Now upgrade ModB v1 -> v2 and install ModC together in one
+        // transaction.
         let upgraded = db
             .mount_all([
                 ModuleMount::new(ModA),

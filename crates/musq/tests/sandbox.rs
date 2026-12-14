@@ -663,6 +663,74 @@ mod tests {
         Ok((db, sandbox))
     }
 
+    #[test]
+    fn sandbox_lists_functions_without_opening_a_database() {
+        let defaults = ReadOnlySandbox::from_surface("unused", false, QuerySurface::new());
+        assert!(
+            defaults
+                .allowed_functions()
+                .windows(2)
+                .all(|pair| pair[0] < pair[1])
+        );
+        let surface = QuerySurface::new().with_allowed_functions(["CHAR", "Custom_Name"]);
+        let sandbox = ReadOnlySandbox::from_surface("unused", false, surface);
+        let names = sandbox.allowed_functions();
+        assert!(names.windows(2).all(|pair| pair[0] < pair[1]));
+        for expected in ["char", "custom_name", "row_number", "->>"] {
+            assert!(names.iter().any(|name| name == expected));
+        }
+        for forbidden in ["random", "load_extension", "sqlite_version", "json_each"] {
+            assert!(!names.iter().any(|name| name == forbidden));
+        }
+        assert_eq!(
+            sandbox.allowed_table_functions(),
+            &["json_each", "json_tree"]
+        );
+    }
+
+    #[tokio::test]
+    async fn audit_analysis_functions_work() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let (db, sandbox) = seed_docs_sandbox(&dir.path().join("analysis.db")).await?;
+        let result = sandbox.query(
+            "SELECT substr('name' || char(9) || 'value', instr('name' || char(9), char(9)) + 1),
+                    unicode('é'), octet_length('é'), sign(-2),
+                    datetime(created_at), time(created_at), julianday(created_at) > 0,
+                    row_number() OVER w, lag(id) OVER w, lead(id) OVER w,
+                    first_value(id) OVER w, last_value(id) OVER w,
+                    rank() OVER w, dense_rank() OVER w,
+                    nth_value(id, 2) OVER w, ntile(2) OVER w,
+                    percent_rank() OVER w = 1, cume_dist() OVER w = 1,
+                    json_array(id), json_quote('a')
+             FROM v_docs WINDOW w AS (ORDER BY id) ORDER BY id",
+            &BTreeMap::new(),
+            &SandboxQueryOptions::new(),
+        ).await?;
+        let row = &result.rows[1];
+        assert_eq!(row[0].text()?, "value");
+        assert_eq!(row[1].int64()?, 233);
+        assert_eq!(row[2].int64()?, 2);
+        assert_eq!(row[3].int64()?, -1);
+        assert_eq!(result.rows[0][4].text()?, "2026-05-01 12:30:00");
+        assert_eq!(result.rows[0][5].text()?, "12:30:00");
+        assert_eq!(row[6].int64()?, 1);
+        assert_eq!(row[7].int64()?, 2);
+        assert_eq!(row[8].int64()?, 1);
+        assert_eq!(result.rows[0][9].int64()?, 2);
+        assert_eq!(row[10].int64()?, 1);
+        assert_eq!(row[11].int64()?, 2);
+        assert_eq!(row[12].int64()?, 2);
+        assert_eq!(row[13].int64()?, 2);
+        assert_eq!(row[14].int64()?, 2);
+        assert_eq!(row[15].int64()?, 2);
+        assert_eq!(row[16].int64()?, 1);
+        assert_eq!(row[17].int64()?, 1);
+        assert_eq!(row[18].text()?, "[2]");
+        assert_eq!(row[19].text()?, r#""a""#);
+        db.close().await?;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn expanded_scalar_and_aggregate_functions_work() -> anyhow::Result<()> {
         let dir = tempdir()?;
@@ -803,6 +871,7 @@ mod tests {
             "SELECT * FROM sqlite_master",
             "SELECT * FROM temp.sqlite_schema",
             "SELECT * FROM a_items",
+            "SELECT lag(internal_secret) OVER (ORDER BY id) FROM a_items",
             "SELECT * FROM json_each((SELECT internal_secret FROM a_items))",
         ] {
             let err = sandbox.query(sql, &empty, &opts).await.unwrap_err();

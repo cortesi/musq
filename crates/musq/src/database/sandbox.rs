@@ -34,16 +34,21 @@ pub const DEFAULT_SANDBOX_LIMIT_EXPR_DEPTH: u32 = 64;
 /// Default `SQLITE_LIMIT_COMPOUND_SELECT` cap.
 pub const DEFAULT_SANDBOX_LIMIT_COMPOUND_SELECT: u32 = 16;
 
-/// Built-in allowlist of safe read-only SQL scalar, operator, and aggregate
-/// functions.
+/// Built-in allowlist of safe read-only SQL scalar, operator, aggregate, and
+/// window functions.
 const BUILTIN_ALLOWED_FUNCTIONS: &[&str] = &[
     "->",
     "->>",
     "abs",
     "avg",
+    "char",
     "coalesce",
     "count",
+    "cume_dist",
     "date",
+    "datetime",
+    "dense_rank",
+    "first_value",
     "format",
     "glob",
     "group_concat",
@@ -52,31 +57,46 @@ const BUILTIN_ALLOWED_FUNCTIONS: &[&str] = &[
     "iif",
     "instr",
     "json",
+    "json_array",
     "json_array_length",
     "json_extract",
     "json_group_array",
     "json_group_object",
     "json_object",
+    "json_quote",
     "json_type",
     "json_valid",
+    "julianday",
+    "lag",
+    "last_value",
+    "lead",
     "length",
     "like",
     "lower",
     "ltrim",
     "max",
     "min",
+    "nth_value",
+    "ntile",
     "nullif",
+    "octet_length",
+    "percent_rank",
     "printf",
+    "rank",
     "replace",
     "round",
+    "row_number",
     "rtrim",
+    "sign",
     "strftime",
     "substr",
     "substring",
     "sum",
+    "time",
     "total",
     "trim",
     "typeof",
+    "unicode",
     "unixepoch",
     "upper",
 ];
@@ -308,6 +328,22 @@ impl ReadOnlySandbox {
     #[must_use]
     pub const fn surface(&self) -> &QuerySurface {
         &self.surface
+    }
+
+    /// List the function names that the authorizer permits, including
+    /// operators, aggregates, window functions and additions from the query
+    /// surface. Names are lowercase and sorted. The connection must also
+    /// provide each function. This list does not run preparation hooks or open
+    /// the database.
+    #[must_use]
+    pub fn allowed_functions(&self) -> Vec<String> {
+        allowed_function_names(&self.surface)
+    }
+
+    /// List the built-in table functions that the authorizer permits.
+    #[must_use]
+    pub const fn allowed_table_functions(&self) -> &'static [&'static str] {
+        BUILTIN_ALLOWED_TABLE_FUNCTIONS
     }
 
     /// Open a fresh hardened read-only SQLite connection configured with
@@ -876,16 +912,7 @@ impl AuthorizerPolicy {
             .iter()
             .map(|name| name.to_ascii_lowercase())
             .collect();
-        let mut allowed_functions: Vec<String> = BUILTIN_ALLOWED_FUNCTIONS
-            .iter()
-            .map(|name| (*name).to_owned())
-            .collect();
-        for extra in &surface.allowed_functions {
-            let lower = extra.to_ascii_lowercase();
-            if !allowed_functions.contains(&lower) {
-                allowed_functions.push(lower);
-            }
-        }
+        let allowed_functions = allowed_function_names(surface);
         let mut cte_names = Vec::new();
         let mut readable_cte_names = Vec::new();
         for def in cte_defs {
@@ -1025,6 +1052,27 @@ impl AuthorizerPolicy {
             AuthResult::Deny
         }
     }
+}
+
+/// Combine built-in names and surface additions for authorization and
+/// discovery.
+fn allowed_function_names(surface: &QuerySurface) -> Vec<String> {
+    let mut names: Vec<_> = BUILTIN_ALLOWED_FUNCTIONS
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect();
+    if surface.allowed_functions.is_empty() {
+        return names;
+    }
+    names.extend(
+        surface
+            .allowed_functions
+            .iter()
+            .map(|name| name.to_ascii_lowercase()),
+    );
+    names.sort_unstable();
+    names.dedup();
+    names
 }
 
 /// Return `true` for a built-in allowlisted SQLite table-valued function.
