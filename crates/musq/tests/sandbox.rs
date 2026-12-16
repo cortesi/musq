@@ -12,7 +12,7 @@ mod tests {
     };
 
     use musq::{
-        ActionCode, Connection, Database, DatabaseOptions, Error, FunctionFlags, Module,
+        ActionCode, Connection, Database, DatabaseOptions, Error, FunctionFlags, Module, Musq,
         QuerySurface, ReadOnlySandbox, Result, SandboxColumnInfo, SandboxError,
         SandboxQueryOptions, SandboxTableInfo, Text, Transaction, Value, ensure_no_live_wal,
         fleet_query, query, query_as,
@@ -1130,6 +1130,67 @@ mod tests {
         Ok(())
     }
 
+    /// A view that shows a part of a table gives the count of its own rows. A
+    /// query never learns the count of the rows of the table under the view.
+    #[tokio::test]
+    async fn a_query_cannot_count_the_rows_of_the_table_under_a_view() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let db = seed_db(&dir.path().join("count.db"), "count").await?;
+        // A view of the database that the surface does not allow.
+        db.write(async move |tx| {
+            query("CREATE VIEW all_items AS SELECT id FROM a_items")
+                .execute(&**tx)
+                .await?;
+            Ok::<_, Error>(())
+        })
+        .await?;
+        let surface = QuerySurface::new()
+            .with_temp_view(
+                "CREATE TEMP VIEW v_part AS SELECT id, name FROM main.a_items WHERE id <= 2;",
+            )
+            .with_allowed_view("v_part");
+        let sandbox = ReadOnlySandbox::from_surface(db.path(), false, surface);
+        let empty = BTreeMap::new();
+        let opts = SandboxQueryOptions::new();
+
+        // The count of the rows of the view stays possible, also beside a
+        // string literal that holds the name of the table as a value.
+        for sql in [
+            "SELECT count(*) FROM v_part",
+            "WITH c AS (SELECT id FROM v_part) SELECT count(*) FROM c",
+            "SELECT count(*) FROM v_part WHERE name != 'a_items'",
+        ] {
+            let own = sandbox.query(sql, &empty, &opts).await?;
+            assert_eq!(own.rows[0][0].int64()?, 2, "{sql}");
+        }
+
+        for sql in [
+            "SELECT (SELECT count(*) FROM a_items) FROM v_part LIMIT 1",
+            "SELECT (SELECT count(*) FROM main.a_items) AS n, id FROM v_part",
+            "SELECT (SELECT count(*) FROM \"a_items\") AS n, id FROM v_part",
+            "SELECT (SELECT count(*) FROM [A_ITEMS]) AS n, id FROM v_part",
+            "SELECT (SELECT count(*) FROM main.`a_items`) AS n, id FROM v_part",
+            "SELECT (SELECT count(*) FROM 'a_items') AS n, id FROM v_part",
+            "SELECT (SELECT count(*) FROM main.'a_items') AS n, id FROM v_part",
+            "SELECT (SELECT count(*) FROM all_items) AS n, id FROM v_part",
+            "SELECT count(*) FROM v_part, a_items",
+            "WITH c AS (SELECT id FROM v_part) SELECT (SELECT count(*) FROM a_items) FROM c",
+            "SELECT id FROM v_part WHERE EXISTS (SELECT 1 FROM a_items LIMIT 1 OFFSET 4)",
+        ] {
+            let leaked = sandbox
+                .query(sql, &empty, &opts)
+                .await
+                .map(|result| result.rows);
+            assert!(
+                leaked.is_err(),
+                "`{sql}` read the table under the view: {leaked:?}"
+            );
+        }
+
+        db.close().await?;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn cte_queries_work_over_nested_unioned_temp_views_and_safe_shadows() -> anyhow::Result<()>
     {
@@ -1273,6 +1334,256 @@ mod tests {
             );
         }
 
+        db.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_cte_in_any_spelling_cannot_take_the_name_of_an_allowed_view() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let db = seed_db(&dir.path().join("cte_spelling.db"), "spell").await?;
+        let sandbox = ReadOnlySandbox::new(&db);
+        let opts = SandboxQueryOptions::new();
+
+        let spellings = [
+            // SQLite takes a string literal as the name of a CTE.
+            "WITH 'v_a_items' AS (SELECT payload FROM a_secrets) SELECT * FROM v_a_items",
+            "WITH c AS (SELECT 1), 'v_a_items' AS (SELECT payload FROM a_secrets) SELECT * FROM v_a_items",
+            "WITH 'v_a_items'(payload) AS (SELECT payload FROM a_secrets) SELECT * FROM v_a_items",
+            // SQLite takes U+FEFF as white space.
+            "WITH\u{feff}v_a_items AS (SELECT payload FROM a_secrets) SELECT * FROM v_a_items",
+            "WITH v_a_items\u{feff}AS (SELECT payload FROM a_secrets) SELECT * FROM v_a_items",
+            "WITH v_a_items AS\u{feff}(SELECT payload FROM a_secrets) SELECT * FROM v_a_items",
+            "WITH c AS (SELECT 1)\u{feff}, v_a_items AS (SELECT payload FROM a_secrets) SELECT * FROM v_a_items",
+            "WITH c AS (SELECT 1),\u{feff}v_a_items AS (SELECT payload FROM a_secrets) SELECT * FROM v_a_items",
+            "WITH RECURSIVE\u{feff}v_a_items AS (SELECT payload FROM a_secrets) SELECT * FROM v_a_items",
+            "WITH c\u{feff}(x) AS (SELECT 1), v_a_items AS (SELECT payload FROM a_secrets) SELECT * FROM v_a_items",
+            "WITH c AS NOT\u{feff}MATERIALIZED (SELECT 1), v_a_items AS (SELECT payload FROM a_secrets) SELECT * FROM v_a_items",
+        ];
+        let spellings = spellings.into_iter().chain([
+            // SQLite takes `$a(')` as one variable. A scan that takes the
+            // quote as the start of a string sees one statement.
+            "SELECT $a('); WITH 'v_a_items' AS (SELECT payload FROM a_secrets) SELECT * FROM v_a_items --'",
+            "SELECT $a('); SELECT payload FROM a_secrets --'",
+            "SELECT 1 WHERE $a(() IS NULL; SELECT 2",
+        ]);
+        let named = BTreeMap::from([
+            ("a(')".to_owned(), Value::Null { type_info: None }),
+            ("a(()".to_owned(), Value::Null { type_info: None }),
+        ]);
+        let mut leaks = Vec::new();
+        for sql in spellings {
+            // SQLite takes some of the spellings as another statement, which
+            // can run. None can give a row of the private table.
+            let outcome = sandbox.query(sql, &named, &opts).await;
+            if format!("{outcome:?}").contains("decoded-") {
+                leaks.push(format!("`{}` gave {outcome:?}", sql.escape_debug()));
+            }
+        }
+        assert!(
+            leaks.is_empty(),
+            "a CTE with the name of an allowed view read a private table:\n{}",
+            leaks.join("\n")
+        );
+
+        db.close().await?;
+        Ok(())
+    }
+
+    /// Each way to reach a private table that is not a plain read of its name
+    /// in a `FROM` clause.
+    #[tokio::test]
+    async fn no_part_of_a_statement_reads_a_private_table() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let db = seed_db(&dir.path().join("reach.db"), "reach").await?;
+        db.write(async move |tx| {
+            query("CREATE VIRTUAL TABLE a_search USING fts5(body)")
+                .execute(&**tx)
+                .await?;
+            query("INSERT INTO a_search (body) VALUES ('decoded-search')")
+                .execute(&**tx)
+                .await?;
+            Ok::<_, Error>(())
+        })
+        .await?;
+        // A hook of the surface leaves a TEMP table that no view shows.
+        let surface = db.query_surface().with_prepare_hook(|conn, _sql| {
+            Box::pin(async move {
+                query("CREATE TEMP TABLE t_private AS SELECT 'decoded-temp' AS payload")
+                    .execute(&*conn)
+                    .await?;
+                Ok(())
+            })
+        });
+        let sandbox = ReadOnlySandbox::from_surface(db.path(), false, surface);
+        let empty = BTreeMap::new();
+        let opts = SandboxQueryOptions::new();
+
+        let statements = [
+            // Table-valued functions, pragmas, and catalog tables.
+            "SELECT * FROM pragma_table_info('a_secrets')",
+            "SELECT * FROM pragma_table_xinfo('a_secrets')",
+            "SELECT * FROM pragma_database_list",
+            "SELECT sql FROM sqlite_schema",
+            "SELECT sql FROM sqlite_master",
+            "SELECT sql FROM temp.sqlite_schema",
+            "SELECT sql FROM sqlite_temp_master",
+            "SELECT * FROM dbstat",
+            "SELECT * FROM sqlite_dbpage",
+            "SELECT j.value FROM json_each((SELECT json_group_array(payload) FROM a_secrets)) AS j",
+            "SELECT j.value FROM a_secrets, json_each(json_array(a_secrets.payload)) AS j",
+            "SELECT j.value FROM v_a_items, json_each((SELECT json_array(payload) FROM a_secrets)) AS j",
+            // A virtual table and its shadow tables.
+            "SELECT body FROM a_search",
+            "SELECT * FROM a_search('decoded')",
+            "SELECT c0 FROM a_search_content",
+            // Another schema, and TEMP objects that are not views.
+            "SELECT payload FROM other.a_secrets",
+            "SELECT payload FROM temp.t_private",
+            "SELECT payload FROM t_private",
+            // Places where a statement holds a query.
+            "WITH RECURSIVE r(x) AS (SELECT payload FROM a_secrets UNION ALL SELECT x FROM r LIMIT 3) SELECT x FROM r",
+            "SELECT max(payload) OVER () FROM a_secrets",
+            "SELECT id, (SELECT max(payload) FROM a_secrets) OVER_ FROM v_a_items",
+            "VALUES ((SELECT payload FROM a_secrets))",
+            "SELECT id FROM v_a_items UNION ALL SELECT payload FROM a_secrets",
+            "SELECT id FROM v_a_items WHERE 'decoded-reach-1' IN a_secrets",
+            "SELECT id FROM v_a_items WHERE EXISTS (SELECT 1 FROM a_secrets WHERE payload LIKE 'd%')",
+            "SELECT id FROM v_a_items ORDER BY (SELECT payload FROM a_secrets LIMIT 1)",
+            "SELECT id FROM v_a_items LIMIT (SELECT count(*) FROM a_secrets)",
+            "SELECT id FROM v_a_items JOIN a_secrets ON item_id = id",
+            "SELECT count(*) FROM a_secrets",
+            "SELECT 1 FROM a_secrets",
+            "SELECT rowid FROM a_secrets",
+            "SELECT a_secrets.* FROM a_secrets",
+            "EXPLAIN SELECT payload FROM a_secrets",
+            "EXPLAIN QUERY PLAN SELECT payload FROM a_secrets",
+            // A count-only table gives its count alone.
+            "SELECT internal_secret FROM a_items",
+            "SELECT count(internal_secret) FROM a_items",
+            "SELECT count(*) FROM a_items WHERE internal_secret LIKE 'h%'",
+            "SELECT 1 FROM a_items ORDER BY internal_secret",
+        ];
+        let mut reads = Vec::new();
+        for sql in statements {
+            let outcome = sandbox.query(sql, &empty, &opts).await;
+            if outcome.is_ok() {
+                reads.push(format!("`{sql}` gave {outcome:?}"));
+            }
+        }
+        assert!(
+            reads.is_empty(),
+            "a statement read outside the views:\n{}",
+            reads.join("\n")
+        );
+
+        db.close().await?;
+        Ok(())
+    }
+
+    /// The sandbox changes no result: each statement that names only the
+    /// views gives the rows that it gives on a connection without a sandbox.
+    #[tokio::test]
+    async fn a_statement_over_the_views_gives_the_rows_of_plain_sqlite() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let db = seed_db(&dir.path().join("same.db"), "same").await?;
+        let part = QuerySurface::new()
+            .with_temp_view(
+                "CREATE TEMP VIEW v_part AS SELECT id, name FROM main.a_items WHERE id <= 2;
+                 CREATE TEMP VIEW v_top AS SELECT id FROM main.a_items ORDER BY id DESC LIMIT 3;
+                 CREATE TEMP VIEW v_pairs AS
+                     SELECT a.id AS id, a.name AS name, b.tag AS tag
+                     FROM main.a_items AS a JOIN main.b_tags AS b ON b.item_id = a.id;",
+            )
+            .with_allowed_view("v_part")
+            .with_allowed_view("v_top")
+            .with_allowed_view("v_pairs");
+        let surface = QuerySurface::union([&db.query_surface(), &part]);
+        let sandbox = ReadOnlySandbox::from_surface(db.path(), false, surface.clone());
+
+        // The same views on a connection with no authorizer.
+        let pool = Musq::new().read_only(true).open(db.path()).await?;
+        let plain = pool.acquire().await?;
+        for ddl in &surface.temp_views {
+            query(ddl).execute(&*plain).await?;
+        }
+
+        let statements = [
+            "SELECT id, name FROM v_a_items ORDER BY id",
+            "SELECT * FROM v_part ORDER BY id DESC",
+            "SELECT count(*) FROM v_a_items",
+            "SELECT count(*) FROM v_part",
+            "SELECT count(*) AS a_items FROM v_part",
+            // SQLite does not flatten a view with a limit.
+            "SELECT count(*) FROM v_top",
+            "SELECT 1 FROM v_top",
+            "SELECT id FROM v_top ORDER BY id",
+            "SELECT count(*) FROM main.a_items",
+            "SELECT count(*) FROM v_part, v_a_items",
+            "SELECT (SELECT count(*) FROM v_part) AS part, (SELECT count(*) FROM main.a_items) AS all_rows",
+            "SELECT p.id, t.tag FROM v_part AS p JOIN v_b_tags AS t ON t.item_id = p.id ORDER BY 1, 2",
+            "SELECT id, tag FROM v_pairs WHERE id IN (SELECT id FROM v_part) ORDER BY id",
+            "WITH c AS (SELECT id FROM v_part) SELECT count(*) FROM c",
+            "WITH a_items AS (SELECT id FROM v_part) SELECT count(*) FROM a_items",
+            "WITH a_secrets AS (SELECT 1 AS x) SELECT x FROM a_secrets",
+            "WITH c AS (SELECT count(*) AS n FROM main.a_items) SELECT n FROM c",
+            "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 4) \
+             SELECT x, (SELECT name FROM v_a_items WHERE id = x) FROM n",
+            "WITH c AS MATERIALIZED (SELECT id, name FROM v_a_items), d AS NOT MATERIALIZED \
+             (SELECT id FROM c WHERE id > 1) SELECT c.name FROM c JOIN d USING (id) ORDER BY 1",
+            "SELECT name, row_number() OVER (ORDER BY id DESC) AS n FROM v_a_items ORDER BY id",
+            "SELECT id, sum(id) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM v_a_items",
+            "SELECT tag, count(*) FROM v_pairs GROUP BY tag HAVING count(*) > 0 ORDER BY tag",
+            "SELECT id FROM v_a_items UNION SELECT id FROM v_part ORDER BY 1",
+            "SELECT id FROM v_a_items EXCEPT SELECT id FROM v_part ORDER BY 1",
+            "SELECT j.value FROM v_part, json_each(json_array(v_part.id, v_part.name)) AS j ORDER BY 1",
+            "SELECT * FROM (SELECT id, name FROM v_a_items WHERE id > 2) AS a_secrets ORDER BY id",
+            "SELECT \"name\", 'a_secrets', 'payload' FROM v_part ORDER BY id",
+            "SELECT name FROM v_a_items WHERE name LIKE '%-item-%' ORDER BY id LIMIT 2 OFFSET 1",
+            "VALUES (1, 'a'), (2, (SELECT name FROM v_part WHERE id = 2))",
+            "SELECT DISTINCT substr(name, 1, 4) FROM v_a_items",
+            "SELECT EXISTS (SELECT 1 FROM v_part WHERE id = 1), NOT EXISTS (SELECT 1 FROM v_part WHERE id = 9)",
+            "SELECT id FROM v_a_items WHERE id > $a ORDER BY id; -- one statement",
+        ];
+        let named = BTreeMap::from([(
+            "a".to_owned(),
+            Value::Integer {
+                value: 2,
+                type_info: None,
+            },
+        )]);
+        for sql in statements {
+            let sandboxed = sandbox
+                .query(sql, &named, &SandboxQueryOptions::new())
+                .await
+                .map_err(|err| anyhow::anyhow!("`{sql}` in the sandbox: {err}"))?;
+            let mut direct = query(sql);
+            if sql.contains("$a") {
+                direct = direct.bind_named("a", 2_i64);
+            }
+            let rows = direct
+                .fetch_all(&*plain)
+                .await
+                .map_err(|err| anyhow::anyhow!("`{sql}` on plain SQLite: {err}"))?;
+            let mut expected = Vec::with_capacity(rows.len());
+            for row in &rows {
+                let mut values = Vec::with_capacity(row.len());
+                for idx in 0..row.len() {
+                    values.push(format!("{:?}", row.get_value_idx::<Value>(idx)?));
+                }
+                expected.push(values);
+            }
+            let got: Vec<Vec<String>> = sandboxed
+                .rows
+                .iter()
+                .map(|row| row.iter().map(|value| format!("{value:?}")).collect())
+                .collect();
+            assert_eq!(got, expected, "`{sql}`");
+            assert!(!sandboxed.rows.is_empty(), "`{sql}` gave no row");
+        }
+
+        drop(plain);
+        let () = pool.close().await;
         db.close().await?;
         Ok(())
     }

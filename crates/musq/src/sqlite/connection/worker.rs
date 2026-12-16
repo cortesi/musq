@@ -199,14 +199,23 @@ unsafe extern "C" fn progress_callback(p_arg: *mut c_void) -> c_int {
     c_int::from(matches!(deadline.get(), Some(deadline) if Instant::now() >= deadline))
 }
 
+/// What SQLite compiled from one SQL text.
+#[derive(Debug)]
+pub struct Prepared {
+    /// Result column names of the first statement.
+    pub columns: Vec<String>,
+    /// Number of statements that SQLite found in the text.
+    pub statements: usize,
+}
+
 /// Commands sent to the worker thread.
 enum Command {
-    /// Prepare a statement and return its result column names.
+    /// Prepare each statement of a text and describe the result.
     Prepare {
         /// SQL text to prepare.
         query: Box<str>,
         /// Response channel.
-        tx: oneshot::Sender<Result<Vec<String>>>,
+        tx: oneshot::Sender<Result<Prepared>>,
     },
     /// Execute a statement and stream results.
     Execute {
@@ -547,7 +556,7 @@ impl WorkerSession {
 
     /// Compile `query`, warm the statement cache, and return its result
     /// column names.
-    fn prepare(&mut self, query: &str, tx: oneshot::Sender<Result<Vec<String>>>) {
+    fn prepare(&mut self, query: &str, tx: oneshot::Sender<Result<Prepared>>) {
         let _timeout = arm_timeout(self.timeout.as_deref());
         let res = prepare(&mut self.conn, query).inspect(|_prepared| {
             update_cached_statements_size(&self.conn, &self.shared.cached_statements_size);
@@ -880,12 +889,12 @@ impl ConnectionWorker {
 
     /// Prepare a SQL statement on the worker thread.
     pub(crate) async fn prepare(&self, query: &str) -> Result<()> {
-        self.prepare_columns(query).await.map(|_| ())
+        self.prepare_described(query).await.map(|_| ())
     }
 
-    /// Prepare a SQL statement on the worker thread and return the column names
-    /// of the first statement.
-    pub(crate) async fn prepare_columns(&self, query: &str) -> Result<Vec<String>> {
+    /// Prepare each statement of a SQL text on the worker thread, and return
+    /// the column names of the first statement and the statement count.
+    pub(crate) async fn prepare_described(&self, query: &str) -> Result<Prepared> {
         self.oneshot_cmd(|tx| Command::Prepare {
             query: query.into(),
             tx,
@@ -1154,14 +1163,16 @@ impl ConnectionWorker {
     }
 }
 
-/// Prepare a SQL statement, using the cache when possible, and return the
-/// column names of the first statement.
-fn prepare(conn: &mut ConnectionState, query: &str) -> Result<Vec<String>> {
+/// Prepare each statement of a SQL text, using the cache when possible, and
+/// return the column names of the first statement and the statement count.
+fn prepare(conn: &mut ConnectionState, query: &str) -> Result<Prepared> {
     // prepare statement object (or checkout from cache)
     let statement = conn.statements.get(query)?;
     let mut columns: Option<Vec<String>> = None;
+    let mut statements = 0;
 
     while let Some(prepared) = statement.prepare_next(&conn.handle)? {
+        statements += 1;
         if columns.is_none() {
             columns = Some(
                 prepared
@@ -1173,7 +1184,10 @@ fn prepare(conn: &mut ConnectionState, query: &str) -> Result<Vec<String>> {
         }
     }
 
-    Ok(columns.unwrap_or_default())
+    Ok(Prepared {
+        columns: columns.unwrap_or_default(),
+        statements,
+    })
 }
 
 /// Update the cached statement size metric.

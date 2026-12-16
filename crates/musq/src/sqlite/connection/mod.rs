@@ -18,6 +18,7 @@ use futures_core::{future::BoxFuture, stream::BoxStream};
 use futures_util::{FutureExt, StreamExt, TryFutureExt, TryStreamExt, future};
 pub use handle::ConnectionHandle;
 pub use worker::InterruptHandle;
+use worker::Prepared;
 
 use crate::{
     ActionCode, AuthResult, FunctionFlags, QueryResult, Result, Row, UpdateEvent, Value,
@@ -577,10 +578,11 @@ impl Connection {
         self.worker.prepare(sql).await
     }
 
-    /// Compile `sql`, warm the statement cache, and return the result column
-    /// names of the first statement without stepping it.
-    pub(crate) async fn prepare_columns(&self, sql: &str) -> Result<Vec<String>> {
-        self.worker.prepare_columns(sql).await
+    /// Compile each statement of `sql` without stepping it, warm the statement
+    /// cache, and return the result column names of the first statement and
+    /// the statement count.
+    pub(crate) async fn prepare_described(&self, sql: &str) -> Result<Prepared> {
+        self.worker.prepare_described(sql).await
     }
 
     /// Execute a query and stream only rows.

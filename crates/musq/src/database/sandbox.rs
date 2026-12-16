@@ -375,10 +375,8 @@ impl ReadOnlySandbox {
     ) -> Result<SandboxQueryResult> {
         validate_single_statement(sql)?;
 
-        let mut conn = self.open_conn(options).await?;
-        let outcome = execute_on_sandbox_conn(&mut conn, &self.surface, sql, params, options).await;
-        conn.close().await.ok();
-        outcome
+        let conn = self.open_conn(options).await?;
+        execute_on_sandbox_conn(conn, &self.surface, sql, params, options).await
     }
 
     /// List allowlisted views exposed by this sandbox with their host-supplied
@@ -871,9 +869,23 @@ fn skip_balanced_parens(tokens: &[SqlToken], start: usize) -> usize {
     tokens.len()
 }
 
+/// The pass of a sandbox query that an [`AuthorizerPolicy`] decides for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pass {
+    /// The names pass. Each `TEMP` view is a stub that reads no table, so no
+    /// read that SQLite reports comes from the body of a view of the surface.
+    /// The name of a view as the accessor of a read gives no right.
+    Names,
+    /// The run pass, with the real views. A read whose accessor is an allowed
+    /// view is a read of that view.
+    Run,
+}
+
 /// Authorizer allowlists derived from a [`QuerySurface`] and the active query's
 /// `WITH` clauses.
 struct AuthorizerPolicy {
+    /// The pass that this policy decides for.
+    pass: Pass,
     /// Lowercased `TEMP` view names exposed to queries.
     allowed_views: Vec<String>,
     /// Lowercased base table names in `main` allowed for `count(*)` probes.
@@ -901,6 +913,7 @@ impl AuthorizerPolicy {
         cte_defs: &[CteDef],
         main_tables: &[String],
         denied: Arc<Mutex<Option<SandboxDenial>>>,
+        pass: Pass,
     ) -> Self {
         let allowed_views = surface
             .allowed_views
@@ -927,6 +940,7 @@ impl AuthorizerPolicy {
             }
         }
         Self {
+            pass,
             allowed_views,
             count_only_tables,
             allowed_functions,
@@ -1015,10 +1029,19 @@ impl AuthorizerPolicy {
         }
         let reading_allowed_temp_view = db_name == Some("temp")
             && arg1.is_some_and(|name| contains_ascii_ci(&self.allowed_views, name));
+        // SQLite reports a view that it does not flatten, and of which the
+        // statement uses no column, as a read of no column with no schema.
+        // The read gives the row count of the view. The body of the view, or
+        // of a CTE with its name, has its own reads.
+        let counting_allowed_view = db_name.is_none()
+            && arg2 == Some("")
+            && arg1.is_some_and(|name| contains_ascii_ci(&self.allowed_views, name));
         let reading_builtin_table_func =
             matches!(db_name, Some("main") | None) && arg1.is_some_and(is_builtin_table_function);
-        let via_allowed_view =
-            trigger_or_view.is_some_and(|view| contains_ascii_ci(&self.allowed_views, view));
+        // In the names pass no view reads a table, so an accessor with the
+        // name of a view is a CTE of the statement.
+        let via_allowed_view = self.pass == Pass::Run
+            && trigger_or_view.is_some_and(|view| contains_ascii_ci(&self.allowed_views, view));
 
         if via_allowed_view
             && db_name == Some("main")
@@ -1038,10 +1061,11 @@ impl AuthorizerPolicy {
             && in_outer_or_cte_context
             && arg1.is_some_and(|table| {
                 contains_ascii_ci(&self.count_only_tables, table)
-                    || self.is_view_authorized_table(table)
+                    || (self.pass == Pass::Run && self.is_view_authorized_table(table))
             });
 
         if reading_allowed_temp_view
+            || counting_allowed_view
             || reading_builtin_table_func
             || via_allowed_view
             || reading_cte
@@ -1115,6 +1139,18 @@ async fn install_surface_views(
     surface: &QuerySurface,
     sql_hint: &str,
 ) -> Result<SandboxSchemaNames> {
+    let schema = create_surface_views(conn, surface, sql_hint).await?;
+    query("PRAGMA query_only = ON").execute(&*conn).await?;
+    Ok(schema)
+}
+
+/// Run pre-authorizer hooks, create `TEMP` views, and reject colliding `main`
+/// objects. The connection still accepts a change of its `TEMP` schema.
+async fn create_surface_views(
+    conn: &mut Connection,
+    surface: &QuerySurface,
+    sql_hint: &str,
+) -> Result<SandboxSchemaNames> {
     for hook in &surface.prepare_hooks {
         hook(conn, sql_hint).await?;
     }
@@ -1133,7 +1169,6 @@ async fn install_surface_views(
             .into_iter()
             .map(|(name,)| name)
             .collect();
-    query("PRAGMA query_only = ON").execute(&*conn).await?;
     Ok(SandboxSchemaNames {
         main_tables,
         temp_views,
@@ -1221,46 +1256,326 @@ async fn introspect_view_schema(
     }))
 }
 
-/// Prepare a fresh sandbox connection, install limits and the authorizer, and
-/// stream rows within `options` bounds.
+/// One `TEMP` view of a sandbox connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ViewShape {
+    /// Name of the view.
+    name: String,
+    /// Text of the view in `temp.sqlite_schema`.
+    sql: String,
+    /// Column names in order. `None` for a view that SQLite cannot resolve:
+    /// such a view gets no stub, and no statement can read it.
+    columns: Option<Vec<String>>,
+}
+
+/// Read the name and the text of each `TEMP` view of a trusted connection in
+/// name order.
+async fn temp_view_texts(conn: &Connection) -> Result<Vec<(String, String)>> {
+    query_as("SELECT name, sql FROM temp.sqlite_schema WHERE type = 'view' ORDER BY name")
+        .fetch_all(conn)
+        .await
+}
+
+/// Read each `TEMP` view of a trusted connection in name order.
+async fn temp_view_shapes(conn: &Connection) -> Result<Vec<ViewShape>> {
+    let views = temp_view_texts(conn).await?;
+    // One query reads the columns of each view. It fails when SQLite cannot
+    // resolve one of the views. Then each view has its own query.
+    let listed: Result<Vec<(String, String)>> = query_as(
+        "SELECT v.name, c.name FROM temp.sqlite_schema AS v, pragma_table_info(v.name, 'temp') AS c
+         WHERE v.type = 'view' ORDER BY v.name, c.cid",
+    )
+    .fetch_all(conn)
+    .await;
+    let mut shapes = Vec::with_capacity(views.len());
+    for (name, sql) in views {
+        let columns: Vec<String> = match &listed {
+            Ok(listed) => listed
+                .iter()
+                .filter(|(view, _)| *view == name)
+                .map(|(_, column)| column.clone())
+                .collect(),
+            Err(_) => {
+                let pragma = format!("PRAGMA temp.table_info({})", quote_identifier(&name));
+                let mut columns = Vec::new();
+                for row in query(&pragma).fetch_all(conn).await.unwrap_or_default() {
+                    columns.push(row.get_value::<String>("name")?);
+                }
+                columns
+            }
+        };
+        shapes.push(ViewShape {
+            name,
+            sql,
+            columns: (!columns.is_empty()).then_some(columns),
+        });
+    }
+    Ok(shapes)
+}
+
+/// Drop each `TEMP` view of a trusted connection.
+async fn drop_temp_views(conn: &Connection) -> Result<()> {
+    let names: Vec<(String,)> = query_as("SELECT name FROM temp.sqlite_schema WHERE type = 'view'")
+        .fetch_all(conn)
+        .await?;
+    let ddl: String = names
+        .iter()
+        .map(|(name,)| format!("DROP VIEW temp.{};\n", quote_identifier(name)))
+        .collect();
+    if !ddl.is_empty() {
+        query(&ddl).execute(conn).await?;
+    }
+    Ok(())
+}
+
+/// Return the statement that creates the stub of one view: a `TEMP` view of
+/// the same name and column names that reads no table.
+fn stub_view_ddl(name: &str, columns: &[String]) -> String {
+    let names: Vec<String> = columns
+        .iter()
+        .map(|column| quote_identifier(column))
+        .collect();
+    let values = vec!["NULL"; columns.len()];
+    format!(
+        "CREATE TEMP VIEW {}({}) AS SELECT {};\n",
+        quote_identifier(name),
+        names.join(", "),
+        values.join(", ")
+    )
+}
+
+/// Replace each `TEMP` view by its stub, and check that the stubs have the
+/// names and the column names of the views.
+async fn replace_views_with_stubs(conn: &Connection, views: &[ViewShape]) -> Result<()> {
+    drop_temp_views(conn).await?;
+    let ddl: String = views
+        .iter()
+        .filter_map(|view| Some(stub_view_ddl(&view.name, view.columns.as_deref()?)))
+        .collect();
+    if !ddl.is_empty() {
+        query(&ddl).execute(conn).await?;
+    }
+    let stubs = temp_view_shapes(conn).await?;
+    check_stub_shapes(views, &stubs)
+}
+
+/// Check that the stubs are the views with a column list, with the same
+/// column names in the same order.
+fn check_stub_shapes(views: &[ViewShape], stubs: &[ViewShape]) -> Result<()> {
+    let outline = |shapes: &'_ [ViewShape]| -> Vec<(String, Vec<String>)> {
+        shapes
+            .iter()
+            .filter_map(|shape| Some((shape.name.clone(), shape.columns.clone()?)))
+            .collect()
+    };
+    if stubs.iter().all(|stub| stub.columns.is_some()) && outline(views) == outline(stubs) {
+        Ok(())
+    } else {
+        Err(Error::Sandbox(SandboxError::Rejected(
+            "a stub of a sandbox view does not have the columns of its view".to_owned(),
+        )))
+    }
+}
+
+/// Return the statement that creates a `TEMP` view again from its text in
+/// `temp.sqlite_schema`, which SQLite starts with `CREATE VIEW` and the name.
+fn temp_view_ddl(view: &ViewShape) -> Result<String> {
+    let definition = view.sql.strip_prefix("CREATE VIEW ").ok_or_else(|| {
+        Error::Sandbox(SandboxError::Rejected(format!(
+            "the stored text of sandbox view `{}` does not start with `CREATE VIEW`",
+            view.name
+        )))
+    })?;
+    // The line break ends a line comment at the end of the text.
+    Ok(format!("CREATE TEMP VIEW {definition}\n;\n"))
+}
+
+/// Replace the stubs by the views, and check that the `TEMP` views again have
+/// the names and the texts that they had before the stubs. The same texts
+/// over the same `main` schema give the same views.
+async fn restore_views(conn: &Connection, views: &[ViewShape]) -> Result<()> {
+    drop_temp_views(conn).await?;
+    let mut ddl = String::new();
+    for view in views {
+        ddl.push_str(&temp_view_ddl(view)?);
+    }
+    if !ddl.is_empty() {
+        query(&ddl).execute(conn).await?;
+    }
+    let restored = temp_view_texts(conn).await?;
+    let same = restored.len() == views.len()
+        && restored
+            .iter()
+            .zip(views)
+            .all(|((name, sql), view)| *name == view.name && *sql == view.sql);
+    if same {
+        Ok(())
+    } else {
+        Err(Error::Sandbox(SandboxError::Rejected(
+            "the sandbox views are not the same after the names pass".to_owned(),
+        )))
+    }
+}
+
+/// The SQLite limits that bound the statement of a sandbox query.
+#[derive(Debug, Clone, Copy)]
+struct StatementLimits {
+    /// `SQLITE_LIMIT_LENGTH`.
+    length: u32,
+    /// `SQLITE_LIMIT_SQL_LENGTH`.
+    sql_length: u32,
+    /// `SQLITE_LIMIT_EXPR_DEPTH`.
+    expr_depth: u32,
+    /// `SQLITE_LIMIT_COMPOUND_SELECT`.
+    compound_select: u32,
+}
+
+impl StatementLimits {
+    /// Return the limits of `options`.
+    fn of(options: &SandboxQueryOptions) -> Self {
+        Self {
+            length: options.limit_length,
+            sql_length: options.limit_sql_length,
+            expr_depth: options.limit_expr_depth,
+            compound_select: options.limit_compound_select,
+        }
+    }
+
+    /// Set these limits on `conn` and return the limits that it had.
+    async fn set(self, conn: &Connection) -> Result<Self> {
+        Ok(Self {
+            length: conn.set_limit(SqliteLimit::Length, self.length).await?,
+            sql_length: conn
+                .set_limit(SqliteLimit::SqlLength, self.sql_length)
+                .await?,
+            expr_depth: conn
+                .set_limit(SqliteLimit::ExprDepth, self.expr_depth)
+                .await?,
+            compound_select: conn
+                .set_limit(SqliteLimit::CompoundSelect, self.compound_select)
+                .await?,
+        })
+    }
+}
+
+/// Install `policy` as the authorizer, compile `sql`, and return the result
+/// column names. SQLite counts the statements, and a text with more or fewer
+/// than one statement is an error.
+async fn prepare_one_statement(
+    conn: &Connection,
+    policy: AuthorizerPolicy,
+    sql: &str,
+    last_denial: &Arc<Mutex<Option<SandboxDenial>>>,
+    timeout: Duration,
+) -> Result<Vec<String>> {
+    conn.set_authorizer(move |action, arg1, arg2, db_name, trigger_or_view| {
+        policy.authorize(action, arg1, arg2, db_name, trigger_or_view)
+    })
+    .await?;
+    clear_denial(last_denial);
+    let prepared = conn
+        .prepare_described(sql)
+        .await
+        .map_err(|err| map_sandbox_error(err, last_denial, timeout))?;
+    if prepared.statements == 1 {
+        Ok(prepared.columns)
+    } else {
+        Err(Error::Sandbox(SandboxError::Rejected(
+            "multi-statement SQL is not allowed".to_owned(),
+        )))
+    }
+}
+
+/// Run one statement on a fresh sandbox connection within `options` bounds,
+/// and close the connection.
+///
+/// The connection is closed on each path, so a connection that a failed step
+/// left with stubs, or without a view, runs no statement.
 async fn execute_on_sandbox_conn(
+    mut conn: Connection,
+    surface: &QuerySurface,
+    sql: &str,
+    params: &BTreeMap<String, Value>,
+    options: &SandboxQueryOptions,
+) -> Result<SandboxQueryResult> {
+    let outcome = query_in_two_passes(&mut conn, surface, sql, params, options).await;
+    conn.close().await.ok();
+    outcome
+}
+
+/// Check one statement in the names pass, then run it in the run pass.
+///
+/// The names pass proves that the text of the statement itself reads no table
+/// outside the `TEMP` views, except the count of a count-only table. The run
+/// pass has the policy of the surface, so each read of such a table there
+/// comes from the body of a real view.
+///
+/// For the names pass, a stub replaces each `TEMP` view: a view of the same
+/// name and column names that reads no table. SQLite then compiles the
+/// statement, and the policy refuses each read that the name of a view as the
+/// accessor would permit in the run pass. SQLite parses the statement and
+/// resolves its names, so no spelling of a name differs between the check and
+/// the use.
+///
+/// The two passes resolve each name alike, because:
+///
+/// - They use one connection, with one `main` schema and one set of functions.
+///   The hooks of the surface run once, before the names pass.
+/// - The stubs have the names and the column names of the views.
+///   [`replace_views_with_stubs`] checks this, and [`restore_views`] checks
+///   that the views are again what they were.
+/// - The names pass compiles the statement and does not run it, and each policy
+///   refuses a statement that is not a read. So the statement creates and
+///   attaches nothing between the passes.
+/// - SQLite counts the statements of the text in each pass, and each pass
+///   compiles each statement that the run can reach.
+///
+/// On an error the connection can hold stubs in place of views. The caller
+/// must close it.
+async fn query_in_two_passes(
     conn: &mut Connection,
     surface: &QuerySurface,
     sql: &str,
     params: &BTreeMap<String, Value>,
     options: &SandboxQueryOptions,
 ) -> Result<SandboxQueryResult> {
-    let schema = install_surface_views(conn, surface, sql).await?;
+    let schema = create_surface_views(conn, surface, sql).await?;
     let cte_defs = extract_cte_defs(sql)?;
     reject_colliding_cte_names(&cte_defs, &surface.allowed_views, &schema.temp_views)?;
-
-    conn.set_limit(SqliteLimit::Length, options.limit_length)
-        .await?;
-    conn.set_limit(SqliteLimit::SqlLength, options.limit_sql_length)
-        .await?;
-    conn.set_limit(SqliteLimit::ExprDepth, options.limit_expr_depth)
-        .await?;
-    conn.set_limit(SqliteLimit::CompoundSelect, options.limit_compound_select)
-        .await?;
     conn.set_limit(SqliteLimit::Attached, 0).await?;
 
     let last_denial: Arc<Mutex<Option<SandboxDenial>>> = Arc::new(Mutex::new(None));
-    let policy = AuthorizerPolicy::from_surface_for_query(
-        surface,
-        &cte_defs,
-        &schema.main_tables,
-        Arc::clone(&last_denial),
-    );
-    conn.set_authorizer(move |action, arg1, arg2, db_name, trigger_or_view| {
-        policy.authorize(action, arg1, arg2, db_name, trigger_or_view)
-    })
-    .await?;
+    let policy = |pass| {
+        AuthorizerPolicy::from_surface_for_query(
+            surface,
+            &cte_defs,
+            &schema.main_tables,
+            Arc::clone(&last_denial),
+            pass,
+        )
+    };
+    let limits = StatementLimits::of(options);
 
-    clear_denial(&last_denial);
-    let columns = conn
-        .prepare_columns(sql)
-        .await
-        .map_err(|err| map_sandbox_error(err, &last_denial, options.timeout))?;
+    // The limits bound the statement, not the views of the surface.
+    let views = temp_view_shapes(conn).await?;
+    replace_views_with_stubs(conn, &views).await?;
+    let unbounded = limits.set(conn).await?;
+    prepare_one_statement(
+        conn,
+        policy(Pass::Names),
+        sql,
+        &last_denial,
+        options.timeout,
+    )
+    .await?;
+    conn.clear_authorizer().await?;
+    unbounded.set(conn).await?;
+    restore_views(conn, &views).await?;
+
+    query("PRAGMA query_only = ON").execute(&*conn).await?;
+    limits.set(conn).await?;
+    let columns =
+        prepare_one_statement(conn, policy(Pass::Run), sql, &last_denial, options.timeout).await?;
 
     let mut stmt = query(sql);
     for (name, val) in params {
@@ -1571,13 +1886,20 @@ fn encode_hex(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::{
+        collections::BTreeMap,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+    };
 
     use super::{
-        CteDef, QuerySurface, SandboxQueryOptions, execute_on_sandbox_conn, extract_cte_defs,
+        CteDef, QuerySurface, SandboxQueryOptions, check_stub_shapes, execute_on_sandbox_conn,
+        extract_cte_defs, replace_views_with_stubs, restore_views, temp_view_shapes,
         validate_single_statement,
     };
-    use crate::{Connection, Musq, query};
+    use crate::{Connection, Error, FunctionFlags, Musq, SandboxError, Value, query};
 
     #[test]
     fn single_statement_validator_accepts_one_and_rejects_multi() {
@@ -1593,7 +1915,7 @@ mod tests {
 
     #[tokio::test]
     async fn empty_result_preserves_column_names() -> anyhow::Result<()> {
-        let mut conn = Connection::connect_with(&Musq::new()).await?;
+        let conn = Connection::connect_with(&Musq::new()).await?;
         query("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL)")
             .execute(&conn)
             .await?;
@@ -1603,7 +1925,7 @@ mod tests {
             .with_allowed_view("v_items");
 
         let res = execute_on_sandbox_conn(
-            &mut conn,
+            conn,
             &surface,
             "SELECT id, name AS label, lower(name) AS lower_name FROM v_items WHERE id < 0",
             &BTreeMap::new(),
@@ -1614,8 +1936,203 @@ mod tests {
         assert!(!res.truncated);
         assert!(res.rows.is_empty());
         assert_eq!(res.columns, ["id", "label", "lower_name"]);
+        Ok(())
+    }
 
+    /// Open a connection with one table and the `TEMP` views of `ddl`.
+    async fn conn_with_views(ddl: &str) -> anyhow::Result<Connection> {
+        let conn = Connection::connect_with(&Musq::new()).await?;
+        query("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL)")
+            .execute(&conn)
+            .await?;
+        query(ddl).execute(&conn).await?;
+        Ok(conn)
+    }
+
+    /// Views with a duplicate column, a quoted name, a column list, a line
+    /// comment at the end, a view of a view, and a view that cannot resolve.
+    const ODD_VIEWS: &str = r#"
+        CREATE TEMP VIEW v_twice AS SELECT id, id FROM main.items;
+        CREATE TEMP VIEW "v ""quoted""" ("a b", "c""d") AS SELECT id, name FROM main.items;
+        CREATE TEMP VIEW v_comment AS SELECT name FROM main.items -- the end
+        ;
+        CREATE TEMP VIEW v_over AS SELECT * FROM v_twice;
+        CREATE TEMP VIEW v_broken AS SELECT * FROM main.missing;
+    "#;
+
+    #[tokio::test]
+    async fn stubs_have_the_names_and_columns_of_the_views_and_read_no_table() -> anyhow::Result<()>
+    {
+        let conn = conn_with_views(ODD_VIEWS).await?;
+        let views = temp_view_shapes(&conn).await?;
+        let columns = |name: &str| {
+            views
+                .iter()
+                .find(|view| view.name == name)
+                .and_then(|view| view.columns.clone())
+        };
+        assert_eq!(columns("v_twice"), Some(vec!["id".into(), "id:1".into()]));
+        assert_eq!(
+            columns("v \"quoted\""),
+            Some(vec!["a b".into(), "c\"d".into()])
+        );
+        assert_eq!(columns("v_broken"), None);
+
+        replace_views_with_stubs(&conn, &views).await?;
+        let stubs = temp_view_shapes(&conn).await?;
+        // The view that cannot resolve has no stub.
+        assert_eq!(stubs.len(), views.len() - 1);
+        for stub in &stubs {
+            assert_eq!(stub.columns, columns(&stub.name), "{}", stub.name);
+            assert!(!stub.sql.contains("items"), "{}", stub.sql);
+        }
+
+        restore_views(&conn, &views).await?;
+        assert_eq!(temp_view_shapes(&conn).await?, views);
         conn.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_stub_with_other_columns_fails_the_check() -> anyhow::Result<()> {
+        let conn = conn_with_views(ODD_VIEWS).await?;
+        let views = temp_view_shapes(&conn).await?;
+        let stubs: Vec<_> = views
+            .iter()
+            .filter(|view| view.columns.is_some())
+            .cloned()
+            .collect();
+        assert!(check_stub_shapes(&views, &stubs).is_ok());
+
+        let mut renamed = stubs.clone();
+        renamed[0].columns = Some(vec!["other".into(), "columns".into()]);
+        let mut reordered = stubs.clone();
+        if let Some(columns) = &mut reordered[0].columns {
+            columns.reverse();
+        }
+        let missing = &stubs[1..];
+        let mut unresolved = stubs.clone();
+        unresolved[0].columns = None;
+        for stubs in [&renamed[..], &reordered[..], missing, &unresolved[..]] {
+            assert!(check_stub_shapes(&views, stubs).is_err(), "{stubs:?}");
+        }
+        conn.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_restore_that_fails_or_differs_is_an_error() -> anyhow::Result<()> {
+        let conn = conn_with_views(ODD_VIEWS).await?;
+        let views = temp_view_shapes(&conn).await?;
+
+        // A text that SQLite cannot compile again.
+        let mut broken = views.clone();
+        broken[0].sql = "CREATE VIEW v_twice AS SELECT FROM".to_owned();
+        replace_views_with_stubs(&conn, &views).await?;
+        assert!(restore_views(&conn, &broken).await.is_err());
+
+        // A text that SQLite did not write.
+        let mut foreign = views.clone();
+        foreign[0].sql = "CREATE TEMP VIEW v_twice AS SELECT 1".to_owned();
+        assert!(restore_views(&conn, &foreign).await.is_err());
+
+        // Two views with one name: the second cannot come back.
+        let mut twice = views.clone();
+        twice.push(views[0].clone());
+        assert!(restore_views(&conn, &twice).await.is_err());
+
+        restore_views(&conn, &views).await?;
+        conn.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sqlite_counts_the_statements_of_a_sandbox_query() -> anyhow::Result<()> {
+        let surface = QuerySurface::new()
+            .with_temp_view("CREATE TEMP VIEW v_items AS SELECT id, name FROM main.items;")
+            .with_allowed_view("v_items");
+        for (sql, one) in [
+            ("SELECT id FROM v_items", true),
+            ("SELECT id FROM v_items; -- a comment", true),
+            ("SELECT 1; SELECT 2", false),
+            ("-- no statement", false),
+        ] {
+            let conn = conn_with_views("SELECT 1").await?;
+            let outcome = execute_on_sandbox_conn(
+                conn,
+                &surface,
+                sql,
+                &BTreeMap::new(),
+                &SandboxQueryOptions::new(),
+            )
+            .await;
+            let refused = matches!(
+                &outcome,
+                Err(Error::Sandbox(SandboxError::Rejected(message)))
+                    if message.contains("multi-statement")
+            );
+            assert_eq!(outcome.is_ok(), one, "`{sql}` gave {outcome:?}");
+            assert_eq!(refused, !one, "`{sql}` gave {outcome:?}");
+        }
+        Ok(())
+    }
+
+    /// Surface whose hook creates the view `v_gone` and registers `ran()`,
+    /// which records its call. With `corrupt`, the hook writes a text into the
+    /// schema row of the view that SQLite cannot compile again, so the views
+    /// cannot come back after the names pass.
+    fn surface_with_probe(ran: &Arc<AtomicBool>, corrupt: bool) -> QuerySurface {
+        let ran = Arc::clone(ran);
+        QuerySurface::new()
+            .with_allowed_view("v_gone")
+            .with_allowed_function("ran")
+            .with_prepare_hook(move |conn, _sql| {
+                let ran = Arc::clone(&ran);
+                Box::pin(async move {
+                    let flags = FunctionFlags {
+                        deterministic: false,
+                        direct_only: true,
+                        innocuous: false,
+                    };
+                    conn.register_function("ran", 0, flags, move |_args| {
+                        ran.store(true, Ordering::SeqCst);
+                        Ok(Value::Null { type_info: None })
+                    })
+                    .await?;
+                    query("CREATE TEMP VIEW v_gone AS SELECT 1 AS one")
+                        .execute(&*conn)
+                        .await?;
+                    if corrupt {
+                        for sql in [
+                            "PRAGMA writable_schema = ON",
+                            "UPDATE temp.sqlite_schema SET sql = 'CREATE VIEW v_gone AS SELECT FROM' \
+                             WHERE name = 'v_gone'",
+                            "PRAGMA writable_schema = OFF",
+                        ] {
+                            query(sql).execute(&*conn).await?;
+                        }
+                    }
+                    Ok(())
+                })
+            })
+    }
+
+    #[tokio::test]
+    async fn a_query_whose_views_cannot_come_back_runs_no_statement() -> anyhow::Result<()> {
+        for corrupt in [false, true] {
+            let ran = Arc::new(AtomicBool::new(false));
+            let conn = Connection::connect_with(&Musq::new()).await?;
+            let outcome = execute_on_sandbox_conn(
+                conn,
+                &surface_with_probe(&ran, corrupt),
+                "SELECT ran() FROM v_gone",
+                &BTreeMap::new(),
+                &SandboxQueryOptions::new(),
+            )
+            .await;
+            assert_eq!(outcome.is_err(), corrupt, "{outcome:?}");
+            assert_eq!(ran.load(Ordering::SeqCst), !corrupt, "{outcome:?}");
+        }
         Ok(())
     }
 
