@@ -14,7 +14,8 @@ use serde_json::{Number as JsonNumber, Value as JsonValue};
 use super::{Database, ensure_no_live_wal, surface::QuerySurface};
 use crate::{
     ActionCode, AuthResult, Connection, Error, Musq, Result, SandboxDenial, SandboxError,
-    SqliteLimit, Text, Value, error::PrimaryErrCode, query, query_as, quote_identifier,
+    SqliteError, SqliteLimit, Text, Value, error::PrimaryErrCode, query, query_as,
+    quote_identifier,
 };
 
 /// Default maximum rows returned by [`ReadOnlySandbox::query`] and
@@ -1515,9 +1516,34 @@ impl StatementLimits {
     }
 }
 
+/// Install `policy` as the authorizer and compile `sql`.
+///
+/// The outer error is a failure of a trusted step. The inner result is the
+/// verdict of the policy and of SQLite on the statement: the result column
+/// names, or the refusal as SQLite gave it. SQLite counts the statements, and
+/// a text with more or fewer than one statement is a refusal.
+async fn compile_one_statement(
+    conn: &Connection,
+    policy: AuthorizerPolicy,
+    sql: &str,
+    last_denial: &Arc<Mutex<Option<SandboxDenial>>>,
+) -> Result<Result<Vec<String>>> {
+    conn.set_authorizer(move |action, arg1, arg2, db_name, trigger_or_view| {
+        policy.authorize(action, arg1, arg2, db_name, trigger_or_view)
+    })
+    .await?;
+    clear_denial(last_denial);
+    Ok(match conn.prepare_described(sql).await {
+        Ok(prepared) if prepared.statements == 1 => Ok(prepared.columns),
+        Ok(_) => Err(Error::Sandbox(SandboxError::Rejected(
+            "multi-statement SQL is not allowed".to_owned(),
+        ))),
+        Err(err) => Err(err),
+    })
+}
+
 /// Install `policy` as the authorizer, compile `sql`, and return the result
-/// column names. SQLite counts the statements, and a text with more or fewer
-/// than one statement is an error.
+/// column names. A text with more or fewer than one statement is an error.
 async fn prepare_one_statement(
     conn: &Connection,
     policy: AuthorizerPolicy,
@@ -1525,22 +1551,9 @@ async fn prepare_one_statement(
     last_denial: &Arc<Mutex<Option<SandboxDenial>>>,
     timeout: Duration,
 ) -> Result<Vec<String>> {
-    conn.set_authorizer(move |action, arg1, arg2, db_name, trigger_or_view| {
-        policy.authorize(action, arg1, arg2, db_name, trigger_or_view)
-    })
-    .await?;
-    clear_denial(last_denial);
-    let prepared = conn
-        .prepare_described(sql)
-        .await
-        .map_err(|err| map_sandbox_error(err, last_denial, timeout))?;
-    if prepared.statements == 1 {
-        Ok(prepared.columns)
-    } else {
-        Err(Error::Sandbox(SandboxError::Rejected(
-            "multi-statement SQL is not allowed".to_owned(),
-        )))
-    }
+    compile_one_statement(conn, policy, sql, last_denial)
+        .await?
+        .map_err(|err| map_sandbox_error(err, last_denial, timeout))
 }
 
 /// Give a stub to each of `views`, and compile the statement under the policy
@@ -1550,8 +1563,9 @@ async fn prepare_one_statement(
 /// only while the statement compiles.
 ///
 /// The inner result is the verdict of the policy and of SQLite on the
-/// statement. The outer error is a failure of a trusted step, such as a stub
-/// that the connection did not take. After it the connection is not usable.
+/// statement, with the refusal as SQLite gave it. The outer error is a failure
+/// of a trusted step, such as a stub that the connection did not take. After
+/// it the connection is not usable.
 async fn try_names_pass(
     conn: &Connection,
     policy: AuthorizerPolicy,
@@ -1562,17 +1576,33 @@ async fn try_names_pass(
 ) -> Result<Result<()>> {
     replace_views_with_stubs(conn, views).await?;
     let unbounded = StatementLimits::of(options).set(conn).await?;
-    let compiled = prepare_one_statement(conn, policy, sql, last_denial, options.timeout).await;
+    let compiled = compile_one_statement(conn, policy, sql, last_denial).await;
     conn.clear_authorizer().await?;
     unbounded.set(conn).await?;
-    Ok(compiled.map(|_columns| ()))
+    Ok(compiled?.map(|_columns| ()))
+}
+
+/// Return whether stubs for more views can turn `refusal`, the refusal of the
+/// first try of the names pass, into an approval.
+///
+/// A view that keeps its body makes reads that the policy of the names pass
+/// refuses, and SQLite then refuses to compile the statement. An
+/// interruption, a limit of the statement, and a count of statements other
+/// than one do not depend on the stubs, and the run pass compiles the views
+/// with their bodies under the same limits.
+fn stubs_can_resolve(refusal: &Error) -> bool {
+    refusal.as_sqlite().is_some_and(|sqlite| {
+        matches!(sqlite.primary, PrimaryErrCode::Auth | PrimaryErrCode::Error)
+            && !is_limit_error(sqlite)
+    })
 }
 
 /// Run the names pass, in one try or two, and restore the views.
 ///
 /// The first try gives a stub to each view whose name the text of the
-/// statement holds. When it fails, the second try gives a stub to each view,
-/// and its result is the result of the names pass.
+/// statement holds. When SQLite refuses to compile the statement there, the
+/// second try gives a stub to each view, and its result is the result of the
+/// names pass. Each other refusal is the result of the first try.
 async fn check_names(
     conn: &Connection,
     policy: &impl Fn(Pass) -> AuthorizerPolicy,
@@ -1592,7 +1622,7 @@ async fn check_names(
         &stubbed,
     )
     .await?;
-    if names_pass.is_err() && !other.is_empty() {
+    if names_pass.as_ref().is_err_and(stubs_can_resolve) && !other.is_empty() {
         stubbed.extend(view_shapes(conn, other).await?);
         names_pass = try_names_pass(
             conn,
@@ -1604,7 +1634,7 @@ async fn check_names(
         )
         .await?;
     }
-    names_pass?;
+    names_pass.map_err(|err| map_sandbox_error(err, last_denial, options.timeout))?;
     restore_views(conn, &stubbed, &before).await
 }
 
@@ -1672,37 +1702,28 @@ async fn query_in_two_passes(
     params: &BTreeMap<String, Value>,
     options: &SandboxQueryOptions,
 ) -> Result<SandboxQueryResult> {
-    let schema = open_query_surface(conn, surface, sql).await?;
-    let cte_defs = extract_cte_defs(sql)?;
-    reject_colliding_cte_names(&cte_defs, &surface.allowed_views, &schema.temp_views)?;
-    conn.set_limit(SqliteLimit::Attached, 0).await?;
-
     let last_denial: Arc<Mutex<Option<SandboxDenial>>> = Arc::new(Mutex::new(None));
-    let policy = |pass| {
-        AuthorizerPolicy::from_surface_for_query(
-            surface,
-            &cte_defs,
-            &schema.main_tables,
-            Arc::clone(&last_denial),
-            pass,
-        )
-    };
-    let limits = StatementLimits::of(options);
 
-    // The stubs and the restore change the `TEMP` schema. From the end of
-    // the names pass `query_only` is on, also when the names pass fails.
-    let checked = check_names(conn, &policy, sql, &last_denial, options).await;
+    // The trusted steps change the `TEMP` schema with `query_only` off. From
+    // their end `query_only` is on, also when one of them fails.
+    let checked = check_statement(conn, surface, sql, &last_denial, options).await;
     query("PRAGMA query_only = ON").execute(&*conn).await?;
-    checked?;
+    let (schema, cte_defs) = checked?;
 
     if conn.is_autocommit().await? {
         return Err(Error::Sandbox(SandboxError::Rejected(
             "the read transaction of the sandbox query ended before the run".to_owned(),
         )));
     }
-    limits.set(conn).await?;
-    let columns =
-        prepare_one_statement(conn, policy(Pass::Run), sql, &last_denial, options.timeout).await?;
+    StatementLimits::of(options).set(conn).await?;
+    let policy = AuthorizerPolicy::from_surface_for_query(
+        surface,
+        &cte_defs,
+        &schema.main_tables,
+        Arc::clone(&last_denial),
+        Pass::Run,
+    );
+    let columns = prepare_one_statement(conn, policy, sql, &last_denial, options.timeout).await?;
 
     let mut stmt = query(sql);
     for (name, val) in params {
@@ -1744,6 +1765,36 @@ async fn query_in_two_passes(
         rows,
         truncated,
     })
+}
+
+/// Run the trusted steps of a query: open the surface, check the CTE names,
+/// and check the statement in the names pass. Return the schema names and the
+/// CTEs of the statement.
+///
+/// The hooks can leave `query_only` on, and these steps turn it off. The
+/// caller turns it on again after them, on each path.
+async fn check_statement(
+    conn: &mut Connection,
+    surface: &QuerySurface,
+    sql: &str,
+    last_denial: &Arc<Mutex<Option<SandboxDenial>>>,
+    options: &SandboxQueryOptions,
+) -> Result<(SandboxSchemaNames, Vec<CteDef>)> {
+    let schema = open_query_surface(conn, surface, sql).await?;
+    let cte_defs = extract_cte_defs(sql)?;
+    reject_colliding_cte_names(&cte_defs, &surface.allowed_views, &schema.temp_views)?;
+    conn.set_limit(SqliteLimit::Attached, 0).await?;
+    let policy = |pass| {
+        AuthorizerPolicy::from_surface_for_query(
+            surface,
+            &cte_defs,
+            &schema.main_tables,
+            Arc::clone(last_denial),
+            pass,
+        )
+    };
+    check_names(conn, &policy, sql, last_denial, options).await?;
+    Ok((schema, cte_defs))
 }
 
 /// Reject CTE names that collide with an allowlisted or `TEMP` sandbox view
@@ -1939,14 +1990,18 @@ fn map_sandbox_error(
                 format_timeout_seconds(timeout)
             )));
         }
-        if sqlite.primary == PrimaryErrCode::TooBig
-            || sqlite.message.contains("too large")
-            || sqlite.message.contains("too many terms")
-        {
+        if is_limit_error(sqlite) {
             return Error::Sandbox(SandboxError::LimitExceeded(sqlite.message.clone()));
         }
     }
     err
+}
+
+/// Return whether `sqlite` is a refusal by a limit of the statement.
+fn is_limit_error(sqlite: &SqliteError) -> bool {
+    sqlite.primary == PrimaryErrCode::TooBig
+        || sqlite.message.contains("too large")
+        || sqlite.message.contains("too many terms")
 }
 
 /// Estimate output byte contribution of one [`Value`] for output capping.
@@ -2046,15 +2101,18 @@ mod tests {
         time::Duration,
     };
 
+    use libsqlite3_sys::{SQLITE_AUTH, SQLITE_ERROR, SQLITE_INTERRUPT, SQLITE_TOOBIG};
+
     use super::{
-        AuthorizerPolicy, CteDef, Pass, QuerySurface, SandboxQueryOptions, ViewShape,
+        AuthorizerPolicy, CteDef, Pass, QuerySurface, SandboxQueryOptions, ViewShape, check_names,
         check_stub_shapes, execute_on_sandbox_conn, extract_cte_defs, introspect_allowed_tables,
         open_query_surface, query_in_two_passes, replace_views_with_stubs, restore_views,
-        split_named_views, temp_view_texts, try_names_pass, validate_single_statement, view_shapes,
+        split_named_views, stubs_can_resolve, temp_view_texts, try_names_pass,
+        validate_single_statement, view_shapes,
     };
     use crate::{
         ActionCode, AuthResult, Connection, Error, FunctionFlags, JournalMode, Musq, SandboxError,
-        Value, query,
+        SqliteError, Value, query,
     };
 
     #[test]
@@ -2332,9 +2390,9 @@ mod tests {
 
     /// A hook can leave `query_only` on. The sandbox still creates the views
     /// and changes them for the names pass, and `query_only` is on after the
-    /// names pass, also when it fails.
+    /// trusted steps, also when one of them refuses the statement.
     #[tokio::test]
-    async fn query_only_is_on_after_each_names_pass() -> anyhow::Result<()> {
+    async fn query_only_is_on_after_the_trusted_steps() -> anyhow::Result<()> {
         let surface = QuerySurface::new()
             .with_temp_view("CREATE TEMP VIEW v_items AS SELECT id FROM main.items")
             .with_allowed_view("v_items")
@@ -2349,6 +2407,8 @@ mod tests {
         for (sql, runs) in [
             ("SELECT id FROM v_items", true),
             ("SELECT payload FROM secrets", false),
+            // The check of the CTE names refuses this before the names pass.
+            ("WITH v_items AS (SELECT 1) SELECT * FROM v_items", false),
         ] {
             let mut conn = Connection::connect_with(&Musq::new()).await?;
             query(tables).execute(&conn).await?;
@@ -2610,6 +2670,88 @@ mod tests {
         assert_eq!(result.rows.len(), 1);
         assert_eq!(result.columns, ["id", "name", "name"]);
         Ok(())
+    }
+
+    /// Run the names pass on `sql` over [`VERDICT_SCHEMA`]. Return whether
+    /// it approves, and whether its second try ran: no statement here holds
+    /// the name `v_top`, so only the second try gives that view a stub, and a
+    /// refusal leaves the stubs in place.
+    async fn names_pass_tries(
+        sql: &str,
+        options: &SandboxQueryOptions,
+    ) -> anyhow::Result<(bool, bool)> {
+        let mut conn = Connection::connect_with(&Musq::new()).await?;
+        query(VERDICT_SCHEMA).execute(&conn).await?;
+        let surface = QuerySurface::new().with_allowed_views(["v_items", "v_top"]);
+        let schema = open_query_surface(&mut conn, &surface, sql).await?;
+        let top =
+            |texts: Vec<(String, String)>| texts.into_iter().find(|(name, _)| name == "v_top");
+        let before = top(temp_view_texts(&conn).await?);
+        let last_denial = Arc::new(Mutex::new(None));
+        let policy = |pass| {
+            AuthorizerPolicy::from_surface_for_query(
+                &surface,
+                &[],
+                &schema.main_tables,
+                Arc::clone(&last_denial),
+                pass,
+            )
+        };
+        let approved = check_names(&conn, &policy, sql, &last_denial, options)
+            .await
+            .is_ok();
+        let second_try = top(temp_view_texts(&conn).await?) != before;
+        conn.close().await?;
+        Ok((approved, second_try))
+    }
+
+    /// Only a refusal that stubs for more views can resolve takes the second
+    /// try of the names pass. A count of statements other than one and a
+    /// limit of the statement are the same in each try.
+    #[tokio::test]
+    async fn only_a_refusal_that_stubs_can_resolve_takes_the_second_try() -> anyhow::Result<()> {
+        let options = SandboxQueryOptions::new().limit_compound_select(2);
+        for (sql, second_try) in [
+            ("SELECT payload FROM secrets", true),
+            ("SELECT id FROM v_items; SELECT 2", false),
+            (
+                "SELECT id FROM v_items UNION SELECT 1 UNION SELECT 2 UNION SELECT 3",
+                false,
+            ),
+        ] {
+            let tries = names_pass_tries(sql, &options).await?;
+            assert_eq!(tries, (false, second_try), "`{sql}`");
+        }
+        Ok(())
+    }
+
+    /// An interruption, such as the timeout, ends the names pass: a second
+    /// try would compile again with a new timeout.
+    #[test]
+    fn an_interrupted_compile_takes_no_second_try() {
+        let sqlite = |code, message: &str| Error::Sqlite(SqliteError::from_code(code, message));
+        for (refusal, resolvable) in [
+            (sqlite(SQLITE_AUTH, "not authorized"), true),
+            (
+                sqlite(SQLITE_ERROR, "access to secrets.payload is prohibited"),
+                true,
+            ),
+            (sqlite(SQLITE_ERROR, "no such table: v_gone"), true),
+            (sqlite(SQLITE_INTERRUPT, "interrupted"), false),
+            (sqlite(SQLITE_TOOBIG, "string or blob too big"), false),
+            (
+                sqlite(SQLITE_ERROR, "too many terms in compound SELECT"),
+                false,
+            ),
+            (
+                Error::Sandbox(SandboxError::Rejected(
+                    "multi-statement SQL is not allowed".to_owned(),
+                )),
+                false,
+            ),
+        ] {
+            assert_eq!(stubs_can_resolve(&refusal), resolvable, "{refusal:?}");
+        }
     }
 
     #[tokio::test]
