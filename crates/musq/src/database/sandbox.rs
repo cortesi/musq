@@ -14,8 +14,7 @@ use serde_json::{Number as JsonNumber, Value as JsonValue};
 use super::{Database, ensure_no_live_wal, surface::QuerySurface};
 use crate::{
     ActionCode, AuthResult, Connection, Error, Musq, Result, SandboxDenial, SandboxError,
-    SqliteError, SqliteLimit, Text, Value, error::PrimaryErrCode, query, query_as,
-    quote_identifier,
+    SqliteLimit, Text, Value, error::PrimaryErrCode, query, query_as, quote_identifier,
 };
 
 /// Default maximum rows returned by [`ReadOnlySandbox::query`] and
@@ -1586,15 +1585,15 @@ async fn try_names_pass(
 /// first try of the names pass, into an approval.
 ///
 /// A view that keeps its body makes reads that the policy of the names pass
-/// refuses, and SQLite then refuses to compile the statement. An
-/// interruption, a limit of the statement, and a count of statements other
-/// than one do not depend on the stubs, and the run pass compiles the views
-/// with their bodies under the same limits.
+/// refuses, and SQLite then fails the compile with `SQLITE_AUTH`. Each other
+/// refusal does not depend on the stubs: an interruption, a limit of the
+/// statement, a name that SQLite cannot resolve, and a count of statements
+/// other than one. The stubs have the names and the columns of the views, and
+/// the run pass compiles the views with their bodies under the same limits.
 fn stubs_can_resolve(refusal: &Error) -> bool {
-    refusal.as_sqlite().is_some_and(|sqlite| {
-        matches!(sqlite.primary, PrimaryErrCode::Auth | PrimaryErrCode::Error)
-            && !is_limit_error(sqlite)
-    })
+    refusal
+        .as_sqlite()
+        .is_some_and(|sqlite| sqlite.primary == PrimaryErrCode::Auth)
 }
 
 /// Run the names pass, in one try or two, and restore the views.
@@ -1990,18 +1989,14 @@ fn map_sandbox_error(
                 format_timeout_seconds(timeout)
             )));
         }
-        if is_limit_error(sqlite) {
+        if sqlite.primary == PrimaryErrCode::TooBig
+            || sqlite.message.contains("too large")
+            || sqlite.message.contains("too many terms")
+        {
             return Error::Sandbox(SandboxError::LimitExceeded(sqlite.message.clone()));
         }
     }
     err
-}
-
-/// Return whether `sqlite` is a refusal by a limit of the statement.
-fn is_limit_error(sqlite: &SqliteError) -> bool {
-    sqlite.primary == PrimaryErrCode::TooBig
-        || sqlite.message.contains("too large")
-        || sqlite.message.contains("too many terms")
 }
 
 /// Estimate output byte contribution of one [`Value`] for output capping.
@@ -2672,15 +2667,16 @@ mod tests {
         Ok(())
     }
 
-    /// Run the names pass on `sql` over [`VERDICT_SCHEMA`]. Return whether
-    /// it approves, and whether its second try ran: no statement here holds
-    /// the name `v_top`, so only the second try gives that view a stub, and a
-    /// refusal leaves the stubs in place.
+    /// Run the names pass on `sql` over [`VERDICT_SCHEMA`] on a connection of
+    /// `musq`. Return its result, and whether its second try ran: no
+    /// statement here holds the name `v_top`, so only the second try gives
+    /// that view a stub, and a refusal leaves the stubs in place.
     async fn names_pass_tries(
+        musq: &Musq,
         sql: &str,
         options: &SandboxQueryOptions,
-    ) -> anyhow::Result<(bool, bool)> {
-        let mut conn = Connection::connect_with(&Musq::new()).await?;
+    ) -> anyhow::Result<(crate::Result<()>, bool)> {
+        let mut conn = Connection::connect_with(musq).await?;
         query(VERDICT_SCHEMA).execute(&conn).await?;
         let surface = QuerySurface::new().with_allowed_views(["v_items", "v_top"]);
         let schema = open_query_surface(&mut conn, &surface, sql).await?;
@@ -2697,12 +2693,10 @@ mod tests {
                 pass,
             )
         };
-        let approved = check_names(&conn, &policy, sql, &last_denial, options)
-            .await
-            .is_ok();
+        let names_pass = check_names(&conn, &policy, sql, &last_denial, options).await;
         let second_try = top(temp_view_texts(&conn).await?) != before;
         conn.close().await?;
-        Ok((approved, second_try))
+        Ok((names_pass, second_try))
     }
 
     /// Only a refusal that stubs for more views can resolve takes the second
@@ -2718,29 +2712,83 @@ mod tests {
                 "SELECT id FROM v_items UNION SELECT 1 UNION SELECT 2 UNION SELECT 3",
                 false,
             ),
+            ("SELECT ?999999999 FROM v_items", false),
+            ("SELECT id FROM v_items, v_missing", false),
         ] {
-            let tries = names_pass_tries(sql, &options).await?;
-            assert_eq!(tries, (false, second_try), "`{sql}`");
+            let (names_pass, tries) = names_pass_tries(&Musq::new(), sql, &options).await?;
+            assert!(names_pass.is_err(), "`{sql}`");
+            assert_eq!(tries, second_try, "`{sql}`: {names_pass:?}");
         }
         Ok(())
     }
 
-    /// An interruption, such as the timeout, ends the names pass: a second
-    /// try would compile again with a new timeout.
+    /// The second try does not depend on the message of a refusal: a view of
+    /// a table whose name a message of a limit holds still takes it.
+    #[tokio::test]
+    async fn a_refusal_that_names_any_table_takes_the_second_try() -> anyhow::Result<()> {
+        let conn = Connection::connect_with(&Musq::new()).await?;
+        query(
+            r#"CREATE TABLE "too large" (id INTEGER PRIMARY KEY);
+               INSERT INTO "too large" VALUES (1);
+               CREATE TEMP VIEW "v""q" AS SELECT id FROM main."too large";"#,
+        )
+        .execute(&conn)
+        .await?;
+        let surface = QuerySurface::new().with_allowed_view("v\"q");
+        let result = execute_on_sandbox_conn(
+            conn,
+            &surface,
+            r#"SELECT id FROM "v""q""#,
+            &BTreeMap::new(),
+            &SandboxQueryOptions::new(),
+        )
+        .await?;
+        assert_eq!(result.rows.len(), 1);
+        Ok(())
+    }
+
+    /// An interruption of the first compile, such as the timeout, ends the
+    /// names pass: a second try would compile again with a new timeout.
+    /// SQLite checks the deadline while it gives unique names to the columns
+    /// of a subquery.
+    #[tokio::test]
+    async fn an_interrupted_compile_takes_no_second_try() -> anyhow::Result<()> {
+        let columns = vec!["1 AS x"; 1001].join(", ");
+        let sql = format!("SELECT count(*) FROM (SELECT {columns}), v_items");
+        let musq = Musq::new().statement_timeout(Duration::ZERO);
+        let options = SandboxQueryOptions::new();
+        let (names_pass, second_try) = names_pass_tries(&musq, &sql, &options).await?;
+        assert!(
+            matches!(names_pass, Err(Error::Sandbox(SandboxError::Timeout(_)))),
+            "{names_pass:?}"
+        );
+        assert!(!second_try);
+        Ok(())
+    }
+
+    /// Only a refusal of the policy, which SQLite reports as `SQLITE_AUTH`,
+    /// takes the second try. The message of a refusal does not count.
     #[test]
-    fn an_interrupted_compile_takes_no_second_try() {
+    fn only_a_refusal_of_the_policy_takes_the_second_try() {
         let sqlite = |code, message: &str| Error::Sqlite(SqliteError::from_code(code, message));
         for (refusal, resolvable) in [
             (sqlite(SQLITE_AUTH, "not authorized"), true),
             (
-                sqlite(SQLITE_ERROR, "access to secrets.payload is prohibited"),
+                sqlite(SQLITE_AUTH, "access to too large.id is prohibited"),
                 true,
             ),
-            (sqlite(SQLITE_ERROR, "no such table: v_gone"), true),
             (sqlite(SQLITE_INTERRUPT, "interrupted"), false),
+            (sqlite(SQLITE_ERROR, "no such table: v_gone"), false),
             (sqlite(SQLITE_TOOBIG, "string or blob too big"), false),
             (
                 sqlite(SQLITE_ERROR, "too many terms in compound SELECT"),
+                false,
+            ),
+            (
+                sqlite(
+                    SQLITE_ERROR,
+                    "variable number must be between ?1 and ?250000",
+                ),
                 false,
             ),
             (
