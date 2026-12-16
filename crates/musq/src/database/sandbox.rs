@@ -379,10 +379,12 @@ impl ReadOnlySandbox {
         params: &BTreeMap<String, Value>,
         options: &SandboxQueryOptions,
     ) -> Result<SandboxQueryResult> {
+        // The deadline of the query starts here, and the open of its
+        // connection counts.
+        let deadline = QueryDeadline::start(options.timeout);
         validate_single_statement(sql)?;
-
         let conn = self.open_conn(options).await?;
-        execute_on_sandbox_conn(conn, &self.surface, sql, params, options).await
+        execute_on_sandbox_conn(conn, &self.surface, sql, params, options, deadline).await
     }
 
     /// List allowlisted views exposed by this sandbox with their host-supplied
@@ -1146,7 +1148,7 @@ async fn install_surface_views(
     surface: &QuerySurface,
     sql_hint: &str,
 ) -> Result<SandboxSchemaNames> {
-    run_prepare_hooks(conn, surface, sql_hint).await?;
+    run_prepare_hooks(conn, surface, sql_hint, None).await?;
     create_temp_views(conn, surface).await?;
     let schema = read_surface_names(conn, surface).await?;
     query("PRAGMA query_only = ON").execute(&*conn).await?;
@@ -1163,12 +1165,16 @@ async fn install_surface_views(
 ///
 /// A hook can leave `query_only` on. The trusted steps change the `TEMP`
 /// schema, so it is off from here until the sandbox sets it again.
+///
+/// A hook does not start after `deadline`.
 async fn run_prepare_hooks(
     conn: &mut Connection,
     surface: &QuerySurface,
     sql_hint: &str,
+    deadline: Option<QueryDeadline>,
 ) -> Result<()> {
     for hook in &surface.prepare_hooks {
+        deadline.map_or(Ok(()), QueryDeadline::check)?;
         hook(conn, sql_hint).await?;
     }
     conn.clear_authorizer().await?;
@@ -1191,8 +1197,10 @@ async fn open_query_surface(
     conn: &mut Connection,
     surface: &QuerySurface,
     sql_hint: &str,
+    deadline: QueryDeadline,
 ) -> Result<SandboxSchemaNames> {
-    run_prepare_hooks(conn, surface, sql_hint).await?;
+    run_prepare_hooks(conn, surface, sql_hint, Some(deadline)).await?;
+    deadline.check()?;
     create_temp_views(conn, surface).await?;
     if conn.is_autocommit().await? {
         query("BEGIN").execute(&*conn).await?;
@@ -1561,7 +1569,7 @@ async fn prepare_one_statement(
 ) -> Result<Vec<String>> {
     compile_one_statement(conn, policy, sql, last_denial, deadline)
         .await?
-        .map_err(|err| map_sandbox_error(err, last_denial, deadline.timeout))
+        .map_err(|err| map_sandbox_error(err, last_denial, deadline))
 }
 
 /// Give a stub to each of `views`, and compile the statement under the policy
@@ -1649,7 +1657,7 @@ async fn check_names(
     }
     // A refusal leaves the stubs and the read transaction: the caller closes
     // the connection on each error.
-    names_pass.map_err(|err| map_sandbox_error(err, last_denial, deadline.timeout))?;
+    names_pass.map_err(|err| map_sandbox_error(err, last_denial, deadline))?;
     restore_views(conn, &stubbed, &before).await
 }
 
@@ -1664,18 +1672,15 @@ async fn execute_on_sandbox_conn(
     sql: &str,
     params: &BTreeMap<String, Value>,
     options: &SandboxQueryOptions,
+    deadline: QueryDeadline,
 ) -> Result<SandboxQueryResult> {
-    let deadline = QueryDeadline::start(options.timeout);
     let outcome = query_in_two_passes(&mut conn, surface, sql, params, options, deadline).await;
-    conn.close().await.ok();
     // The deadline can also interrupt a trusted step. An interruption before
     // the deadline has another cause, and stays as it is.
-    outcome.map_err(|err| match err.as_sqlite() {
-        Some(sqlite) if sqlite.primary == PrimaryErrCode::Interrupt && deadline.passed() => {
-            timeout_error(options.timeout)
-        }
-        _ => err,
-    })
+    let outcome = outcome.map_err(|err| map_interruption(err, deadline));
+    // The close waits for the worker, which can read ahead of the last row.
+    conn.close().await.ok();
+    outcome.and_then(|result| deadline.check().map(|()| result))
 }
 
 /// Check one statement in the names pass, then run it in the run pass.
@@ -1733,8 +1738,8 @@ async fn query_in_two_passes(
     options: &SandboxQueryOptions,
     deadline: QueryDeadline,
 ) -> Result<SandboxQueryResult> {
-    deadline.check()?;
     conn.set_deadline(deadline.at).await?;
+    deadline.check()?;
     let last_denial: Arc<Mutex<Option<SandboxDenial>>> = Arc::new(Mutex::new(None));
 
     // The trusted steps change the `TEMP` schema with `query_only` off. From
@@ -1774,7 +1779,7 @@ async fn query_in_two_passes(
     while let Some(row) = stream
         .try_next()
         .await
-        .map_err(|err| map_sandbox_error(err, &last_denial, options.timeout))?
+        .map_err(|err| map_sandbox_error(err, &last_denial, deadline))?
     {
         deadline.check()?;
         if rows.len() >= options.max_rows {
@@ -1818,7 +1823,7 @@ async fn check_statement(
     options: &SandboxQueryOptions,
     deadline: QueryDeadline,
 ) -> Result<(SandboxSchemaNames, Vec<CteDef>)> {
-    let schema = open_query_surface(conn, surface, sql).await?;
+    let schema = open_query_surface(conn, surface, sql, deadline).await?;
     let cte_defs = extract_cte_defs(sql)?;
     reject_colliding_cte_names(&cte_defs, &surface.allowed_views, &schema.temp_views)?;
     conn.set_limit(SqliteLimit::Attached, 0).await?;
@@ -2053,7 +2058,7 @@ fn format_timeout_seconds(timeout: Duration) -> String {
 fn map_sandbox_error(
     err: Error,
     last_denial: &Mutex<Option<SandboxDenial>>,
-    timeout: Duration,
+    deadline: QueryDeadline,
 ) -> Error {
     if let Some(sqlite) = err.as_sqlite() {
         if sqlite.primary == PrimaryErrCode::Auth || sqlite.message.contains("not authorized") {
@@ -2063,9 +2068,6 @@ fn map_sandbox_error(
             }
             return Error::Sandbox(SandboxError::Rejected(sqlite.message.clone()));
         }
-        if sqlite.primary == PrimaryErrCode::Interrupt {
-            return timeout_error(timeout);
-        }
         if sqlite.primary == PrimaryErrCode::TooBig
             || sqlite.message.contains("too large")
             || sqlite.message.contains("too many terms")
@@ -2073,7 +2075,18 @@ fn map_sandbox_error(
             return Error::Sandbox(SandboxError::LimitExceeded(sqlite.message.clone()));
         }
     }
-    err
+    map_interruption(err, deadline)
+}
+
+/// Return an interruption after the deadline as a timeout, and each other
+/// error as it is. An interruption before the deadline has another cause.
+fn map_interruption(err: Error, deadline: QueryDeadline) -> Error {
+    match err.as_sqlite() {
+        Some(sqlite) if sqlite.primary == PrimaryErrCode::Interrupt && deadline.passed() => {
+            timeout_error(deadline.timeout)
+        }
+        _ => err,
+    }
 }
 
 /// Return the error of a query that ran out of `timeout`.
@@ -2176,7 +2189,7 @@ mod tests {
         collections::BTreeMap,
         sync::{
             Arc, Mutex,
-            atomic::{AtomicBool, Ordering},
+            atomic::{AtomicBool, AtomicUsize, Ordering},
         },
         thread,
         time::{Duration, Instant},
@@ -2185,11 +2198,12 @@ mod tests {
     use libsqlite3_sys::{SQLITE_AUTH, SQLITE_ERROR, SQLITE_INTERRUPT, SQLITE_TOOBIG};
 
     use super::{
-        AuthorizerPolicy, CteDef, Pass, QueryDeadline, QuerySurface, ReadOnlySandbox,
-        SandboxQueryOptions, ViewShape, check_names, check_stub_shapes, execute_on_sandbox_conn,
-        extract_cte_defs, introspect_allowed_tables, open_query_surface, query_in_two_passes,
-        replace_views_with_stubs, restore_views, split_named_views, stubs_can_resolve,
-        temp_view_texts, try_names_pass, validate_single_statement, view_shapes,
+        AuthorizerPolicy, CteDef, DEFAULT_SANDBOX_TIMEOUT, Pass, QueryDeadline, QuerySurface,
+        ReadOnlySandbox, SandboxQueryOptions, SandboxQueryResult, ViewShape, check_names,
+        check_stub_shapes, execute_on_sandbox_conn, extract_cte_defs, introspect_allowed_tables,
+        open_query_surface, query_in_two_passes, replace_views_with_stubs, restore_views,
+        split_named_views, stubs_can_resolve, temp_view_texts, try_names_pass,
+        validate_single_statement, view_shapes,
     };
     use crate::{
         ActionCode, AuthResult, Connection, Error, FunctionFlags, JournalMode, Musq, SandboxError,
@@ -2219,7 +2233,7 @@ mod tests {
             .with_temp_view("CREATE TEMP VIEW v_items AS SELECT id, name FROM main.items;")
             .with_allowed_view("v_items");
 
-        let res = execute_on_sandbox_conn(
+        let res = execute_now(
             conn,
             &surface,
             "SELECT id, name AS label, lower(name) AS lower_name FROM v_items WHERE id < 0",
@@ -2237,7 +2251,19 @@ mod tests {
     /// The options of a test connection of the sandbox, which has a statement
     /// timeout as each sandbox connection has.
     fn sandbox_musq() -> Musq {
-        Musq::new().statement_timeout(super::DEFAULT_SANDBOX_TIMEOUT)
+        Musq::new().statement_timeout(DEFAULT_SANDBOX_TIMEOUT)
+    }
+
+    /// Run `sql` on `conn` as the sandbox does, with a deadline from now.
+    async fn execute_now(
+        conn: Connection,
+        surface: &QuerySurface,
+        sql: &str,
+        params: &BTreeMap<String, Value>,
+        options: &SandboxQueryOptions,
+    ) -> crate::Result<SandboxQueryResult> {
+        let deadline = QueryDeadline::start(options.timeout);
+        execute_on_sandbox_conn(conn, surface, sql, params, options, deadline).await
     }
 
     /// Open a connection with one table and the `TEMP` views of `ddl`.
@@ -2375,7 +2401,13 @@ mod tests {
             let surface = QuerySurface::new()
                 .with_temp_view("CREATE TEMP VIEW v_items AS SELECT id FROM main.items")
                 .with_allowed_view("v_items");
-            open_query_surface(&mut reader, &surface, "").await?;
+            open_query_surface(
+                &mut reader,
+                &surface,
+                "",
+                QueryDeadline::start(DEFAULT_SANDBOX_TIMEOUT),
+            )
+            .await?;
 
             let late = query("CREATE TABLE late (id INTEGER PRIMARY KEY)")
                 .execute(&*writer)
@@ -2418,7 +2450,7 @@ mod tests {
             .with_temp_view("BEGIN; CREATE TEMP VIEW v_one AS SELECT 1 AS one; COMMIT;");
         for surface in [with_hook, with_script] {
             let conn = Connection::connect_with(&sandbox_musq()).await?;
-            let result = execute_on_sandbox_conn(
+            let result = execute_now(
                 conn,
                 &surface,
                 "SELECT one FROM v_one",
@@ -2462,7 +2494,7 @@ mod tests {
             )
             .execute(&conn)
             .await?;
-            let outcome = execute_on_sandbox_conn(
+            let outcome = execute_now(
                 conn,
                 &surface(count_only),
                 "SELECT id FROM v_items",
@@ -2566,7 +2598,13 @@ mod tests {
                 "v \"deep\"",
             ])
             .with_count_only_table("tally");
-        let schema = open_query_surface(&mut conn, &surface, sql).await?;
+        let schema = open_query_surface(
+            &mut conn,
+            &surface,
+            sql,
+            QueryDeadline::start(DEFAULT_SANDBOX_TIMEOUT),
+        )
+        .await?;
         let [named, other] = split_named_views(sql, temp_view_texts(&conn).await?);
         let views: Vec<ViewShape> = match stubs {
             Stubs::None => Vec::new(),
@@ -2773,7 +2811,7 @@ mod tests {
         // The second try reads the columns of `v "deep"` over the stub of
         // `v_items`, which the first try made.
         let surface = QuerySurface::new().with_allowed_views(["v_items", "v \"q\"", "v \"deep\""]);
-        let result = execute_on_sandbox_conn(
+        let result = execute_now(
             conn,
             &surface,
             r#"SELECT q.id, i.name, d.name FROM "v ""q""" AS q
@@ -2800,7 +2838,13 @@ mod tests {
         let mut conn = Connection::connect_with(musq).await?;
         query(VERDICT_SCHEMA).execute(&conn).await?;
         let surface = QuerySurface::new().with_allowed_views(["v_items", "v_top"]);
-        let schema = open_query_surface(&mut conn, &surface, sql).await?;
+        let schema = open_query_surface(
+            &mut conn,
+            &surface,
+            sql,
+            QueryDeadline::start(DEFAULT_SANDBOX_TIMEOUT),
+        )
+        .await?;
         let top =
             |texts: Vec<(String, String)>| texts.into_iter().find(|(name, _)| name == "v_top");
         let before = top(temp_view_texts(&conn).await?);
@@ -2862,7 +2906,7 @@ mod tests {
         .execute(&conn)
         .await?;
         let surface = QuerySurface::new().with_allowed_view("v\"q");
-        let result = execute_on_sandbox_conn(
+        let result = execute_now(
             conn,
             &surface,
             r#"SELECT id FROM "v""q""#,
@@ -2874,10 +2918,11 @@ mod tests {
         Ok(())
     }
 
-    /// An interruption of the first compile, such as the timeout, ends the
-    /// names pass: a second try would compile again with a new timeout.
-    /// SQLite checks the deadline while it gives unique names to the columns
-    /// of a subquery.
+    /// An interruption of the first compile ends the names pass: a second try
+    /// would compile again. Here the statement timeout of the connection
+    /// interrupts it, before the deadline of the query, so the error stays an
+    /// interruption. SQLite checks the timeout while it gives unique names to
+    /// the columns of a subquery.
     #[tokio::test]
     async fn an_interrupted_compile_takes_no_second_try() -> anyhow::Result<()> {
         let columns = vec!["1 AS x"; 1001].join(", ");
@@ -2887,7 +2932,7 @@ mod tests {
         let (names_pass, second_try) =
             names_pass_tries(&musq, &sql, &options, QueryDeadline::start(options.timeout)).await?;
         assert!(
-            matches!(names_pass, Err(Error::Sandbox(SandboxError::Timeout(_)))),
+            matches!(&names_pass, Err(Error::Sqlite(error)) if error.primary == PrimaryErrCode::Interrupt),
             "{names_pass:?}"
         );
         assert!(!second_try);
@@ -2901,7 +2946,7 @@ mod tests {
     async fn a_query_ends_by_one_deadline() -> anyhow::Result<()> {
         let conn = Connection::connect_with(&Musq::new().statement_timeout(Duration::ZERO)).await?;
         query(VERDICT_SCHEMA).execute(&conn).await?;
-        let outcome = execute_on_sandbox_conn(
+        let outcome = execute_now(
             conn,
             &QuerySurface::new().with_allowed_view("v_items"),
             "SELECT id FROM v_items",
@@ -3009,24 +3054,28 @@ mod tests {
                 &SandboxQueryOptions::new(),
             )
             .await;
-        assert!(refused.is_err());
+        assert!(
+            matches!(refused, Err(Error::Sandbox(SandboxError::Denied(_)))),
+            "{refused:?}"
+        );
         query("BEGIN EXCLUSIVE").execute(&writer).await?;
         query("COMMIT").execute(&writer).await?;
         writer.close().await?;
         Ok(())
     }
 
-    /// A statement checks the deadline only at an interval of its operations,
-    /// so the sandbox checks it after each row too. `wait()` returns after the
-    /// timeout of the query, and a statement of a few operations calls it.
-    #[tokio::test]
-    async fn a_row_after_the_deadline_is_a_timeout() -> anyhow::Result<()> {
-        let timeout = Duration::from_millis(20);
-        let surface = QuerySurface::new()
+    /// Surface whose `wait()` counts its calls and, on call `slow`, returns
+    /// only after `timeout`: the deadline of a query of that timeout has then
+    /// passed. A statement of a few operations that calls it never reaches
+    /// the interval at which a statement checks the deadline.
+    fn waiting_surface(calls: &Arc<AtomicUsize>, slow: usize, timeout: Duration) -> QuerySurface {
+        let calls = Arc::clone(calls);
+        QuerySurface::new()
             .with_temp_view("CREATE TEMP VIEW v_items AS SELECT id FROM main.items")
             .with_allowed_view("v_items")
             .with_allowed_function("wait")
             .with_prepare_hook(move |conn, _sql| {
+                let calls = Arc::clone(&calls);
                 Box::pin(async move {
                     let flags = FunctionFlags {
                         deterministic: false,
@@ -3034,17 +3083,74 @@ mod tests {
                         innocuous: false,
                     };
                     conn.register_function("wait", 0, flags, move |_args| {
-                        thread::sleep(timeout);
+                        if calls.fetch_add(1, Ordering::SeqCst) + 1 == slow {
+                            thread::sleep(timeout);
+                        }
                         Ok(Value::Null { type_info: None })
                     })
                     .await
                 })
+            })
+    }
+
+    /// The sandbox checks the deadline after each row, and after the close of
+    /// the connection, which waits for a row that the worker reads ahead.
+    #[tokio::test]
+    async fn a_row_after_the_deadline_is_a_timeout() -> anyhow::Result<()> {
+        let timeout = Duration::from_millis(100);
+        // The first row comes after the deadline. Then the third row of a
+        // query of one row, which the worker reads ahead after the second.
+        for (slow, max_rows) in [(1, 1000), (3, 1)] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let conn =
+                conn_with_views("INSERT INTO items VALUES (1, 'a'), (2, 'b'), (3, 'c')").await?;
+            let outcome = execute_now(
+                conn,
+                &waiting_surface(&calls, slow, timeout),
+                "SELECT wait() FROM v_items",
+                &BTreeMap::new(),
+                &SandboxQueryOptions::new()
+                    .timeout(timeout)
+                    .max_rows(max_rows),
+            )
+            .await;
+            assert!(calls.load(Ordering::SeqCst) >= slow, "{slow}: {outcome:?}");
+            assert!(
+                matches!(outcome, Err(Error::Sandbox(SandboxError::Timeout(_)))),
+                "{slow}: {outcome:?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// A hook does not start after the deadline: the first hook here returns
+    /// after the timeout, and the second does not run.
+    #[tokio::test]
+    async fn a_hook_does_not_start_after_the_deadline() -> anyhow::Result<()> {
+        let timeout = Duration::from_millis(50);
+        let second = Arc::new(AtomicBool::new(false));
+        let ran = Arc::clone(&second);
+        let surface = QuerySurface::new()
+            .with_temp_view("CREATE TEMP VIEW v_items AS SELECT id FROM main.items")
+            .with_allowed_view("v_items")
+            .with_prepare_hook(move |_conn, _sql| {
+                Box::pin(async move {
+                    thread::sleep(timeout);
+                    Ok(())
+                })
+            })
+            .with_prepare_hook(move |_conn, _sql| {
+                let ran = Arc::clone(&ran);
+                Box::pin(async move {
+                    ran.store(true, Ordering::SeqCst);
+                    Ok(())
+                })
             });
-        let conn = conn_with_views("INSERT INTO items VALUES (1, 'one'), (2, 'two')").await?;
-        let outcome = execute_on_sandbox_conn(
+        let conn = conn_with_views("SELECT 1").await?;
+        let outcome = execute_now(
             conn,
             &surface,
-            "SELECT wait() FROM v_items",
+            "SELECT id FROM v_items",
             &BTreeMap::new(),
             &SandboxQueryOptions::new().timeout(timeout),
         )
@@ -3053,47 +3159,66 @@ mod tests {
             matches!(outcome, Err(Error::Sandbox(SandboxError::Timeout(_)))),
             "{outcome:?}"
         );
+        assert!(!second.load(Ordering::SeqCst));
         Ok(())
     }
 
-    /// An interruption before the deadline, here by a hook, is not a timeout.
+    /// An interruption before the deadline, by a hook or by a function of
+    /// the surface in the statement, is not a timeout.
     #[tokio::test]
     async fn an_interruption_before_the_deadline_is_no_timeout() -> anyhow::Result<()> {
-        let surface = QuerySurface::new()
-            .with_temp_view("CREATE TEMP VIEW v_items AS SELECT id FROM main.items")
-            .with_allowed_view("v_items")
-            .with_prepare_hook(|conn, _sql| {
-                Box::pin(async move {
-                    let handle = conn.interrupt_handle();
-                    let flags = FunctionFlags {
-                        deterministic: false,
-                        direct_only: true,
-                        innocuous: false,
-                    };
-                    conn.register_function("cancel", 0, flags, move |_args| {
-                        handle.interrupt();
-                        Ok(Value::Null { type_info: None })
-                    })
-                    .await?;
-                    query("WITH RECURSIVE t(x) AS (SELECT cancel() UNION ALL SELECT x FROM t) SELECT count(*) FROM t")
-                        .execute(&*conn)
+        let cancelling = |in_hook: bool| {
+            QuerySurface::new()
+                .with_temp_view("CREATE TEMP VIEW v_items AS SELECT id FROM main.items")
+                .with_allowed_view("v_items")
+                .with_allowed_function("cancel")
+                .with_prepare_hook(move |conn, _sql| {
+                    Box::pin(async move {
+                        let handle = conn.interrupt_handle();
+                        let flags = FunctionFlags {
+                            deterministic: false,
+                            direct_only: true,
+                            innocuous: false,
+                        };
+                        conn.register_function("cancel", 0, flags, move |_args| {
+                            handle.interrupt();
+                            Ok(Value::Null { type_info: None })
+                        })
                         .await?;
-                    Ok(())
+                        if in_hook {
+                            query(
+                                "WITH RECURSIVE t(x) AS (SELECT cancel() UNION ALL \
+                                 SELECT x FROM t) SELECT count(*) FROM t",
+                            )
+                            .execute(&*conn)
+                            .await?;
+                        }
+                        Ok(())
+                    })
                 })
-            });
-        let conn = conn_with_views("SELECT 1").await?;
-        let outcome = execute_on_sandbox_conn(
-            conn,
-            &surface,
-            "SELECT id FROM v_items",
-            &BTreeMap::new(),
-            &SandboxQueryOptions::new(),
-        )
-        .await;
-        assert!(
-            matches!(&outcome, Err(Error::Sqlite(error)) if error.primary == PrimaryErrCode::Interrupt),
-            "{outcome:?}"
-        );
+        };
+        for (in_hook, sql) in [
+            (true, "SELECT id FROM v_items"),
+            (
+                false,
+                "WITH RECURSIVE t(x) AS (SELECT cancel() UNION ALL SELECT x FROM t) \
+                 SELECT count(*) FROM t, v_items",
+            ),
+        ] {
+            let conn = conn_with_views("INSERT INTO items VALUES (1, 'one')").await?;
+            let outcome = execute_now(
+                conn,
+                &cancelling(in_hook),
+                sql,
+                &BTreeMap::new(),
+                &SandboxQueryOptions::new(),
+            )
+            .await;
+            assert!(
+                matches!(&outcome, Err(Error::Sqlite(error)) if error.primary == PrimaryErrCode::Interrupt),
+                "{in_hook}: {outcome:?}"
+            );
+        }
         Ok(())
     }
 
@@ -3145,7 +3270,7 @@ mod tests {
             ("-- no statement", false),
         ] {
             let conn = conn_with_views("SELECT 1").await?;
-            let outcome = execute_on_sandbox_conn(
+            let outcome = execute_now(
                 conn,
                 &surface,
                 sql,
@@ -3209,7 +3334,7 @@ mod tests {
         for corrupt in [false, true] {
             let ran = Arc::new(AtomicBool::new(false));
             let conn = Connection::connect_with(&sandbox_musq()).await?;
-            let outcome = execute_on_sandbox_conn(
+            let outcome = execute_now(
                 conn,
                 &surface_with_probe(&ran, corrupt),
                 "SELECT ran() FROM v_gone",
