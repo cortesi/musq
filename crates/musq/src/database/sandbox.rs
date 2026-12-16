@@ -23,7 +23,11 @@ pub const DEFAULT_SANDBOX_MAX_ROWS: usize = 1_000;
 /// Default maximum estimated output bytes returned by
 /// [`ReadOnlySandbox::query`] and [`fleet_query`].
 pub const DEFAULT_SANDBOX_MAX_BYTES: usize = 4 * 1024 * 1024;
-/// Default per-statement timeout for sandboxed queries.
+/// The longest wait of a sandbox connection for a lock. A shorter timeout of
+/// the query bounds it too.
+const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Default timeout of a sandboxed query.
 pub const DEFAULT_SANDBOX_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default `SQLITE_LIMIT_LENGTH` cap in bytes (16 MiB).
 pub const DEFAULT_SANDBOX_LIMIT_LENGTH: u32 = 16 * 1024 * 1024;
@@ -360,6 +364,7 @@ impl ReadOnlySandbox {
             .defensive(true)
             .trusted_schema(false)
             .statement_timeout(options.timeout)
+            .busy_timeout(options.timeout.min(DEFAULT_BUSY_TIMEOUT))
             .pragma("temp_store", "FILE")
             .pragma("cache_size", &options.cache_size_kib.to_string())
             .pragma("mmap_size", "0");
@@ -1660,11 +1665,13 @@ async fn execute_on_sandbox_conn(
     params: &BTreeMap<String, Value>,
     options: &SandboxQueryOptions,
 ) -> Result<SandboxQueryResult> {
-    let outcome = query_in_two_passes(&mut conn, surface, sql, params, options).await;
+    let deadline = QueryDeadline::start(options.timeout);
+    let outcome = query_in_two_passes(&mut conn, surface, sql, params, options, deadline).await;
     conn.close().await.ok();
-    // The deadline can also interrupt a trusted step.
+    // The deadline can also interrupt a trusted step. An interruption before
+    // the deadline has another cause, and stays as it is.
     outcome.map_err(|err| match err.as_sqlite() {
-        Some(sqlite) if sqlite.primary == PrimaryErrCode::Interrupt => {
+        Some(sqlite) if sqlite.primary == PrimaryErrCode::Interrupt && deadline.passed() => {
             timeout_error(options.timeout)
         }
         _ => err,
@@ -1709,9 +1716,12 @@ async fn execute_on_sandbox_conn(
 /// - SQLite counts the statements of the text in each pass, and each pass
 ///   compiles each statement that the run can reach.
 ///
-/// One deadline, from the start, bounds the query: the hooks, the trusted
-/// steps, each compile of the statement, and the run. The connection must have
-/// a statement timeout, which enforces it.
+/// One deadline bounds the query: the hooks, the trusted steps, each compile
+/// of the statement, and the run. The connection must have a statement
+/// timeout, which enforces it in each statement. The sandbox also checks it
+/// before each step and after each row, because a statement checks it only
+/// at an interval of its operations. The deadline does not interrupt a hook
+/// that waits: the hooks are code of the caller.
 ///
 /// On an error the connection can hold stubs in place of views. The caller
 /// must close it.
@@ -1721,8 +1731,9 @@ async fn query_in_two_passes(
     sql: &str,
     params: &BTreeMap<String, Value>,
     options: &SandboxQueryOptions,
+    deadline: QueryDeadline,
 ) -> Result<SandboxQueryResult> {
-    let deadline = QueryDeadline::start(options.timeout);
+    deadline.check()?;
     conn.set_deadline(deadline.at).await?;
     let last_denial: Arc<Mutex<Option<SandboxDenial>>> = Arc::new(Mutex::new(None));
 
@@ -1765,6 +1776,7 @@ async fn query_in_two_passes(
         .await
         .map_err(|err| map_sandbox_error(err, &last_denial, options.timeout))?
     {
+        deadline.check()?;
         if rows.len() >= options.max_rows {
             truncated = true;
             break;
@@ -1783,6 +1795,7 @@ async fn query_in_two_passes(
         approx_bytes = approx_bytes.saturating_add(row_bytes);
         rows.push(row_values);
     }
+    deadline.check()?;
 
     Ok(SandboxQueryResult {
         columns,
@@ -1848,9 +1861,14 @@ impl QueryDeadline {
         }
     }
 
+    /// Return whether the deadline passed.
+    fn passed(self) -> bool {
+        self.at.is_some_and(|at| Instant::now() >= at)
+    }
+
     /// Refuse a step that would start at or after the deadline.
     fn check(self) -> Result<()> {
-        if self.at.is_some_and(|at| Instant::now() >= at) {
+        if self.passed() {
             Err(timeout_error(self.timeout))
         } else {
             Ok(())
@@ -2160,6 +2178,7 @@ mod tests {
             Arc, Mutex,
             atomic::{AtomicBool, Ordering},
         },
+        thread,
         time::{Duration, Instant},
     };
 
@@ -2174,7 +2193,7 @@ mod tests {
     };
     use crate::{
         ActionCode, AuthResult, Connection, Error, FunctionFlags, JournalMode, Musq, SandboxError,
-        SqliteError, Value, query,
+        SqliteError, Value, error::PrimaryErrCode, query,
     };
 
     #[test]
@@ -2481,8 +2500,15 @@ mod tests {
             let mut conn = Connection::connect_with(&sandbox_musq()).await?;
             query(tables).execute(&conn).await?;
             let options = SandboxQueryOptions::new();
-            let outcome =
-                query_in_two_passes(&mut conn, &surface, sql, &BTreeMap::new(), &options).await;
+            let outcome = query_in_two_passes(
+                &mut conn,
+                &surface,
+                sql,
+                &BTreeMap::new(),
+                &options,
+                QueryDeadline::start(options.timeout),
+            )
+            .await;
             assert_eq!(outcome.is_ok(), runs, "`{sql}`: {outcome:?}");
             conn.clear_authorizer().await?;
             let query_only = query("PRAGMA query_only").fetch_all(&conn).await?;
@@ -2930,12 +2956,14 @@ mod tests {
                 })
             });
         let mut conn = conn_with_views("SELECT 1").await?;
+        let options = SandboxQueryOptions::new();
         let outcome = query_in_two_passes(
             &mut conn,
             &surface,
             "SELECT id FROM v_items",
             &BTreeMap::new(),
-            &SandboxQueryOptions::new(),
+            &options,
+            QueryDeadline::start(options.timeout),
         )
         .await;
         assert!(
@@ -2949,44 +2977,123 @@ mod tests {
         Ok(())
     }
 
-    /// A refused query leaves its connection with stubs, and the sandbox
-    /// closes that connection: the next query of the sandbox reads the views.
+    /// A refused query leaves its connection with stubs and a read
+    /// transaction, and the sandbox closes that connection: right after the
+    /// refusal a writer takes the database at once.
     #[tokio::test]
-    async fn a_refused_query_leaves_no_stub_for_the_next_query() -> anyhow::Result<()> {
+    async fn a_refused_query_closes_its_connection() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("sandbox.db");
-        let conn =
-            Connection::connect_with(&Musq::new().filename(&path).create_if_missing(true)).await?;
+        let writer = Connection::connect_with(
+            &Musq::new()
+                .filename(&path)
+                .create_if_missing(true)
+                .busy_timeout(Duration::ZERO),
+        )
+        .await?;
         query(
             "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
-             CREATE TABLE secrets (payload TEXT NOT NULL);
-             INSERT INTO items VALUES (1, 'one');",
+             CREATE TABLE secrets (payload TEXT NOT NULL);",
         )
-        .execute(&conn)
+        .execute(&writer)
         .await?;
-        conn.close().await?;
         let surface = QuerySurface::new()
             .with_temp_view("CREATE TEMP VIEW v_items AS SELECT id, name FROM main.items")
             .with_temp_view("CREATE TEMP VIEW v_top AS SELECT id FROM main.items")
             .with_allowed_views(["v_items", "v_top"]);
         let sandbox = ReadOnlySandbox::from_surface(&path, false, surface);
-        let options = SandboxQueryOptions::new();
         let refused = sandbox
-            .query("SELECT payload FROM secrets", &BTreeMap::new(), &options)
+            .query(
+                "SELECT payload FROM secrets",
+                &BTreeMap::new(),
+                &SandboxQueryOptions::new(),
+            )
             .await;
         assert!(refused.is_err());
-        let rows = sandbox
-            .query("SELECT name FROM v_items", &BTreeMap::new(), &options)
-            .await?;
-        let names: Vec<Option<String>> = rows
-            .rows
-            .iter()
-            .map(|row| match &row[0] {
-                Value::Text { value, .. } => Some(value.as_str().to_owned()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(names, [Some("one".to_owned())]);
+        query("BEGIN EXCLUSIVE").execute(&writer).await?;
+        query("COMMIT").execute(&writer).await?;
+        writer.close().await?;
+        Ok(())
+    }
+
+    /// A statement checks the deadline only at an interval of its operations,
+    /// so the sandbox checks it after each row too. `wait()` returns after the
+    /// timeout of the query, and a statement of a few operations calls it.
+    #[tokio::test]
+    async fn a_row_after_the_deadline_is_a_timeout() -> anyhow::Result<()> {
+        let timeout = Duration::from_millis(20);
+        let surface = QuerySurface::new()
+            .with_temp_view("CREATE TEMP VIEW v_items AS SELECT id FROM main.items")
+            .with_allowed_view("v_items")
+            .with_allowed_function("wait")
+            .with_prepare_hook(move |conn, _sql| {
+                Box::pin(async move {
+                    let flags = FunctionFlags {
+                        deterministic: false,
+                        direct_only: true,
+                        innocuous: false,
+                    };
+                    conn.register_function("wait", 0, flags, move |_args| {
+                        thread::sleep(timeout);
+                        Ok(Value::Null { type_info: None })
+                    })
+                    .await
+                })
+            });
+        let conn = conn_with_views("INSERT INTO items VALUES (1, 'one'), (2, 'two')").await?;
+        let outcome = execute_on_sandbox_conn(
+            conn,
+            &surface,
+            "SELECT wait() FROM v_items",
+            &BTreeMap::new(),
+            &SandboxQueryOptions::new().timeout(timeout),
+        )
+        .await;
+        assert!(
+            matches!(outcome, Err(Error::Sandbox(SandboxError::Timeout(_)))),
+            "{outcome:?}"
+        );
+        Ok(())
+    }
+
+    /// An interruption before the deadline, here by a hook, is not a timeout.
+    #[tokio::test]
+    async fn an_interruption_before_the_deadline_is_no_timeout() -> anyhow::Result<()> {
+        let surface = QuerySurface::new()
+            .with_temp_view("CREATE TEMP VIEW v_items AS SELECT id FROM main.items")
+            .with_allowed_view("v_items")
+            .with_prepare_hook(|conn, _sql| {
+                Box::pin(async move {
+                    let handle = conn.interrupt_handle();
+                    let flags = FunctionFlags {
+                        deterministic: false,
+                        direct_only: true,
+                        innocuous: false,
+                    };
+                    conn.register_function("cancel", 0, flags, move |_args| {
+                        handle.interrupt();
+                        Ok(Value::Null { type_info: None })
+                    })
+                    .await?;
+                    query("WITH RECURSIVE t(x) AS (SELECT cancel() UNION ALL SELECT x FROM t) SELECT count(*) FROM t")
+                        .execute(&*conn)
+                        .await?;
+                    Ok(())
+                })
+            });
+        let conn = conn_with_views("SELECT 1").await?;
+        let outcome = execute_on_sandbox_conn(
+            conn,
+            &surface,
+            "SELECT id FROM v_items",
+            &BTreeMap::new(),
+            &SandboxQueryOptions::new(),
+        )
+        .await;
+        assert!(
+            matches!(&outcome, Err(Error::Sqlite(error)) if error.primary == PrimaryErrCode::Interrupt),
+            "{outcome:?}"
+        );
         Ok(())
     }
 
