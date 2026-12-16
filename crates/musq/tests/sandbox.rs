@@ -1390,6 +1390,80 @@ mod tests {
         Ok(())
     }
 
+    /// SQLite takes `$a(')` and `$a(()` as one variable each. A scan of the
+    /// text that reads a string or a group there sees one statement.
+    #[tokio::test]
+    async fn a_variable_cannot_hide_a_second_statement() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let db = seed_db(&dir.path().join("hidden.db"), "decoded").await?;
+        let sandbox = ReadOnlySandbox::new(&db);
+        let opts = SandboxQueryOptions::new();
+        let named = BTreeMap::from([
+            ("a(')".to_owned(), Value::Null { type_info: None }),
+            ("a(()".to_owned(), Value::Null { type_info: None }),
+        ]);
+        for sql in [
+            "SELECT $a('); SELECT 2 --'",
+            "SELECT 1 WHERE $a(() IS NULL; SELECT 2",
+        ] {
+            let outcome = sandbox.query(sql, &named, &opts).await;
+            assert!(
+                matches!(
+                    &outcome,
+                    Err(Error::Sandbox(SandboxError::Rejected(reason)))
+                        if reason.contains("multi-statement")
+                ),
+                "`{sql}` gave {outcome:?}"
+            );
+        }
+
+        db.close().await?;
+        Ok(())
+    }
+
+    /// The read of a column with an empty name looks to the policy like a
+    /// count. The sandbox refuses the count-only table that has one.
+    #[tokio::test]
+    async fn a_count_only_table_cannot_have_a_column_without_a_name() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("nameless.db");
+        let db = seed_db(&path, "decoded").await?;
+        db.write(async move |tx| {
+            query(r#"CREATE TABLE a_nameless (id INTEGER PRIMARY KEY, "" TEXT NOT NULL)"#)
+                .execute(&**tx)
+                .await?;
+            query("INSERT INTO a_nameless VALUES (1, 'decoded-nameless')")
+                .execute(&**tx)
+                .await?;
+            Ok::<_, Error>(())
+        })
+        .await?;
+        let surface = QuerySurface::new()
+            .with_temp_view("CREATE TEMP VIEW v_a_items AS SELECT id, name FROM main.a_items;")
+            .with_allowed_view("v_a_items")
+            .with_count_only_table("a_nameless");
+        let sandbox = ReadOnlySandbox::from_surface(&path, false, surface);
+        let opts = SandboxQueryOptions::new();
+        for sql in [
+            r#"SELECT "" FROM main.a_nameless"#,
+            "SELECT count(*) FROM main.a_nameless",
+            "SELECT id FROM v_a_items",
+        ] {
+            let outcome = sandbox.query(sql, &BTreeMap::new(), &opts).await;
+            assert!(
+                matches!(
+                    &outcome,
+                    Err(Error::Sandbox(SandboxError::Rejected(reason)))
+                        if reason.contains("empty name")
+                ),
+                "`{sql}` gave {outcome:?}"
+            );
+        }
+
+        db.close().await?;
+        Ok(())
+    }
+
     /// Each way to reach a private table that is not a plain read of its name
     /// in a `FROM` clause.
     #[tokio::test]

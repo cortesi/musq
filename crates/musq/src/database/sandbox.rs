@@ -1139,32 +1139,72 @@ async fn install_surface_views(
     surface: &QuerySurface,
     sql_hint: &str,
 ) -> Result<SandboxSchemaNames> {
-    let schema = create_surface_views(conn, surface, sql_hint).await?;
+    run_prepare_hooks(conn, surface, sql_hint).await?;
+    create_temp_views(conn, surface).await?;
+    let schema = read_surface_names(conn, surface).await?;
     query("PRAGMA query_only = ON").execute(&*conn).await?;
     Ok(schema)
 }
 
-/// Run pre-authorizer hooks, create `TEMP` views, and reject colliding `main`
-/// objects. The connection still accepts a change of its `TEMP` schema.
-async fn create_surface_views(
+/// Run the pre-authorizer hooks of the surface.
+async fn run_prepare_hooks(
+    conn: &mut Connection,
+    surface: &QuerySurface,
+    sql_hint: &str,
+) -> Result<()> {
+    for hook in &surface.prepare_hooks {
+        hook(conn, sql_hint).await?;
+    }
+    Ok(())
+}
+
+/// Run the hooks, create the views, and start the read transaction of a
+/// query.
+///
+/// The collision check in [`read_surface_names`] reads `main` in the
+/// transaction. From that read to the close of the connection, no other
+/// connection changes the `main` schema that this connection sees. A hook or
+/// the DDL of a view can leave a transaction open, and the query then uses
+/// that transaction.
+///
+/// A connection with `immutable=1` takes no lock and sees no change. There
+/// the caller states that no writer changes the file.
+async fn open_query_surface(
     conn: &mut Connection,
     surface: &QuerySurface,
     sql_hint: &str,
 ) -> Result<SandboxSchemaNames> {
-    for hook in &surface.prepare_hooks {
-        hook(conn, sql_hint).await?;
+    run_prepare_hooks(conn, surface, sql_hint).await?;
+    create_temp_views(conn, surface).await?;
+    if conn.is_autocommit().await? {
+        query("BEGIN").execute(&*conn).await?;
     }
+    read_surface_names(conn, surface).await
+}
 
+/// Create the `TEMP` views of the surface. The connection still accepts a
+/// change of its `TEMP` schema.
+async fn create_temp_views(conn: &Connection, surface: &QuerySurface) -> Result<()> {
     for ddl in &surface.temp_views {
         if !ddl.trim().is_empty() {
-            query(ddl).execute(&*conn).await?;
+            query(ddl).execute(conn).await?;
         }
     }
+    Ok(())
+}
 
+/// Read the names of the tables of `main` and of the `TEMP` views. Reject
+/// colliding `main` objects and a count-only table that the policy cannot
+/// guard.
+async fn read_surface_names(
+    conn: &Connection,
+    surface: &QuerySurface,
+) -> Result<SandboxSchemaNames> {
     let main_tables = reject_colliding_main_objects(conn, &surface.allowed_views).await?;
+    reject_nameless_columns(conn, &surface.count_only_tables, &main_tables).await?;
     let temp_views: Vec<String> =
         query_as::<(String,)>("SELECT name FROM temp.sqlite_schema WHERE type = 'view'")
-            .fetch_all(&*conn)
+            .fetch_all(conn)
             .await?
             .into_iter()
             .map(|(name,)| name)
@@ -1519,8 +1559,11 @@ async fn execute_on_sandbox_conn(
 ///
 /// The two passes resolve each name alike, because:
 ///
-/// - They use one connection, with one `main` schema and one set of functions.
-///   The hooks of the surface run once, before the names pass.
+/// - They use one connection, with one set of functions. The hooks of the
+///   surface run once, before the names pass.
+/// - One read transaction holds the `main` schema from the collision check to
+///   the last row. [`open_query_surface`] starts it, and the run pass refuses
+///   to start without it.
 /// - The stubs have the names and the column names of the views.
 ///   [`replace_views_with_stubs`] checks this, and [`restore_views`] checks
 ///   that the views are again what they were.
@@ -1539,7 +1582,7 @@ async fn query_in_two_passes(
     params: &BTreeMap<String, Value>,
     options: &SandboxQueryOptions,
 ) -> Result<SandboxQueryResult> {
-    let schema = create_surface_views(conn, surface, sql).await?;
+    let schema = open_query_surface(conn, surface, sql).await?;
     let cte_defs = extract_cte_defs(sql)?;
     reject_colliding_cte_names(&cte_defs, &surface.allowed_views, &schema.temp_views)?;
     conn.set_limit(SqliteLimit::Attached, 0).await?;
@@ -1572,6 +1615,11 @@ async fn query_in_two_passes(
     unbounded.set(conn).await?;
     restore_views(conn, &views).await?;
 
+    if conn.is_autocommit().await? {
+        return Err(Error::Sandbox(SandboxError::Rejected(
+            "the read transaction of the sandbox query ended before the run".to_owned(),
+        )));
+    }
     query("PRAGMA query_only = ON").execute(&*conn).await?;
     limits.set(conn).await?;
     let columns =
@@ -1681,6 +1729,40 @@ async fn reject_colliding_main_objects(
         }
     }
     Ok(main_tables)
+}
+
+/// Refuse a count-only table that has a column with an empty name.
+///
+/// A count reads no column of its table, and SQLite reports that read with an
+/// empty column name. The read of a column that has an empty name looks the
+/// same, so the policy cannot refuse it. A table of `main` whose columns the
+/// connection cannot read is refused too.
+async fn reject_nameless_columns(
+    conn: &Connection,
+    count_only_tables: &[String],
+    main_tables: &[String],
+) -> Result<()> {
+    for table in count_only_tables {
+        // A table of `main` can take the name of the table-valued pragma, so
+        // this is the statement form.
+        let pragma = format!("PRAGMA main.table_xinfo({})", quote_identifier(table));
+        let columns = query(&pragma).fetch_all(conn).await?;
+        if columns.is_empty() && contains_ascii_ci(main_tables, table) {
+            return Err(Error::Sandbox(SandboxError::Rejected(format!(
+                "the columns of count-only table `{table}` cannot be read"
+            ))));
+        }
+        let mut nameless = false;
+        for row in columns {
+            nameless |= row.get_value::<String>("name")?.is_empty();
+        }
+        if nameless {
+            return Err(Error::Sandbox(SandboxError::Rejected(format!(
+                "count-only table `{table}` has a column with an empty name"
+            ))));
+        }
+    }
+    Ok(())
 }
 
 /// Convert an optional non-empty SQLite authorizer string into an owned
@@ -1892,14 +1974,18 @@ mod tests {
             Arc,
             atomic::{AtomicBool, Ordering},
         },
+        time::Duration,
     };
 
     use super::{
         CteDef, QuerySurface, SandboxQueryOptions, check_stub_shapes, execute_on_sandbox_conn,
-        extract_cte_defs, replace_views_with_stubs, restore_views, temp_view_shapes,
-        validate_single_statement,
+        extract_cte_defs, open_query_surface, replace_views_with_stubs, restore_views,
+        temp_view_shapes, validate_single_statement,
     };
-    use crate::{Connection, Error, FunctionFlags, Musq, SandboxError, Value, query};
+    use crate::{
+        ActionCode, AuthResult, Connection, Error, FunctionFlags, JournalMode, Musq, SandboxError,
+        Value, query,
+    };
 
     #[test]
     fn single_statement_validator_accepts_one_and_rejects_multi() {
@@ -2043,6 +2129,122 @@ mod tests {
 
         restore_views(&conn, &views).await?;
         conn.close().await?;
+        Ok(())
+    }
+
+    /// Another connection can change `main` while a query is between its
+    /// passes. In a rollback journal the query refuses that write. In a
+    /// write-ahead log the writer commits, and the query does not see it.
+    #[tokio::test]
+    async fn an_open_query_keeps_the_main_schema_that_it_read() -> anyhow::Result<()> {
+        for (mode, writes) in [(JournalMode::Delete, false), (JournalMode::Wal, true)] {
+            let dir = tempfile::tempdir()?;
+            let pool = Musq::new()
+                .create_if_missing(true)
+                .journal_mode(mode)
+                .busy_timeout(Duration::ZERO)
+                .open(dir.path().join("held.db"))
+                .await?;
+            let writer = pool.acquire().await?;
+            query("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+                .execute(&*writer)
+                .await?;
+
+            let mut reader = pool.acquire().await?;
+            let surface = QuerySurface::new()
+                .with_temp_view("CREATE TEMP VIEW v_items AS SELECT id FROM main.items")
+                .with_allowed_view("v_items");
+            open_query_surface(&mut reader, &surface, "").await?;
+
+            let late = query("CREATE TABLE late (id INTEGER PRIMARY KEY)")
+                .execute(&*writer)
+                .await;
+            assert_eq!(late.is_ok(), writes, "{mode:?}: {late:?}");
+
+            // The stubs and the restore do not end the transaction.
+            let views = temp_view_shapes(&reader).await?;
+            replace_views_with_stubs(&reader, &views).await?;
+            restore_views(&reader, &views).await?;
+            assert!(!reader.is_autocommit().await?, "{mode:?}");
+            let seen = query("SELECT 1 FROM main.sqlite_schema WHERE name = 'late'")
+                .fetch_all(&*reader)
+                .await?;
+            assert!(seen.is_empty(), "{mode:?}");
+
+            drop((reader, writer));
+            let () = pool.close().await;
+        }
+        Ok(())
+    }
+
+    /// A hook can read `main` in a transaction that it leaves open, and the
+    /// DDL of a view can have a transaction of its own.
+    #[tokio::test]
+    async fn a_query_accepts_the_transactions_of_its_surface() -> anyhow::Result<()> {
+        let with_hook = QuerySurface::new()
+            .with_allowed_view("v_one")
+            .with_prepare_hook(|conn, _sql| {
+                Box::pin(async move {
+                    query("BEGIN; CREATE TEMP VIEW v_one AS SELECT 1 AS one")
+                        .execute(&*conn)
+                        .await?;
+                    Ok(())
+                })
+            });
+        let with_script = QuerySurface::new()
+            .with_allowed_view("v_one")
+            .with_temp_view("BEGIN; CREATE TEMP VIEW v_one AS SELECT 1 AS one; COMMIT;");
+        for surface in [with_hook, with_script] {
+            let conn = Connection::connect_with(&Musq::new()).await?;
+            let result = execute_on_sandbox_conn(
+                conn,
+                &surface,
+                "SELECT one FROM v_one",
+                &BTreeMap::new(),
+                &SandboxQueryOptions::new(),
+            )
+            .await?;
+            assert_eq!(result.rows.len(), 1);
+        }
+        Ok(())
+    }
+
+    /// A hook can leave an authorizer that hides the columns of a table. The
+    /// sandbox then cannot check a count-only table, and refuses the query.
+    #[tokio::test]
+    async fn a_count_only_table_with_unread_columns_is_refused() -> anyhow::Result<()> {
+        let surface = QuerySurface::new()
+            .with_allowed_view("v_items")
+            .with_count_only_table("items")
+            .with_prepare_hook(|conn, _sql| {
+                Box::pin(async move {
+                    conn.set_authorizer(|action, _, _, _, _| {
+                        if action == ActionCode::Pragma {
+                            AuthResult::Ignore
+                        } else {
+                            AuthResult::Ok
+                        }
+                    })
+                    .await
+                })
+            });
+        let conn = conn_with_views("CREATE TEMP VIEW v_items AS SELECT id FROM main.items").await?;
+        let outcome = execute_on_sandbox_conn(
+            conn,
+            &surface,
+            "SELECT id FROM v_items",
+            &BTreeMap::new(),
+            &SandboxQueryOptions::new(),
+        )
+        .await;
+        assert!(
+            matches!(
+                &outcome,
+                Err(Error::Sandbox(SandboxError::Rejected(reason)))
+                    if reason.contains("cannot be read")
+            ),
+            "{outcome:?}"
+        );
         Ok(())
     }
 
