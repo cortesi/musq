@@ -183,9 +183,10 @@ impl Drop for TimeoutGuard<'_> {
 /// Arm the progress-handler deadline for one command.
 fn arm_timeout(timeout: Option<&StatementTimeout>) -> Option<TimeoutGuard<'_>> {
     let timeout = timeout?;
+    // A timeout that ends after the last `Instant` sets no deadline.
     timeout
         .deadline
-        .set(Some(Instant::now() + timeout.duration));
+        .set(Instant::now().checked_add(timeout.duration));
     Some(TimeoutGuard { timeout })
 }
 

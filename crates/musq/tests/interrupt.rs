@@ -131,6 +131,14 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_statement_timeout_beyond_the_clock_sets_no_deadline() -> anyhow::Result<()> {
+        let conn = Connection::connect_with(&Musq::new().statement_timeout(Duration::MAX)).await?;
+        query("CREATE TABLE t (x INTEGER)").execute(&conn).await?;
+        query("INSERT INTO t (x) VALUES (1)").execute(&conn).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn statement_timeout_inside_transaction() -> anyhow::Result<()> {
         let mut conn =
             Connection::connect_with(&Musq::new().statement_timeout(Duration::from_millis(50)))
