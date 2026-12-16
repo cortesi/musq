@@ -1038,8 +1038,9 @@ impl AuthorizerPolicy {
             && arg1.is_some_and(|name| contains_ascii_ci(&self.allowed_views, name));
         let reading_builtin_table_func =
             matches!(db_name, Some("main") | None) && arg1.is_some_and(is_builtin_table_function);
-        // In the names pass no view reads a table, so an accessor with the
-        // name of a view is a CTE of the statement.
+        // The names pass gives no right to an accessor. There an accessor
+        // with the name of a view is a CTE of the statement, or a view that
+        // has no stub.
         let via_allowed_view = self.pass == Pass::Run
             && trigger_or_view.is_some_and(|view| contains_ascii_ci(&self.allowed_views, view));
 
@@ -1147,6 +1148,15 @@ async fn install_surface_views(
 }
 
 /// Run the pre-authorizer hooks of the surface.
+///
+/// An authorizer that a hook installs governs the hooks only, and the sandbox
+/// removes it here. No authorizer governs the trusted steps that follow: the
+/// DDL of the views, the checks of the schema, the stubs, and the restore.
+/// The sandbox installs its own policy for each compile of the statement and
+/// for the run.
+///
+/// A hook can leave `query_only` on. The trusted steps change the `TEMP`
+/// schema, so it is off from here until the sandbox sets it again.
 async fn run_prepare_hooks(
     conn: &mut Connection,
     surface: &QuerySurface,
@@ -1155,6 +1165,8 @@ async fn run_prepare_hooks(
     for hook in &surface.prepare_hooks {
         hook(conn, sql_hint).await?;
     }
+    conn.clear_authorizer().await?;
+    query("PRAGMA query_only = OFF").execute(&*conn).await?;
     Ok(())
 }
 
@@ -1201,7 +1213,7 @@ async fn read_surface_names(
     surface: &QuerySurface,
 ) -> Result<SandboxSchemaNames> {
     let main_tables = reject_colliding_main_objects(conn, &surface.allowed_views).await?;
-    reject_nameless_columns(conn, &surface.count_only_tables, &main_tables).await?;
+    reject_nameless_columns(conn, &surface.count_only_tables).await?;
     let temp_views: Vec<String> =
         query_as::<(String,)>("SELECT name FROM temp.sqlite_schema WHERE type = 'view'")
             .fetch_all(conn)
@@ -1316,34 +1328,35 @@ async fn temp_view_texts(conn: &Connection) -> Result<Vec<(String, String)>> {
         .await
 }
 
-/// Read each `TEMP` view of a trusted connection in name order.
-async fn temp_view_shapes(conn: &Connection) -> Result<Vec<ViewShape>> {
-    let views = temp_view_texts(conn).await?;
-    // One query reads the columns of each view. It fails when SQLite cannot
-    // resolve one of the views. Then each view has its own query.
-    let listed: Result<Vec<(String, String)>> = query_as(
-        "SELECT v.name, c.name FROM temp.sqlite_schema AS v, pragma_table_info(v.name, 'temp') AS c
-         WHERE v.type = 'view' ORDER BY v.name, c.cid",
-    )
-    .fetch_all(conn)
-    .await;
+/// Split the `TEMP` views into the views whose names the text of the
+/// statement holds, and the other views.
+///
+/// The match is a help for speed and can be wrong. A statement can name a
+/// view in a spelling that the match does not find, and can hold the name of
+/// a view that it does not read.
+fn split_named_views(sql: &str, views: Vec<(String, String)>) -> [Vec<(String, String)>; 2] {
+    let text = sql.to_ascii_lowercase();
+    let (named, other) = views
+        .into_iter()
+        .partition(|(name, _)| text.contains(&name.to_ascii_lowercase()));
+    [named, other]
+}
+
+/// Read the column names of the given `TEMP` views of a trusted connection.
+async fn view_shapes(conn: &Connection, views: Vec<(String, String)>) -> Result<Vec<ViewShape>> {
     let mut shapes = Vec::with_capacity(views.len());
     for (name, sql) in views {
-        let columns: Vec<String> = match &listed {
-            Ok(listed) => listed
-                .iter()
-                .filter(|(view, _)| *view == name)
-                .map(|(_, column)| column.clone())
-                .collect(),
-            Err(_) => {
-                let pragma = format!("PRAGMA temp.table_info({})", quote_identifier(&name));
-                let mut columns = Vec::new();
-                for row in query(&pragma).fetch_all(conn).await.unwrap_or_default() {
-                    columns.push(row.get_value::<String>("name")?);
-                }
-                columns
-            }
+        let pragma = format!("PRAGMA temp.table_info({})", quote_identifier(&name));
+        let rows = match query(&pragma).fetch_all(conn).await {
+            Ok(rows) => rows,
+            // SQLite cannot resolve the view. Each other failure is an error.
+            Err(Error::Sqlite(error)) if error.primary == PrimaryErrCode::Error => Vec::new(),
+            Err(error) => return Err(error),
         };
+        let mut columns = Vec::new();
+        for row in rows {
+            columns.push(row.get_value::<String>("name")?);
+        }
         shapes.push(ViewShape {
             name,
             sql,
@@ -1353,14 +1366,16 @@ async fn temp_view_shapes(conn: &Connection) -> Result<Vec<ViewShape>> {
     Ok(shapes)
 }
 
-/// Drop each `TEMP` view of a trusted connection.
-async fn drop_temp_views(conn: &Connection) -> Result<()> {
-    let names: Vec<(String,)> = query_as("SELECT name FROM temp.sqlite_schema WHERE type = 'view'")
-        .fetch_all(conn)
-        .await?;
-    let ddl: String = names
+/// Drop the given `TEMP` views of a trusted connection, or their stubs.
+async fn drop_views(conn: &Connection, views: &[ViewShape]) -> Result<()> {
+    let ddl: String = views
         .iter()
-        .map(|(name,)| format!("DROP VIEW temp.{};\n", quote_identifier(name)))
+        .map(|view| {
+            format!(
+                "DROP VIEW IF EXISTS temp.{};\n",
+                quote_identifier(&view.name)
+            )
+        })
         .collect();
     if !ddl.is_empty() {
         query(&ddl).execute(conn).await?;
@@ -1384,18 +1399,22 @@ fn stub_view_ddl(name: &str, columns: &[String]) -> String {
     )
 }
 
-/// Replace each `TEMP` view by its stub, and check that the stubs have the
+/// Replace each of `views` by its stub, and check that the stubs have the
 /// names and the column names of the views.
 async fn replace_views_with_stubs(conn: &Connection, views: &[ViewShape]) -> Result<()> {
-    drop_temp_views(conn).await?;
-    let ddl: String = views
-        .iter()
-        .filter_map(|view| Some(stub_view_ddl(&view.name, view.columns.as_deref()?)))
-        .collect();
+    drop_views(conn, views).await?;
+    let mut ddl = String::new();
+    let mut stubs = Vec::new();
+    for view in views {
+        if let Some(columns) = &view.columns {
+            ddl.push_str(&stub_view_ddl(&view.name, columns));
+            stubs.push((view.name.clone(), String::new()));
+        }
+    }
     if !ddl.is_empty() {
         query(&ddl).execute(conn).await?;
     }
-    let stubs = temp_view_shapes(conn).await?;
+    let stubs = view_shapes(conn, stubs).await?;
     check_stub_shapes(views, &stubs)
 }
 
@@ -1430,25 +1449,23 @@ fn temp_view_ddl(view: &ViewShape) -> Result<String> {
     Ok(format!("CREATE TEMP VIEW {definition}\n;\n"))
 }
 
-/// Replace the stubs by the views, and check that the `TEMP` views again have
-/// the names and the texts that they had before the stubs. The same texts
-/// over the same `main` schema give the same views.
-async fn restore_views(conn: &Connection, views: &[ViewShape]) -> Result<()> {
-    drop_temp_views(conn).await?;
+/// Replace the stubs of `stubbed` by the views, and check that the `TEMP`
+/// views again have the names and the texts of `before`. The same texts over
+/// the same `main` schema give the same views.
+async fn restore_views(
+    conn: &Connection,
+    stubbed: &[ViewShape],
+    before: &[(String, String)],
+) -> Result<()> {
+    drop_views(conn, stubbed).await?;
     let mut ddl = String::new();
-    for view in views {
+    for view in stubbed {
         ddl.push_str(&temp_view_ddl(view)?);
     }
     if !ddl.is_empty() {
         query(&ddl).execute(conn).await?;
     }
-    let restored = temp_view_texts(conn).await?;
-    let same = restored.len() == views.len()
-        && restored
-            .iter()
-            .zip(views)
-            .all(|((name, sql), view)| *name == view.name && *sql == view.sql);
-    if same {
+    if temp_view_texts(conn).await? == before {
         Ok(())
     } else {
         Err(Error::Sandbox(SandboxError::Rejected(
@@ -1526,6 +1543,71 @@ async fn prepare_one_statement(
     }
 }
 
+/// Give a stub to each of `views`, and compile the statement under the policy
+/// of the names pass.
+///
+/// The limits bound the statement, not the views of the surface, so they hold
+/// only while the statement compiles.
+///
+/// The inner result is the verdict of the policy and of SQLite on the
+/// statement. The outer error is a failure of a trusted step, such as a stub
+/// that the connection did not take. After it the connection is not usable.
+async fn try_names_pass(
+    conn: &Connection,
+    policy: AuthorizerPolicy,
+    sql: &str,
+    last_denial: &Arc<Mutex<Option<SandboxDenial>>>,
+    options: &SandboxQueryOptions,
+    views: &[ViewShape],
+) -> Result<Result<()>> {
+    replace_views_with_stubs(conn, views).await?;
+    let unbounded = StatementLimits::of(options).set(conn).await?;
+    let compiled = prepare_one_statement(conn, policy, sql, last_denial, options.timeout).await;
+    conn.clear_authorizer().await?;
+    unbounded.set(conn).await?;
+    Ok(compiled.map(|_columns| ()))
+}
+
+/// Run the names pass, in one try or two, and restore the views.
+///
+/// The first try gives a stub to each view whose name the text of the
+/// statement holds. When it fails, the second try gives a stub to each view,
+/// and its result is the result of the names pass.
+async fn check_names(
+    conn: &Connection,
+    policy: &impl Fn(Pass) -> AuthorizerPolicy,
+    sql: &str,
+    last_denial: &Arc<Mutex<Option<SandboxDenial>>>,
+    options: &SandboxQueryOptions,
+) -> Result<()> {
+    let before = temp_view_texts(conn).await?;
+    let [named, other] = split_named_views(sql, before.clone());
+    let mut stubbed = view_shapes(conn, named).await?;
+    let mut names_pass = try_names_pass(
+        conn,
+        policy(Pass::Names),
+        sql,
+        last_denial,
+        options,
+        &stubbed,
+    )
+    .await?;
+    if names_pass.is_err() && !other.is_empty() {
+        stubbed.extend(view_shapes(conn, other).await?);
+        names_pass = try_names_pass(
+            conn,
+            policy(Pass::Names),
+            sql,
+            last_denial,
+            options,
+            &stubbed,
+        )
+        .await?;
+    }
+    names_pass?;
+    restore_views(conn, &stubbed, &before).await
+}
+
 /// Run one statement on a fresh sandbox connection within `options` bounds,
 /// and close the connection.
 ///
@@ -1550,12 +1632,20 @@ async fn execute_on_sandbox_conn(
 /// pass has the policy of the surface, so each read of such a table there
 /// comes from the body of a real view.
 ///
-/// For the names pass, a stub replaces each `TEMP` view: a view of the same
+/// For the names pass, a stub replaces a `TEMP` view: a view of the same
 /// name and column names that reads no table. SQLite then compiles the
 /// statement, and the policy refuses each read that the name of a view as the
 /// accessor would permit in the run pass. SQLite parses the statement and
 /// resolves its names, so no spelling of a name differs between the check and
 /// the use.
+///
+/// A stub is a help for the statement, and not the guard. The policy of the
+/// names pass gives no right to a read that the body of a view makes. So a
+/// view that keeps its body in the names pass can cause a refusal, and never
+/// an approval. The first try of the names pass gives a stub only to each
+/// view whose name the text of the statement holds, because the stubs cost
+/// time. That match can be wrong: when the first try fails, the second try
+/// gives a stub to each view, and its result is the result of the names pass.
 ///
 /// The two passes resolve each name alike, because:
 ///
@@ -1564,7 +1654,7 @@ async fn execute_on_sandbox_conn(
 /// - One read transaction holds the `main` schema from the collision check to
 ///   the last row. [`open_query_surface`] starts it, and the run pass refuses
 ///   to start without it.
-/// - The stubs have the names and the column names of the views.
+/// - The stubs have the names and the column names of their views.
 ///   [`replace_views_with_stubs`] checks this, and [`restore_views`] checks
 ///   that the views are again what they were.
 /// - The names pass compiles the statement and does not run it, and each policy
@@ -1599,28 +1689,17 @@ async fn query_in_two_passes(
     };
     let limits = StatementLimits::of(options);
 
-    // The limits bound the statement, not the views of the surface.
-    let views = temp_view_shapes(conn).await?;
-    replace_views_with_stubs(conn, &views).await?;
-    let unbounded = limits.set(conn).await?;
-    prepare_one_statement(
-        conn,
-        policy(Pass::Names),
-        sql,
-        &last_denial,
-        options.timeout,
-    )
-    .await?;
-    conn.clear_authorizer().await?;
-    unbounded.set(conn).await?;
-    restore_views(conn, &views).await?;
+    // The stubs and the restore change the `TEMP` schema. From the end of
+    // the names pass `query_only` is on, also when the names pass fails.
+    let checked = check_names(conn, &policy, sql, &last_denial, options).await;
+    query("PRAGMA query_only = ON").execute(&*conn).await?;
+    checked?;
 
     if conn.is_autocommit().await? {
         return Err(Error::Sandbox(SandboxError::Rejected(
             "the read transaction of the sandbox query ended before the run".to_owned(),
         )));
     }
-    query("PRAGMA query_only = ON").execute(&*conn).await?;
     limits.set(conn).await?;
     let columns =
         prepare_one_statement(conn, policy(Pass::Run), sql, &last_denial, options.timeout).await?;
@@ -1735,25 +1814,15 @@ async fn reject_colliding_main_objects(
 ///
 /// A count reads no column of its table, and SQLite reports that read with an
 /// empty column name. The read of a column that has an empty name looks the
-/// same, so the policy cannot refuse it. A table of `main` whose columns the
-/// connection cannot read is refused too.
-async fn reject_nameless_columns(
-    conn: &Connection,
-    count_only_tables: &[String],
-    main_tables: &[String],
-) -> Result<()> {
+/// same, so the policy cannot refuse it. The refusal is for the surface: no
+/// query of it runs, also one that does not read the table.
+async fn reject_nameless_columns(conn: &Connection, count_only_tables: &[String]) -> Result<()> {
     for table in count_only_tables {
         // A table of `main` can take the name of the table-valued pragma, so
         // this is the statement form.
         let pragma = format!("PRAGMA main.table_xinfo({})", quote_identifier(table));
-        let columns = query(&pragma).fetch_all(conn).await?;
-        if columns.is_empty() && contains_ascii_ci(main_tables, table) {
-            return Err(Error::Sandbox(SandboxError::Rejected(format!(
-                "the columns of count-only table `{table}` cannot be read"
-            ))));
-        }
         let mut nameless = false;
-        for row in columns {
+        for row in query(&pragma).fetch_all(conn).await? {
             nameless |= row.get_value::<String>("name")?.is_empty();
         }
         if nameless {
@@ -1971,16 +2040,17 @@ mod tests {
     use std::{
         collections::BTreeMap,
         sync::{
-            Arc,
+            Arc, Mutex,
             atomic::{AtomicBool, Ordering},
         },
         time::Duration,
     };
 
     use super::{
-        CteDef, QuerySurface, SandboxQueryOptions, check_stub_shapes, execute_on_sandbox_conn,
-        extract_cte_defs, open_query_surface, replace_views_with_stubs, restore_views,
-        temp_view_shapes, validate_single_statement,
+        AuthorizerPolicy, CteDef, Pass, QuerySurface, SandboxQueryOptions, ViewShape,
+        check_stub_shapes, execute_on_sandbox_conn, extract_cte_defs, introspect_allowed_tables,
+        open_query_surface, query_in_two_passes, replace_views_with_stubs, restore_views,
+        split_named_views, temp_view_texts, try_names_pass, validate_single_statement, view_shapes,
     };
     use crate::{
         ActionCode, AuthResult, Connection, Error, FunctionFlags, JournalMode, Musq, SandboxError,
@@ -2050,7 +2120,8 @@ mod tests {
     async fn stubs_have_the_names_and_columns_of_the_views_and_read_no_table() -> anyhow::Result<()>
     {
         let conn = conn_with_views(ODD_VIEWS).await?;
-        let views = temp_view_shapes(&conn).await?;
+        let before = temp_view_texts(&conn).await?;
+        let views = view_shapes(&conn, before.clone()).await?;
         let columns = |name: &str| {
             views
                 .iter()
@@ -2065,7 +2136,7 @@ mod tests {
         assert_eq!(columns("v_broken"), None);
 
         replace_views_with_stubs(&conn, &views).await?;
-        let stubs = temp_view_shapes(&conn).await?;
+        let stubs = view_shapes(&conn, temp_view_texts(&conn).await?).await?;
         // The view that cannot resolve has no stub.
         assert_eq!(stubs.len(), views.len() - 1);
         for stub in &stubs {
@@ -2073,8 +2144,11 @@ mod tests {
             assert!(!stub.sql.contains("items"), "{}", stub.sql);
         }
 
-        restore_views(&conn, &views).await?;
-        assert_eq!(temp_view_shapes(&conn).await?, views);
+        restore_views(&conn, &views, &before).await?;
+        assert_eq!(
+            view_shapes(&conn, temp_view_texts(&conn).await?).await?,
+            views
+        );
         conn.close().await?;
         Ok(())
     }
@@ -2082,7 +2156,8 @@ mod tests {
     #[tokio::test]
     async fn a_stub_with_other_columns_fails_the_check() -> anyhow::Result<()> {
         let conn = conn_with_views(ODD_VIEWS).await?;
-        let views = temp_view_shapes(&conn).await?;
+        let before = temp_view_texts(&conn).await?;
+        let views = view_shapes(&conn, before.clone()).await?;
         let stubs: Vec<_> = views
             .iter()
             .filter(|view| view.columns.is_some())
@@ -2109,25 +2184,26 @@ mod tests {
     #[tokio::test]
     async fn a_restore_that_fails_or_differs_is_an_error() -> anyhow::Result<()> {
         let conn = conn_with_views(ODD_VIEWS).await?;
-        let views = temp_view_shapes(&conn).await?;
+        let before = temp_view_texts(&conn).await?;
+        let views = view_shapes(&conn, before.clone()).await?;
 
         // A text that SQLite cannot compile again.
         let mut broken = views.clone();
         broken[0].sql = "CREATE VIEW v_twice AS SELECT FROM".to_owned();
         replace_views_with_stubs(&conn, &views).await?;
-        assert!(restore_views(&conn, &broken).await.is_err());
+        assert!(restore_views(&conn, &broken, &before).await.is_err());
 
         // A text that SQLite did not write.
         let mut foreign = views.clone();
         foreign[0].sql = "CREATE TEMP VIEW v_twice AS SELECT 1".to_owned();
-        assert!(restore_views(&conn, &foreign).await.is_err());
+        assert!(restore_views(&conn, &foreign, &before).await.is_err());
 
         // Two views with one name: the second cannot come back.
         let mut twice = views.clone();
         twice.push(views[0].clone());
-        assert!(restore_views(&conn, &twice).await.is_err());
+        assert!(restore_views(&conn, &twice, &before).await.is_err());
 
-        restore_views(&conn, &views).await?;
+        restore_views(&conn, &views, &before).await?;
         conn.close().await?;
         Ok(())
     }
@@ -2162,9 +2238,10 @@ mod tests {
             assert_eq!(late.is_ok(), writes, "{mode:?}: {late:?}");
 
             // The stubs and the restore do not end the transaction.
-            let views = temp_view_shapes(&reader).await?;
+            let before = temp_view_texts(&reader).await?;
+            let views = view_shapes(&reader, before.clone()).await?;
             replace_views_with_stubs(&reader, &views).await?;
-            restore_views(&reader, &views).await?;
+            restore_views(&reader, &views, &before).await?;
             assert!(!reader.is_autocommit().await?, "{mode:?}");
             let seen = query("SELECT 1 FROM main.sqlite_schema WHERE name = 'late'")
                 .fetch_all(&*reader)
@@ -2209,42 +2286,329 @@ mod tests {
         Ok(())
     }
 
-    /// A hook can leave an authorizer that hides the columns of a table. The
-    /// sandbox then cannot check a count-only table, and refuses the query.
+    /// An authorizer that a hook installs governs the hooks only. It cannot
+    /// refuse the DDL of the views or the stubs, and it cannot hide the
+    /// columns of a count-only table from the check of the surface.
     #[tokio::test]
-    async fn a_count_only_table_with_unread_columns_is_refused() -> anyhow::Result<()> {
+    async fn the_authorizer_of_a_hook_governs_the_hooks_only() -> anyhow::Result<()> {
+        let surface = |count_only: &str| {
+            QuerySurface::new()
+                .with_temp_view("CREATE TEMP VIEW v_items AS SELECT id FROM main.items")
+                .with_allowed_view("v_items")
+                .with_count_only_table(count_only)
+                .with_prepare_hook(|conn, _sql| {
+                    Box::pin(async move {
+                        conn.set_authorizer(|action, _, _, _, _| match action {
+                            ActionCode::Pragma => AuthResult::Ignore,
+                            ActionCode::CreateTempView | ActionCode::DropTempView => {
+                                AuthResult::Deny
+                            }
+                            _ => AuthResult::Ok,
+                        })
+                        .await
+                    })
+                })
+        };
+        for (count_only, runs) in [("items", true), ("nameless", false)] {
+            let conn = Connection::connect_with(&Musq::new()).await?;
+            query(
+                r#"CREATE TABLE items (id INTEGER PRIMARY KEY);
+                   CREATE TABLE nameless (id INTEGER PRIMARY KEY, "" TEXT)"#,
+            )
+            .execute(&conn)
+            .await?;
+            let outcome = execute_on_sandbox_conn(
+                conn,
+                &surface(count_only),
+                "SELECT id FROM v_items",
+                &BTreeMap::new(),
+                &SandboxQueryOptions::new(),
+            )
+            .await;
+            assert_eq!(outcome.is_ok(), runs, "{count_only}: {outcome:?}");
+        }
+        Ok(())
+    }
+
+    /// A hook can leave `query_only` on. The sandbox still creates the views
+    /// and changes them for the names pass, and `query_only` is on after the
+    /// names pass, also when it fails.
+    #[tokio::test]
+    async fn query_only_is_on_after_each_names_pass() -> anyhow::Result<()> {
         let surface = QuerySurface::new()
+            .with_temp_view("CREATE TEMP VIEW v_items AS SELECT id FROM main.items")
             .with_allowed_view("v_items")
-            .with_count_only_table("items")
             .with_prepare_hook(|conn, _sql| {
                 Box::pin(async move {
-                    conn.set_authorizer(|action, _, _, _, _| {
-                        if action == ActionCode::Pragma {
-                            AuthResult::Ignore
-                        } else {
-                            AuthResult::Ok
-                        }
-                    })
-                    .await
+                    query("PRAGMA query_only = ON").execute(&*conn).await?;
+                    Ok(())
                 })
             });
-        let conn = conn_with_views("CREATE TEMP VIEW v_items AS SELECT id FROM main.items").await?;
-        let outcome = execute_on_sandbox_conn(
+        let tables = "CREATE TABLE items (id INTEGER PRIMARY KEY);
+                      CREATE TABLE secrets (payload TEXT NOT NULL)";
+        for (sql, runs) in [
+            ("SELECT id FROM v_items", true),
+            ("SELECT payload FROM secrets", false),
+        ] {
+            let mut conn = Connection::connect_with(&Musq::new()).await?;
+            query(tables).execute(&conn).await?;
+            let options = SandboxQueryOptions::new();
+            let outcome =
+                query_in_two_passes(&mut conn, &surface, sql, &BTreeMap::new(), &options).await;
+            assert_eq!(outcome.is_ok(), runs, "`{sql}`: {outcome:?}");
+            conn.clear_authorizer().await?;
+            let query_only = query("PRAGMA query_only").fetch_all(&conn).await?;
+            assert_eq!(query_only[0].get_value_idx::<i64>(0)?, 1, "`{sql}`");
+            conn.close().await?;
+        }
+
+        // The schema of a view of the same surface.
+        let mut conn = Connection::connect_with(&Musq::new()).await?;
+        query(tables).execute(&conn).await?;
+        let listed = introspect_allowed_tables(&mut conn, &surface).await?;
+        assert_eq!(listed.len(), 1);
+        conn.close().await?;
+        Ok(())
+    }
+
+    /// Which views have a stub in a names pass.
+    #[derive(Debug, Clone, Copy)]
+    enum Stubs {
+        /// No view.
+        None,
+        /// The views whose names the text of the statement holds.
+        Named,
+        /// Each view.
+        All,
+    }
+
+    /// A table that a view shows, a private table, a count-only table, and
+    /// views: a plain view, a view that SQLite does not flatten, a view of a
+    /// view, a view that reads no column, a view whose name has a quote, and
+    /// such a view of a view.
+    const VERDICT_SCHEMA: &str = r#"
+        CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+        CREATE TABLE secrets (payload TEXT NOT NULL);
+        CREATE TABLE tally (id INTEGER PRIMARY KEY);
+        CREATE TEMP VIEW v_items AS SELECT id, name FROM main.items;
+        CREATE TEMP VIEW v_top AS SELECT id FROM main.items ORDER BY id LIMIT 2;
+        CREATE TEMP VIEW v_names AS SELECT name FROM v_items;
+        CREATE TEMP VIEW v_ones AS SELECT 1 AS one FROM main.items;
+        CREATE TEMP VIEW "v ""q""" AS SELECT id FROM main.items;
+        CREATE TEMP VIEW "v ""deep""" AS SELECT * FROM v_items;
+    "#;
+
+    /// Return whether the names pass approves `sql` with the given stubs.
+    async fn names_verdict(sql: &str, stubs: Stubs) -> anyhow::Result<bool> {
+        let mut conn = Connection::connect_with(&Musq::new()).await?;
+        query(VERDICT_SCHEMA).execute(&conn).await?;
+        let surface = QuerySurface::new()
+            .with_allowed_views([
+                "v_items",
+                "v_top",
+                "v_names",
+                "v_ones",
+                "v \"q\"",
+                "v \"deep\"",
+            ])
+            .with_count_only_table("tally");
+        let schema = open_query_surface(&mut conn, &surface, sql).await?;
+        let [named, other] = split_named_views(sql, temp_view_texts(&conn).await?);
+        let views: Vec<ViewShape> = match stubs {
+            Stubs::None => Vec::new(),
+            Stubs::Named => view_shapes(&conn, named).await?,
+            Stubs::All => {
+                let mut views = view_shapes(&conn, named).await?;
+                views.extend(view_shapes(&conn, other).await?);
+                views
+            }
+        };
+        // The scan of the text for CTE names is no part of the guard here.
+        let cte_defs = extract_cte_defs(sql).unwrap_or_default();
+        let last_denial = Arc::new(Mutex::new(None));
+        let policy = AuthorizerPolicy::from_surface_for_query(
+            &surface,
+            &cte_defs,
+            &schema.main_tables,
+            Arc::clone(&last_denial),
+            Pass::Names,
+        );
+        let options = SandboxQueryOptions::new();
+        let verdict = try_names_pass(&conn, policy, sql, &last_denial, &options, &views).await?;
+        conn.close().await?;
+        Ok(verdict.is_ok())
+    }
+
+    /// The second try of the names pass is for a statement that did not
+    /// compile. A failure of a trusted step ends the query.
+    #[tokio::test]
+    async fn a_failed_trusted_step_is_not_a_verdict_of_the_names_pass() -> anyhow::Result<()> {
+        let conn = Connection::connect_with(&Musq::new()).await?;
+        query(VERDICT_SCHEMA).execute(&conn).await?;
+        let surface = QuerySurface::new().with_allowed_view("v_items");
+        let main_tables = ["items".to_owned(), "secrets".to_owned()];
+        let last_denial = Arc::new(Mutex::new(None));
+        let policy = || {
+            AuthorizerPolicy::from_surface_for_query(
+                &surface,
+                &[],
+                &main_tables,
+                Arc::clone(&last_denial),
+                Pass::Names,
+            )
+        };
+        let options = SandboxQueryOptions::new();
+        let [named, _other] = split_named_views("v_items", temp_view_texts(&conn).await?);
+        let views = view_shapes(&conn, named).await?;
+
+        // A refused statement is a verdict.
+        let sql = "SELECT payload FROM secrets";
+        let refused = try_names_pass(&conn, policy(), sql, &last_denial, &options, &views).await?;
+        assert!(refused.is_err());
+
+        // The connection takes the stub of a view once: the second fails.
+        let twice = [views[0].clone(), views[0].clone()];
+        let sql = "SELECT id FROM v_items";
+        let failed = try_names_pass(&conn, policy(), sql, &last_denial, &options, &twice).await;
+        assert!(failed.is_err());
+
+        // An authorizer refuses the read of the columns of a view. That is
+        // not a view that SQLite cannot resolve.
+        conn.set_authorizer(|action, _, _, _, _| {
+            if action == ActionCode::Pragma {
+                AuthResult::Deny
+            } else {
+                AuthResult::Ok
+            }
+        })
+        .await?;
+        let unread = view_shapes(&conn, temp_view_texts(&conn).await?).await;
+        assert!(unread.is_err());
+        conn.close().await?;
+        Ok(())
+    }
+
+    /// A stub is a help and not the guard. A view that keeps its body in the
+    /// names pass can cause a refusal, and never an approval.
+    #[tokio::test]
+    async fn fewer_stubs_refuse_more_and_approve_nothing_else() -> anyhow::Result<()> {
+        // Each statement with the verdict of stubs for all views, and whether
+        // the text holds the name of each view that the statement reads.
+        let statements = [
+            ("SELECT id, name FROM v_items", true, true),
+            ("SELECT count(*) FROM v_items", true, true),
+            ("SELECT count(*) FROM v_top", true, true),
+            ("SELECT count(*) FROM v_ones", true, true),
+            ("SELECT name FROM v_names", true, true),
+            ("SELECT (SELECT count(*) FROM v_names) AS n", true, true),
+            (
+                "WITH c AS (SELECT id FROM v_items) SELECT * FROM c",
+                true,
+                true,
+            ),
+            (
+                "SELECT i.id FROM v_items AS i JOIN v_top AS t ON t.id = i.id",
+                true,
+                true,
+            ),
+            ("SELECT count(*) FROM main.tally", true, true),
+            ("SELECT 1", true, true),
+            // The text match does not find these names.
+            (r#"SELECT id FROM "v ""q""""#, true, false),
+            (
+                r#"SELECT i.id FROM v_items AS i, "v ""q""" AS q"#,
+                true,
+                false,
+            ),
+            (r#"SELECT id FROM "v ""deep""""#, true, false),
+            // A view with its body reads the stub of the view under it.
+            (
+                r#"SELECT d.id FROM "v ""deep""" AS d JOIN v_items AS i ON i.id = d.id"#,
+                true,
+                true,
+            ),
+            (
+                r#"SELECT d.id FROM "v ""deep""" AS d, v_items AS i, secrets"#,
+                false,
+                true,
+            ),
+            // The text holds the name of a view that the statement does not
+            // read.
+            ("SELECT 'v_top', id FROM v_items", true, true),
+            ("SELECT payload FROM secrets", false, true),
+            ("SELECT * FROM main.items", false, true),
+            ("SELECT id FROM main.tally", false, true),
+            (
+                "SELECT (SELECT count(*) FROM main.items) AS n, id FROM v_items",
+                false,
+                true,
+            ),
+            (
+                "SELECT id FROM v_items WHERE id IN (SELECT rowid FROM secrets)",
+                false,
+                true,
+            ),
+            (
+                "WITH v_top AS (SELECT payload FROM secrets) SELECT * FROM v_top",
+                false,
+                true,
+            ),
+            (
+                "WITH 'v_items' AS (SELECT payload FROM secrets) SELECT * FROM v_items",
+                false,
+                true,
+            ),
+            (
+                "WITH\u{feff}v_items AS (SELECT payload FROM secrets) SELECT * FROM v_items",
+                false,
+                true,
+            ),
+            (
+                r#"WITH "v ""q""" AS (SELECT payload FROM secrets) SELECT * FROM "v ""q""""#,
+                false,
+                false,
+            ),
+            ("SELECT v_items.id FROM v_items, secrets", false, true),
+            ("SELECT 1; SELECT 2", false, true),
+        ];
+        for (sql, approved, names_found) in statements {
+            let all = names_verdict(sql, Stubs::All).await?;
+            let named = names_verdict(sql, Stubs::Named).await?;
+            let none = names_verdict(sql, Stubs::None).await?;
+            assert_eq!(all, approved, "stubs for all views: `{sql}`");
+            assert_eq!(
+                named,
+                approved && names_found,
+                "stubs for named views: `{sql}`"
+            );
+            assert!(!none || approved, "no stub: `{sql}`");
+        }
+        Ok(())
+    }
+
+    /// A statement can name a view in a spelling that the text match does not
+    /// find. The second try of the names pass then gives the view its stub.
+    #[tokio::test]
+    async fn a_view_in_another_spelling_takes_the_second_try() -> anyhow::Result<()> {
+        let conn = Connection::connect_with(&Musq::new()).await?;
+        query(VERDICT_SCHEMA).execute(&conn).await?;
+        query("INSERT INTO items VALUES (1, 'one')")
+            .execute(&conn)
+            .await?;
+        // The second try reads the columns of `v "deep"` over the stub of
+        // `v_items`, which the first try made.
+        let surface = QuerySurface::new().with_allowed_views(["v_items", "v \"q\"", "v \"deep\""]);
+        let result = execute_on_sandbox_conn(
             conn,
             &surface,
-            "SELECT id FROM v_items",
+            r#"SELECT q.id, i.name, d.name FROM "v ""q""" AS q
+               JOIN v_items AS i ON i.id = q.id JOIN "v ""deep""" AS d ON d.id = q.id"#,
             &BTreeMap::new(),
             &SandboxQueryOptions::new(),
         )
-        .await;
-        assert!(
-            matches!(
-                &outcome,
-                Err(Error::Sandbox(SandboxError::Rejected(reason)))
-                    if reason.contains("cannot be read")
-            ),
-            "{outcome:?}"
-        );
+        .await?;
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(result.columns, ["id", "name", "name"]);
         Ok(())
     }
 

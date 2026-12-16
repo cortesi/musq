@@ -202,6 +202,10 @@ impl QuerySurface {
 
     /// Allow SQLite's `count(*)` flattener probe on base table `name` in
     /// `main`.
+    ///
+    /// The table must have no column with an empty name. The sandbox cannot
+    /// tell the read of such a column from a count, so it refuses each query
+    /// of a surface that has such a count-only table.
     #[must_use]
     pub fn with_count_only_table(mut self, name: impl Into<String>) -> Self {
         push_unique_ascii_ci(&mut self.count_only_tables, name.into());
