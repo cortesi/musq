@@ -1,7 +1,5 @@
 use std::fmt::{self, Display, Formatter};
 
-use libsqlite3_sys::{SQLITE_BLOB, SQLITE_FLOAT, SQLITE_INTEGER, SQLITE_NULL, SQLITE_TEXT};
-
 /// Data types supported by SQLite.
 ///
 /// **Note:** This enum is marked `#[non_exhaustive]`; additional variants
@@ -97,20 +95,6 @@ impl SqliteDataType {
             _ => return None,
         })
     }
-
-    /// Convert a SQLite type code into a data type.
-    pub(crate) fn from_code(code: i32) -> Option<Self> {
-        match code {
-            SQLITE_INTEGER => Some(Self::Int),
-            SQLITE_FLOAT => Some(Self::Float),
-            SQLITE_BLOB => Some(Self::Blob),
-            SQLITE_NULL => Some(Self::Null),
-            SQLITE_TEXT => Some(Self::Text),
-
-            // https://sqlite.org/c3ref/c_blob.html
-            _ => None,
-        }
-    }
 }
 
 /// Unit tests for SQLite type parsing.
@@ -201,10 +185,5 @@ mod tests {
     #[test]
     fn test_unknown_type_from_str() {
         assert_eq!(SqliteDataType::from_str("UNKNOWN"), None);
-    }
-
-    #[test]
-    fn test_from_code_unknown() {
-        assert!(SqliteDataType::from_code(9999).is_none());
     }
 }

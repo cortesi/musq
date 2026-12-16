@@ -2923,7 +2923,8 @@ pub struct SandboxQueryOptions {
     pub max_rows: usize,
     /// Maximum cumulative estimated output bytes.
     pub max_bytes: usize,
-    /// Per-statement execution timeout enforced by `sqlite3_progress_handler`.
+    /// Timeout of a query from its start, over each of its statements,
+    /// enforced by `sqlite3_progress_handler`.
     pub timeout: Duration,
     /// `SQLITE_LIMIT_LENGTH` cap in bytes.
     pub limit_length: u32,
@@ -2972,7 +2973,7 @@ impl SandboxQueryOptions {
     #[must_use]
     pub const fn new() -> Self;
 
-    /// Set the per-statement execution timeout.
+    /// Set the timeout of a query.
     #[must_use]
     pub const fn timeout(self, timeout: Duration) -> Self;
 }

@@ -73,11 +73,6 @@ impl StatementHandle {
         Ok(s.to_string_lossy().into_owned())
     }
 
-    /// Return the type information for a result column.
-    pub(crate) fn column_type_info(&self, index: usize) -> Option<SqliteDataType> {
-        SqliteDataType::from_code(self.column_type(index))
-    }
-
     /// Return the declared type for a result column, if available.
     pub(crate) fn column_decltype(&self, index: usize) -> Option<SqliteDataType> {
         // SAFETY: this handle owns a live prepared statement.

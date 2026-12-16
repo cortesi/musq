@@ -164,6 +164,9 @@ impl WorkerSharedState {
 struct StatementTimeout {
     /// Maximum time a statement may run.
     duration: Duration,
+    /// The latest deadline of each statement: the deadline of the operation
+    /// that the statements serve, when the connection has one.
+    limit: Cell<Option<Instant>>,
     /// Deadline for the statement that is currently running.
     deadline: Cell<Option<Instant>>,
 }
@@ -183,10 +186,14 @@ impl Drop for TimeoutGuard<'_> {
 /// Arm the progress-handler deadline for one command.
 fn arm_timeout(timeout: Option<&StatementTimeout>) -> Option<TimeoutGuard<'_>> {
     let timeout = timeout?;
-    // A timeout that ends after the last `Instant` sets no deadline.
-    timeout
-        .deadline
-        .set(Instant::now().checked_add(timeout.duration));
+    // A timeout that ends after the last `Instant` sets no deadline of its
+    // own.
+    let own = Instant::now().checked_add(timeout.duration);
+    let deadline = match (own, timeout.limit.get()) {
+        (Some(own), Some(limit)) => Some(own.min(limit)),
+        (own, limit) => own.or(limit),
+    };
+    timeout.deadline.set(deadline);
     Some(TimeoutGuard { timeout })
 }
 
@@ -352,6 +359,13 @@ enum Command {
         /// Response channel.
         tx: oneshot::Sender<Result<u32>>,
     },
+    /// Set the latest deadline of each later statement, or clear it.
+    SetDeadline {
+        /// The deadline.
+        deadline: Option<Instant>,
+        /// Response channel.
+        tx: oneshot::Sender<Result<()>>,
+    },
     /// Set a per-connection SQLite runtime limit and return the previous value.
     SetLimit {
         /// Limit category.
@@ -417,6 +431,7 @@ impl WorkerSession {
         let timeout = params.statement_timeout.map(|duration| {
             Box::new(StatementTimeout {
                 duration,
+                limit: Cell::new(None),
                 deadline: Cell::new(None),
             })
         });
@@ -539,6 +554,20 @@ impl WorkerSession {
             }
             Command::SetLimit { kind, value, tx } => {
                 tx.send(set_limit(&self.conn, kind, value)).ok();
+            }
+            Command::SetDeadline { deadline, tx } => {
+                let set = self.timeout.as_deref().map_or_else(
+                    || {
+                        Err(Error::Configuration(
+                            "a deadline needs a connection with a statement timeout".to_owned(),
+                        ))
+                    },
+                    |timeout| {
+                        timeout.limit.set(deadline);
+                        Ok(())
+                    },
+                );
+                tx.send(set).ok();
             }
             #[cfg(test)]
             Command::ClearCache { tx } => {
@@ -1092,6 +1121,12 @@ impl ConnectionWorker {
     /// Set a per-connection SQLite runtime limit and return the previous value.
     pub(crate) async fn set_limit(&self, kind: SqliteLimit, value: i32) -> Result<u32> {
         self.oneshot_cmd(|tx| Command::SetLimit { kind, value, tx })
+            .await?
+    }
+
+    /// Set the latest deadline of each later statement, or clear it.
+    pub(crate) async fn set_deadline(&self, deadline: Option<Instant>) -> Result<()> {
+        self.oneshot_cmd(|tx| Command::SetDeadline { deadline, tx })
             .await?
     }
 

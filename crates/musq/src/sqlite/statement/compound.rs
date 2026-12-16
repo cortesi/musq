@@ -97,10 +97,10 @@ impl CompoundStatement {
 
                     for i in 0..num {
                         let name: Arc<str> = statement.column_name(i)?.into();
-                        let type_info = statement
-                            .column_decltype(i)
-                            .or_else(|| statement.column_type_info(i))
-                            .unwrap_or(SqliteDataType::Null);
+                        // No row exists before a step, so a column without a
+                        // declared type has no type here.
+                        let type_info =
+                            statement.column_decltype(i).unwrap_or(SqliteDataType::Null);
 
                         column_names.insert(Arc::clone(&name), i);
                         columns.push((name, type_info));

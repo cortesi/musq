@@ -7,6 +7,7 @@ use std::{
     path::Path,
     result,
     sync::{Arc, atomic::Ordering},
+    time::Instant,
 };
 
 pub use control::{
@@ -482,6 +483,13 @@ impl Connection {
         self.worker.set_limit(kind, value).await
     }
 
+    /// Set the latest deadline of each later statement of this connection, or
+    /// clear it. A statement ends at the earlier of this deadline and its own
+    /// statement timeout. The connection must have a statement timeout.
+    pub(crate) async fn set_deadline(&self, deadline: Option<Instant>) -> Result<()> {
+        self.worker.set_deadline(deadline).await
+    }
+
     #[cfg(test)]
     pub(crate) async fn clear_cached_statements(&self) -> Result<()> {
         self.worker.clear_cache().await?;
@@ -679,10 +687,35 @@ impl Drop for ConnectionState {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use super::{Connection, DeserializeMode};
-    use crate::{Musq, query};
+    use crate::{Error, Musq, error::PrimaryErrCode, query};
 
     fn assert_send_sync<T: Send + Sync>() {}
+
+    /// The deadline of a connection ends a statement before its own timeout,
+    /// and a connection without a statement timeout refuses one.
+    #[tokio::test]
+    async fn a_deadline_ends_each_later_statement() -> anyhow::Result<()> {
+        let count = "WITH RECURSIVE t(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM t \
+                     WHERE x < 10000000) SELECT count(*) FROM t";
+        let conn = Connection::connect_with(&Musq::new().statement_timeout(Duration::MAX)).await?;
+        conn.set_deadline(Some(Instant::now())).await?;
+        let interrupted = query(count).fetch_one(&conn).await.map(|_row| ());
+        assert!(
+            matches!(&interrupted, Err(Error::Sqlite(error)) if error.primary == PrimaryErrCode::Interrupt),
+            "{interrupted:?}"
+        );
+        conn.set_deadline(None).await?;
+        query("SELECT 1").fetch_one(&conn).await?;
+        conn.close().await?;
+
+        let conn = Connection::connect_with(&Musq::new()).await?;
+        assert!(conn.set_deadline(Some(Instant::now())).await.is_err());
+        conn.close().await?;
+        Ok(())
+    }
 
     #[test]
     fn connection_is_send_sync() {

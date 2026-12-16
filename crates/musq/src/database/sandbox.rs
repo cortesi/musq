@@ -4,7 +4,7 @@ use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use futures_util::TryStreamExt;
@@ -113,7 +113,8 @@ pub struct SandboxQueryOptions {
     pub max_rows: usize,
     /// Maximum cumulative estimated output bytes.
     pub max_bytes: usize,
-    /// Per-statement execution timeout enforced by `sqlite3_progress_handler`.
+    /// Timeout of a query from its start, over each of its statements,
+    /// enforced by `sqlite3_progress_handler`.
     pub timeout: Duration,
     /// `SQLITE_LIMIT_LENGTH` cap in bytes.
     pub limit_length: u32,
@@ -166,7 +167,7 @@ impl SandboxQueryOptions {
         self
     }
 
-    /// Set the per-statement execution timeout.
+    /// Set the timeout of a query.
     #[must_use]
     pub const fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
@@ -1520,13 +1521,16 @@ impl StatementLimits {
 /// The outer error is a failure of a trusted step. The inner result is the
 /// verdict of the policy and of SQLite on the statement: the result column
 /// names, or the refusal as SQLite gave it. SQLite counts the statements, and
-/// a text with more or fewer than one statement is a refusal.
+/// a text with more or fewer than one statement is a refusal. A compile that
+/// would start at or after the deadline is a timeout.
 async fn compile_one_statement(
     conn: &Connection,
     policy: AuthorizerPolicy,
     sql: &str,
     last_denial: &Arc<Mutex<Option<SandboxDenial>>>,
+    deadline: QueryDeadline,
 ) -> Result<Result<Vec<String>>> {
+    deadline.check()?;
     conn.set_authorizer(move |action, arg1, arg2, db_name, trigger_or_view| {
         policy.authorize(action, arg1, arg2, db_name, trigger_or_view)
     })
@@ -1548,11 +1552,11 @@ async fn prepare_one_statement(
     policy: AuthorizerPolicy,
     sql: &str,
     last_denial: &Arc<Mutex<Option<SandboxDenial>>>,
-    timeout: Duration,
+    deadline: QueryDeadline,
 ) -> Result<Vec<String>> {
-    compile_one_statement(conn, policy, sql, last_denial)
+    compile_one_statement(conn, policy, sql, last_denial, deadline)
         .await?
-        .map_err(|err| map_sandbox_error(err, last_denial, timeout))
+        .map_err(|err| map_sandbox_error(err, last_denial, deadline.timeout))
 }
 
 /// Give a stub to each of `views`, and compile the statement under the policy
@@ -1571,11 +1575,12 @@ async fn try_names_pass(
     sql: &str,
     last_denial: &Arc<Mutex<Option<SandboxDenial>>>,
     options: &SandboxQueryOptions,
+    deadline: QueryDeadline,
     views: &[ViewShape],
 ) -> Result<Result<()>> {
     replace_views_with_stubs(conn, views).await?;
     let unbounded = StatementLimits::of(options).set(conn).await?;
-    let compiled = compile_one_statement(conn, policy, sql, last_denial).await;
+    let compiled = compile_one_statement(conn, policy, sql, last_denial, deadline).await;
     conn.clear_authorizer().await?;
     unbounded.set(conn).await?;
     Ok(compiled?.map(|_columns| ()))
@@ -1601,13 +1606,15 @@ fn stubs_can_resolve(refusal: &Error) -> bool {
 /// The first try gives a stub to each view whose name the text of the
 /// statement holds. When SQLite refuses to compile the statement there, the
 /// second try gives a stub to each view, and its result is the result of the
-/// names pass. Each other refusal is the result of the first try.
+/// names pass. Each other refusal is the result of the first try. Both tries
+/// end by one deadline.
 async fn check_names(
     conn: &Connection,
     policy: &impl Fn(Pass) -> AuthorizerPolicy,
     sql: &str,
     last_denial: &Arc<Mutex<Option<SandboxDenial>>>,
     options: &SandboxQueryOptions,
+    deadline: QueryDeadline,
 ) -> Result<()> {
     let before = temp_view_texts(conn).await?;
     let [named, other] = split_named_views(sql, before.clone());
@@ -1618,6 +1625,7 @@ async fn check_names(
         sql,
         last_denial,
         options,
+        deadline,
         &stubbed,
     )
     .await?;
@@ -1629,11 +1637,14 @@ async fn check_names(
             sql,
             last_denial,
             options,
+            deadline,
             &stubbed,
         )
         .await?;
     }
-    names_pass.map_err(|err| map_sandbox_error(err, last_denial, options.timeout))?;
+    // A refusal leaves the stubs and the read transaction: the caller closes
+    // the connection on each error.
+    names_pass.map_err(|err| map_sandbox_error(err, last_denial, deadline.timeout))?;
     restore_views(conn, &stubbed, &before).await
 }
 
@@ -1651,7 +1662,13 @@ async fn execute_on_sandbox_conn(
 ) -> Result<SandboxQueryResult> {
     let outcome = query_in_two_passes(&mut conn, surface, sql, params, options).await;
     conn.close().await.ok();
-    outcome
+    // The deadline can also interrupt a trusted step.
+    outcome.map_err(|err| match err.as_sqlite() {
+        Some(sqlite) if sqlite.primary == PrimaryErrCode::Interrupt => {
+            timeout_error(options.timeout)
+        }
+        _ => err,
+    })
 }
 
 /// Check one statement in the names pass, then run it in the run pass.
@@ -1692,6 +1709,10 @@ async fn execute_on_sandbox_conn(
 /// - SQLite counts the statements of the text in each pass, and each pass
 ///   compiles each statement that the run can reach.
 ///
+/// One deadline, from the start, bounds the query: the hooks, the trusted
+/// steps, each compile of the statement, and the run. The connection must have
+/// a statement timeout, which enforces it.
+///
 /// On an error the connection can hold stubs in place of views. The caller
 /// must close it.
 async fn query_in_two_passes(
@@ -1701,13 +1722,17 @@ async fn query_in_two_passes(
     params: &BTreeMap<String, Value>,
     options: &SandboxQueryOptions,
 ) -> Result<SandboxQueryResult> {
+    let deadline = QueryDeadline::start(options.timeout);
+    conn.set_deadline(deadline.at).await?;
     let last_denial: Arc<Mutex<Option<SandboxDenial>>> = Arc::new(Mutex::new(None));
 
     // The trusted steps change the `TEMP` schema with `query_only` off. From
-    // their end `query_only` is on, also when one of them fails.
-    let checked = check_statement(conn, surface, sql, &last_denial, options).await;
-    query("PRAGMA query_only = ON").execute(&*conn).await?;
+    // their end `query_only` is on, also when one of them fails. The failure
+    // of a step is the error, also when the restore fails after it.
+    let checked = check_statement(conn, surface, sql, &last_denial, options, deadline).await;
+    let restored = restore_query_only(conn).await;
     let (schema, cte_defs) = checked?;
+    restored?;
 
     if conn.is_autocommit().await? {
         return Err(Error::Sandbox(SandboxError::Rejected(
@@ -1722,7 +1747,7 @@ async fn query_in_two_passes(
         Arc::clone(&last_denial),
         Pass::Run,
     );
-    let columns = prepare_one_statement(conn, policy, sql, &last_denial, options.timeout).await?;
+    let columns = prepare_one_statement(conn, policy, sql, &last_denial, deadline).await?;
 
     let mut stmt = query(sql);
     for (name, val) in params {
@@ -1778,6 +1803,7 @@ async fn check_statement(
     sql: &str,
     last_denial: &Arc<Mutex<Option<SandboxDenial>>>,
     options: &SandboxQueryOptions,
+    deadline: QueryDeadline,
 ) -> Result<(SandboxSchemaNames, Vec<CteDef>)> {
     let schema = open_query_surface(conn, surface, sql).await?;
     let cte_defs = extract_cte_defs(sql)?;
@@ -1792,8 +1818,44 @@ async fn check_statement(
             pass,
         )
     };
-    check_names(conn, &policy, sql, last_denial, options).await?;
+    check_names(conn, &policy, sql, last_denial, options, deadline).await?;
     Ok((schema, cte_defs))
+}
+
+/// Turn `query_only` on after the trusted steps. A hook can leave an
+/// authorizer that refuses the pragma, so the authorizer goes first.
+async fn restore_query_only(conn: &Connection) -> Result<()> {
+    conn.clear_authorizer().await?;
+    query("PRAGMA query_only = ON").execute(conn).await?;
+    Ok(())
+}
+
+/// The deadline of one sandbox query.
+#[derive(Debug, Clone, Copy)]
+struct QueryDeadline {
+    /// The deadline, or `None` when it is after the last `Instant`.
+    at: Option<Instant>,
+    /// The timeout of the query, for the message of a timeout.
+    timeout: Duration,
+}
+
+impl QueryDeadline {
+    /// Return the deadline of a query of `timeout` that starts now.
+    fn start(timeout: Duration) -> Self {
+        Self {
+            at: Instant::now().checked_add(timeout),
+            timeout,
+        }
+    }
+
+    /// Refuse a step that would start at or after the deadline.
+    fn check(self) -> Result<()> {
+        if self.at.is_some_and(|at| Instant::now() >= at) {
+            Err(timeout_error(self.timeout))
+        } else {
+            Ok(())
+        }
+    }
 }
 
 /// Reject CTE names that collide with an allowlisted or `TEMP` sandbox view
@@ -1984,10 +2046,7 @@ fn map_sandbox_error(
             return Error::Sandbox(SandboxError::Rejected(sqlite.message.clone()));
         }
         if sqlite.primary == PrimaryErrCode::Interrupt {
-            return Error::Sandbox(SandboxError::Timeout(format!(
-                "query timed out after {}",
-                format_timeout_seconds(timeout)
-            )));
+            return timeout_error(timeout);
         }
         if sqlite.primary == PrimaryErrCode::TooBig
             || sqlite.message.contains("too large")
@@ -1997,6 +2056,14 @@ fn map_sandbox_error(
         }
     }
     err
+}
+
+/// Return the error of a query that ran out of `timeout`.
+fn timeout_error(timeout: Duration) -> Error {
+    Error::Sandbox(SandboxError::Timeout(format!(
+        "query timed out after {}",
+        format_timeout_seconds(timeout)
+    )))
 }
 
 /// Estimate output byte contribution of one [`Value`] for output capping.
@@ -2093,17 +2160,17 @@ mod tests {
             Arc, Mutex,
             atomic::{AtomicBool, Ordering},
         },
-        time::Duration,
+        time::{Duration, Instant},
     };
 
     use libsqlite3_sys::{SQLITE_AUTH, SQLITE_ERROR, SQLITE_INTERRUPT, SQLITE_TOOBIG};
 
     use super::{
-        AuthorizerPolicy, CteDef, Pass, QuerySurface, SandboxQueryOptions, ViewShape, check_names,
-        check_stub_shapes, execute_on_sandbox_conn, extract_cte_defs, introspect_allowed_tables,
-        open_query_surface, query_in_two_passes, replace_views_with_stubs, restore_views,
-        split_named_views, stubs_can_resolve, temp_view_texts, try_names_pass,
-        validate_single_statement, view_shapes,
+        AuthorizerPolicy, CteDef, Pass, QueryDeadline, QuerySurface, ReadOnlySandbox,
+        SandboxQueryOptions, ViewShape, check_names, check_stub_shapes, execute_on_sandbox_conn,
+        extract_cte_defs, introspect_allowed_tables, open_query_surface, query_in_two_passes,
+        replace_views_with_stubs, restore_views, split_named_views, stubs_can_resolve,
+        temp_view_texts, try_names_pass, validate_single_statement, view_shapes,
     };
     use crate::{
         ActionCode, AuthResult, Connection, Error, FunctionFlags, JournalMode, Musq, SandboxError,
@@ -2124,7 +2191,7 @@ mod tests {
 
     #[tokio::test]
     async fn empty_result_preserves_column_names() -> anyhow::Result<()> {
-        let conn = Connection::connect_with(&Musq::new()).await?;
+        let conn = Connection::connect_with(&sandbox_musq()).await?;
         query("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL)")
             .execute(&conn)
             .await?;
@@ -2148,9 +2215,15 @@ mod tests {
         Ok(())
     }
 
+    /// The options of a test connection of the sandbox, which has a statement
+    /// timeout as each sandbox connection has.
+    fn sandbox_musq() -> Musq {
+        Musq::new().statement_timeout(super::DEFAULT_SANDBOX_TIMEOUT)
+    }
+
     /// Open a connection with one table and the `TEMP` views of `ddl`.
     async fn conn_with_views(ddl: &str) -> anyhow::Result<Connection> {
-        let conn = Connection::connect_with(&Musq::new()).await?;
+        let conn = Connection::connect_with(&sandbox_musq()).await?;
         query("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL)")
             .execute(&conn)
             .await?;
@@ -2325,7 +2398,7 @@ mod tests {
             .with_allowed_view("v_one")
             .with_temp_view("BEGIN; CREATE TEMP VIEW v_one AS SELECT 1 AS one; COMMIT;");
         for surface in [with_hook, with_script] {
-            let conn = Connection::connect_with(&Musq::new()).await?;
+            let conn = Connection::connect_with(&sandbox_musq()).await?;
             let result = execute_on_sandbox_conn(
                 conn,
                 &surface,
@@ -2363,7 +2436,7 @@ mod tests {
                 })
         };
         for (count_only, runs) in [("items", true), ("nameless", false)] {
-            let conn = Connection::connect_with(&Musq::new()).await?;
+            let conn = Connection::connect_with(&sandbox_musq()).await?;
             query(
                 r#"CREATE TABLE items (id INTEGER PRIMARY KEY);
                    CREATE TABLE nameless (id INTEGER PRIMARY KEY, "" TEXT)"#,
@@ -2405,7 +2478,7 @@ mod tests {
             // The check of the CTE names refuses this before the names pass.
             ("WITH v_items AS (SELECT 1) SELECT * FROM v_items", false),
         ] {
-            let mut conn = Connection::connect_with(&Musq::new()).await?;
+            let mut conn = Connection::connect_with(&sandbox_musq()).await?;
             query(tables).execute(&conn).await?;
             let options = SandboxQueryOptions::new();
             let outcome =
@@ -2418,7 +2491,7 @@ mod tests {
         }
 
         // The schema of a view of the same surface.
-        let mut conn = Connection::connect_with(&Musq::new()).await?;
+        let mut conn = Connection::connect_with(&sandbox_musq()).await?;
         query(tables).execute(&conn).await?;
         let listed = introspect_allowed_tables(&mut conn, &surface).await?;
         assert_eq!(listed.len(), 1);
@@ -2455,7 +2528,7 @@ mod tests {
 
     /// Return whether the names pass approves `sql` with the given stubs.
     async fn names_verdict(sql: &str, stubs: Stubs) -> anyhow::Result<bool> {
-        let mut conn = Connection::connect_with(&Musq::new()).await?;
+        let mut conn = Connection::connect_with(&sandbox_musq()).await?;
         query(VERDICT_SCHEMA).execute(&conn).await?;
         let surface = QuerySurface::new()
             .with_allowed_views([
@@ -2489,7 +2562,9 @@ mod tests {
             Pass::Names,
         );
         let options = SandboxQueryOptions::new();
-        let verdict = try_names_pass(&conn, policy, sql, &last_denial, &options, &views).await?;
+        let deadline = QueryDeadline::start(options.timeout);
+        let verdict =
+            try_names_pass(&conn, policy, sql, &last_denial, &options, deadline, &views).await?;
         conn.close().await?;
         Ok(verdict.is_ok())
     }
@@ -2498,7 +2573,7 @@ mod tests {
     /// compile. A failure of a trusted step ends the query.
     #[tokio::test]
     async fn a_failed_trusted_step_is_not_a_verdict_of_the_names_pass() -> anyhow::Result<()> {
-        let conn = Connection::connect_with(&Musq::new()).await?;
+        let conn = Connection::connect_with(&sandbox_musq()).await?;
         query(VERDICT_SCHEMA).execute(&conn).await?;
         let surface = QuerySurface::new().with_allowed_view("v_items");
         let main_tables = ["items".to_owned(), "secrets".to_owned()];
@@ -2513,18 +2588,37 @@ mod tests {
             )
         };
         let options = SandboxQueryOptions::new();
+        let deadline = QueryDeadline::start(options.timeout);
         let [named, _other] = split_named_views("v_items", temp_view_texts(&conn).await?);
         let views = view_shapes(&conn, named).await?;
 
         // A refused statement is a verdict.
         let sql = "SELECT payload FROM secrets";
-        let refused = try_names_pass(&conn, policy(), sql, &last_denial, &options, &views).await?;
+        let refused = try_names_pass(
+            &conn,
+            policy(),
+            sql,
+            &last_denial,
+            &options,
+            deadline,
+            &views,
+        )
+        .await?;
         assert!(refused.is_err());
 
         // The connection takes the stub of a view once: the second fails.
         let twice = [views[0].clone(), views[0].clone()];
         let sql = "SELECT id FROM v_items";
-        let failed = try_names_pass(&conn, policy(), sql, &last_denial, &options, &twice).await;
+        let failed = try_names_pass(
+            &conn,
+            policy(),
+            sql,
+            &last_denial,
+            &options,
+            deadline,
+            &twice,
+        )
+        .await;
         assert!(failed.is_err());
 
         // An authorizer refuses the read of the columns of a view. That is
@@ -2645,7 +2739,7 @@ mod tests {
     /// find. The second try of the names pass then gives the view its stub.
     #[tokio::test]
     async fn a_view_in_another_spelling_takes_the_second_try() -> anyhow::Result<()> {
-        let conn = Connection::connect_with(&Musq::new()).await?;
+        let conn = Connection::connect_with(&sandbox_musq()).await?;
         query(VERDICT_SCHEMA).execute(&conn).await?;
         query("INSERT INTO items VALUES (1, 'one')")
             .execute(&conn)
@@ -2668,13 +2762,14 @@ mod tests {
     }
 
     /// Run the names pass on `sql` over [`VERDICT_SCHEMA`] on a connection of
-    /// `musq`. Return its result, and whether its second try ran: no
-    /// statement here holds the name `v_top`, so only the second try gives
-    /// that view a stub, and a refusal leaves the stubs in place.
+    /// `musq`, by `deadline`. Return its result, and whether its second try
+    /// ran: no statement here holds the name `v_top`, so only the second try
+    /// gives that view a stub, and a refusal leaves the stubs in place.
     async fn names_pass_tries(
         musq: &Musq,
         sql: &str,
         options: &SandboxQueryOptions,
+        deadline: QueryDeadline,
     ) -> anyhow::Result<(crate::Result<()>, bool)> {
         let mut conn = Connection::connect_with(musq).await?;
         query(VERDICT_SCHEMA).execute(&conn).await?;
@@ -2693,7 +2788,7 @@ mod tests {
                 pass,
             )
         };
-        let names_pass = check_names(&conn, &policy, sql, &last_denial, options).await;
+        let names_pass = check_names(&conn, &policy, sql, &last_denial, options, deadline).await;
         let second_try = top(temp_view_texts(&conn).await?) != before;
         conn.close().await?;
         Ok((names_pass, second_try))
@@ -2715,7 +2810,13 @@ mod tests {
             ("SELECT ?999999999 FROM v_items", false),
             ("SELECT id FROM v_items, v_missing", false),
         ] {
-            let (names_pass, tries) = names_pass_tries(&Musq::new(), sql, &options).await?;
+            let (names_pass, tries) = names_pass_tries(
+                &sandbox_musq(),
+                sql,
+                &options,
+                QueryDeadline::start(options.timeout),
+            )
+            .await?;
             assert!(names_pass.is_err(), "`{sql}`");
             assert_eq!(tries, second_try, "`{sql}`: {names_pass:?}");
         }
@@ -2726,7 +2827,7 @@ mod tests {
     /// a table whose name a message of a limit holds still takes it.
     #[tokio::test]
     async fn a_refusal_that_names_any_table_takes_the_second_try() -> anyhow::Result<()> {
-        let conn = Connection::connect_with(&Musq::new()).await?;
+        let conn = Connection::connect_with(&sandbox_musq()).await?;
         query(
             r#"CREATE TABLE "too large" (id INTEGER PRIMARY KEY);
                INSERT INTO "too large" VALUES (1);
@@ -2757,12 +2858,135 @@ mod tests {
         let sql = format!("SELECT count(*) FROM (SELECT {columns}), v_items");
         let musq = Musq::new().statement_timeout(Duration::ZERO);
         let options = SandboxQueryOptions::new();
-        let (names_pass, second_try) = names_pass_tries(&musq, &sql, &options).await?;
+        let (names_pass, second_try) =
+            names_pass_tries(&musq, &sql, &options, QueryDeadline::start(options.timeout)).await?;
         assert!(
             matches!(names_pass, Err(Error::Sandbox(SandboxError::Timeout(_)))),
             "{names_pass:?}"
         );
         assert!(!second_try);
+        Ok(())
+    }
+
+    /// One deadline bounds the whole query: a query whose deadline passed runs
+    /// no compile of the statement, although each of its statements alone is
+    /// far below the progress interval of the timeout.
+    #[tokio::test]
+    async fn a_query_ends_by_one_deadline() -> anyhow::Result<()> {
+        let conn = Connection::connect_with(&Musq::new().statement_timeout(Duration::ZERO)).await?;
+        query(VERDICT_SCHEMA).execute(&conn).await?;
+        let outcome = execute_on_sandbox_conn(
+            conn,
+            &QuerySurface::new().with_allowed_view("v_items"),
+            "SELECT id FROM v_items",
+            &BTreeMap::new(),
+            &SandboxQueryOptions::new().timeout(Duration::ZERO),
+        )
+        .await;
+        assert!(
+            matches!(outcome, Err(Error::Sandbox(SandboxError::Timeout(_)))),
+            "{outcome:?}"
+        );
+
+        // A deadline that passed refuses the first try of the names pass.
+        let options = SandboxQueryOptions::new();
+        let passed = QueryDeadline {
+            at: Some(Instant::now()),
+            timeout: options.timeout,
+        };
+        let (names_pass, second_try) = names_pass_tries(
+            &sandbox_musq(),
+            "SELECT payload FROM secrets",
+            &options,
+            passed,
+        )
+        .await?;
+        assert!(
+            matches!(names_pass, Err(Error::Sandbox(SandboxError::Timeout(_)))),
+            "{names_pass:?}"
+        );
+        assert!(!second_try);
+        Ok(())
+    }
+
+    /// A hook that fails can leave an authorizer that refuses each pragma.
+    /// The failure of the hook is the error, and `query_only` is on after it.
+    #[tokio::test]
+    async fn a_failed_hook_is_the_error_and_query_only_is_on() -> anyhow::Result<()> {
+        let surface = QuerySurface::new()
+            .with_temp_view("CREATE TEMP VIEW v_items AS SELECT id FROM main.items")
+            .with_allowed_view("v_items")
+            .with_prepare_hook(|conn, _sql| {
+                Box::pin(async move {
+                    conn.set_authorizer(|action, _, _, _, _| {
+                        if action == ActionCode::Pragma {
+                            AuthResult::Deny
+                        } else {
+                            AuthResult::Ok
+                        }
+                    })
+                    .await?;
+                    Err(Error::Configuration("the hook failed".to_owned()))
+                })
+            });
+        let mut conn = conn_with_views("SELECT 1").await?;
+        let outcome = query_in_two_passes(
+            &mut conn,
+            &surface,
+            "SELECT id FROM v_items",
+            &BTreeMap::new(),
+            &SandboxQueryOptions::new(),
+        )
+        .await;
+        assert!(
+            matches!(&outcome, Err(Error::Configuration(message)) if message == "the hook failed"),
+            "{outcome:?}"
+        );
+        conn.clear_authorizer().await?;
+        let query_only = query("PRAGMA query_only").fetch_all(&conn).await?;
+        assert_eq!(query_only[0].get_value_idx::<i64>(0)?, 1);
+        conn.close().await?;
+        Ok(())
+    }
+
+    /// A refused query leaves its connection with stubs, and the sandbox
+    /// closes that connection: the next query of the sandbox reads the views.
+    #[tokio::test]
+    async fn a_refused_query_leaves_no_stub_for_the_next_query() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("sandbox.db");
+        let conn =
+            Connection::connect_with(&Musq::new().filename(&path).create_if_missing(true)).await?;
+        query(
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+             CREATE TABLE secrets (payload TEXT NOT NULL);
+             INSERT INTO items VALUES (1, 'one');",
+        )
+        .execute(&conn)
+        .await?;
+        conn.close().await?;
+        let surface = QuerySurface::new()
+            .with_temp_view("CREATE TEMP VIEW v_items AS SELECT id, name FROM main.items")
+            .with_temp_view("CREATE TEMP VIEW v_top AS SELECT id FROM main.items")
+            .with_allowed_views(["v_items", "v_top"]);
+        let sandbox = ReadOnlySandbox::from_surface(&path, false, surface);
+        let options = SandboxQueryOptions::new();
+        let refused = sandbox
+            .query("SELECT payload FROM secrets", &BTreeMap::new(), &options)
+            .await;
+        assert!(refused.is_err());
+        let rows = sandbox
+            .query("SELECT name FROM v_items", &BTreeMap::new(), &options)
+            .await?;
+        let names: Vec<Option<String>> = rows
+            .rows
+            .iter()
+            .map(|row| match &row[0] {
+                Value::Text { value, .. } => Some(value.as_str().to_owned()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(names, [Some("one".to_owned())]);
         Ok(())
     }
 
@@ -2877,7 +3101,7 @@ mod tests {
     async fn a_query_whose_views_cannot_come_back_runs_no_statement() -> anyhow::Result<()> {
         for corrupt in [false, true] {
             let ran = Arc::new(AtomicBool::new(false));
-            let conn = Connection::connect_with(&Musq::new()).await?;
+            let conn = Connection::connect_with(&sandbox_musq()).await?;
             let outcome = execute_on_sandbox_conn(
                 conn,
                 &surface_with_probe(&ran, corrupt),
