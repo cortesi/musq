@@ -1551,20 +1551,6 @@ async fn compile_one_statement(
     })
 }
 
-/// Install `policy` as the authorizer, compile `sql`, and return the result
-/// column names. A text with more or fewer than one statement is an error.
-async fn prepare_one_statement(
-    conn: &Connection,
-    policy: AuthorizerPolicy,
-    sql: &str,
-    last_denial: &Arc<Mutex<Option<SandboxDenial>>>,
-    deadline: QueryDeadline,
-) -> Result<Vec<String>> {
-    compile_one_statement(conn, policy, sql, last_denial, deadline)
-        .await?
-        .map_err(|err| map_sandbox_error(err, last_denial, deadline))
-}
-
 /// Give a stub to each of `views`, and compile the statement under the policy
 /// of the names pass.
 ///
@@ -1756,7 +1742,9 @@ async fn query_in_two_passes(
         Arc::clone(&last_denial),
         Pass::Run,
     );
-    let columns = prepare_one_statement(conn, policy, sql, &last_denial, deadline).await?;
+    let columns = compile_one_statement(conn, policy, sql, &last_denial, deadline)
+        .await?
+        .map_err(|err| map_sandbox_error(err, &last_denial, deadline))?;
 
     let mut stmt = query(sql);
     for (name, val) in params {
