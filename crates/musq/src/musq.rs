@@ -119,9 +119,6 @@ pub struct Musq {
     /// Prepared statement cache capacity.
     pub(crate) statement_cache_capacity: usize,
 
-    /// Number of significant digits to preserve when SQLite renders floats as
-    /// text.
-    pub(crate) floating_point_text_digits: Option<u8>,
     /// SQLite parser stack depth limit.
     pub(crate) parser_depth_limit: Option<u32>,
 
@@ -233,7 +230,6 @@ impl Musq {
             command_channel_size: 50,
             row_channel_size: 50,
             statement_cache_capacity: DEFAULT_CAPACITY,
-            floating_point_text_digits: None,
             parser_depth_limit: None,
             optimize_on_close: false,
             pool_acquire_timeout: Duration::from_secs(30),
@@ -468,17 +464,6 @@ impl Musq {
     #[must_use]
     pub fn statement_cache_capacity(mut self, capacity: usize) -> Self {
         self.statement_cache_capacity = capacity;
-        self
-    }
-
-    /// Set SQLite's floating-point-to-text rendering precision for each
-    /// connection.
-    ///
-    /// Values from 4 through 23 are accepted by the bundled SQLite runtime.
-    /// Musq's default leaves SQLite at its bundled default of 17 digits.
-    #[must_use]
-    pub fn floating_point_text_digits(mut self, digits: u8) -> Self {
-        self.floating_point_text_digits = Some(digits);
         self
     }
 

@@ -37,7 +37,7 @@ use serde::Serialize;
 ///
 /// Compare this value with [`SqliteRuntimeInfo::version`] from
 /// `runtime_info()`.
-pub const BUNDLED_SQLITE_VERSION: &str = "3.54.1";
+pub const BUNDLED_SQLITE_VERSION: &str = "3.55.0";
 
 /// Helper trait used internally to determine if all columns belonging to a
 /// record are `NULL` in a given row.
@@ -1905,14 +1905,6 @@ impl Musq {
     /// in an identifier becomes an error instead of a silent string.
     #[must_use]
     pub fn double_quoted_strings(self, on: bool) -> Self;
-
-    /// Set SQLite's floating-point-to-text rendering precision for each
-    /// connection.
-    ///
-    /// Values from 4 through 23 are accepted by the bundled SQLite runtime.
-    /// Musq's default leaves SQLite at its bundled default of 17 digits.
-    #[must_use]
-    pub fn floating_point_text_digits(self, digits: u8) -> Self;
 
     /// Set the enforcement of [foreign key constraints](https://www.sqlite.org/pragma.html#pragma_foreign_keys).
     ///

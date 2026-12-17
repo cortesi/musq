@@ -38,8 +38,6 @@ pub struct EstablishParams {
     log_settings: LogSettings,
     /// Statement cache capacity.
     statement_cache_capacity: usize,
-    /// Floating-point text precision to apply with SQLITE_DBCONFIG_FP_DIGITS.
-    floating_point_text_digits: Option<u8>,
     /// Parser stack depth limit to apply with sqlite3_limit().
     parser_depth_limit: Option<i32>,
     /// Whether double-quoted string literals are accepted.
@@ -123,8 +121,6 @@ impl EstablishParams {
             ));
         }
 
-        let floating_point_text_digits =
-            validate_floating_point_text_digits(options.floating_point_text_digits)?;
         let parser_depth_limit = validate_parser_depth_limit(options.parser_depth_limit)?;
 
         Ok(Self {
@@ -133,7 +129,6 @@ impl EstablishParams {
             busy_timeout: options.busy_timeout,
             log_settings: options.log_settings,
             statement_cache_capacity: options.statement_cache_capacity,
-            floating_point_text_digits,
             parser_depth_limit,
             double_quoted_strings: options.double_quoted_strings,
             trusted_schema: options.trusted_schema,
@@ -209,22 +204,6 @@ impl EstablishParams {
         )?;
         set_db_config_flag(&handle, ffi::DbConfigIntOp::Defensive, self.defensive)?;
 
-        if let Some(digits) = self.floating_point_text_digits {
-            let configured = unsafe {
-                ffi::db_config_int(
-                    handle.as_ptr(),
-                    ffi::DbConfigIntOp::FpDigits,
-                    i32::from(digits),
-                )
-            }
-            .map_err(Error::from)?;
-            if configured != i32::from(digits) {
-                return Err(Error::Protocol(format!(
-                    "SQLite reported floating point text digits {configured} after setting {digits}"
-                )));
-            }
-        }
-
         if let Some(limit) = self.parser_depth_limit {
             unsafe {
                 ffi::limit(
@@ -274,19 +253,6 @@ fn set_db_config_flag(handle: &ConnectionHandle, op: ffi::DbConfigIntOp, on: boo
         )));
     }
     Ok(())
-}
-
-/// Validate the configured floating-point text precision.
-fn validate_floating_point_text_digits(digits: Option<u8>) -> Result<Option<u8>> {
-    if let Some(digits) = digits
-        && !(4..=23).contains(&digits)
-    {
-        return Err(Error::Configuration(format!(
-            "floating_point_text_digits must be between 4 and 23, got {digits}"
-        )));
-    }
-
-    Ok(digits)
 }
 
 /// Validate the configured parser depth limit.

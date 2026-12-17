@@ -52,7 +52,7 @@ bstr = { version = "1.14", optional = true, default-features = false, features =
 hashlink = "0.12"
 indexmap = "2.14"
 flume = "0.12"
-libsqlite3-sys = { version = "0.40", default-features = false, features = [
+libsqlite3-sys = { version = "0.41", default-features = false, features = [
     "bundled",
     "pkg-config",
     "vcpkg",

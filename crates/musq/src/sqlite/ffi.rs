@@ -100,8 +100,6 @@ pub(in crate::sqlite) unsafe fn busy_timeout(
 /// `sqlite3_db_config` operations that take `(int, int*)`.
 #[derive(Clone, Copy)]
 pub(in crate::sqlite) enum DbConfigIntOp {
-    /// `SQLITE_DBCONFIG_FP_DIGITS`.
-    FpDigits,
     /// `SQLITE_DBCONFIG_DQS_DDL`.
     DqsDdl,
     /// `SQLITE_DBCONFIG_DQS_DML`.
@@ -116,7 +114,6 @@ impl DbConfigIntOp {
     /// Return the SQLite `SQLITE_DBCONFIG_*` constant for this operation.
     fn as_raw(self) -> c_int {
         let code = match self {
-            Self::FpDigits => ffi_sys::SQLITE_DBCONFIG_FP_DIGITS,
             Self::DqsDdl => ffi_sys::SQLITE_DBCONFIG_DQS_DDL,
             Self::DqsDml => ffi_sys::SQLITE_DBCONFIG_DQS_DML,
             Self::TrustedSchema => ffi_sys::SQLITE_DBCONFIG_TRUSTED_SCHEMA,

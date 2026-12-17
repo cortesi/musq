@@ -294,6 +294,32 @@ mod tests {
     }
 
     #[test]
+    fn bundled_sqlite_reports_the_source_of_an_aliased_column() {
+        let db = open_memory();
+        let mut stmt = ptr::null_mut();
+        // SAFETY: the test owns the connection and keeps the prepared statement
+        // alive while reading its first column's NUL-terminated origin name.
+        unsafe {
+            ffi::exec(db, c"CREATE TABLE t (source TEXT)".as_ptr()).unwrap();
+            ffi::prepare_v3(
+                db,
+                c"SELECT source AS alias FROM t".as_ptr(),
+                -1,
+                0,
+                &mut stmt,
+                ptr::null_mut(),
+            )
+            .unwrap();
+            let handle = StatementHandle::new(NonNull::new(stmt).unwrap());
+            let origin = libsqlite3_sys::sqlite3_column_origin_name(stmt, 0);
+            assert!(!origin.is_null());
+            assert_eq!(CStr::from_ptr(origin), c"source");
+            drop(handle);
+            ffi::close(db).unwrap();
+        }
+    }
+
+    #[test]
     fn drop_after_failed_step_does_not_panic() {
         let db = open_memory();
         let stmt = prepare_failing_insert(db);

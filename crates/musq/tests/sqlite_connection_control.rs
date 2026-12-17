@@ -4,9 +4,12 @@ mod support;
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::{fs, time::Duration};
 
-    use musq::{DbStatusKind, JournalMode, Musq, WalCheckpointMode, query, query_scalar};
+    use musq::{
+        AutoVacuum, DbStatusKind, FunctionFlags, JournalMode, LockingMode, Musq, Synchronous,
+        Value, WalCheckpointMode, query, query_scalar,
+    };
 
     use crate::support::{assert_configuration_contains, connection};
 
@@ -172,25 +175,123 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn floating_point_text_digits_controls_text_rendering() -> anyhow::Result<()> {
+    async fn real_values_round_trip_through_text() -> anyhow::Result<()> {
+        let conn = connection().await?;
+        for value in [
+            0.1_f64,
+            1.0 / 3.0,
+            1.0 + f64::EPSILON,
+            f64::MAX,
+            f64::MIN_POSITIVE,
+        ] {
+            let decoded: f64 = query_scalar("SELECT CAST(CAST(? AS TEXT) AS REAL)")
+                .bind(value)
+                .fetch_one(&conn)
+                .await?;
+            assert_eq!(decoded.to_bits(), value.to_bits());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn configured_pragmas_apply_on_open() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
         let pool = Musq::new()
-            .floating_point_text_digits(4)
-            .open_in_memory()
+            .create_if_missing(true)
+            .max_connections(1)
+            .busy_timeout(Duration::from_millis(73))
+            .locking_mode(LockingMode::Exclusive)
+            .journal_mode(JournalMode::Truncate)
+            .synchronous(Synchronous::Extra)
+            .auto_vacuum(AutoVacuum::Full)
+            .page_size(8192)
+            .foreign_keys(false)
+            .open(dir.path().join("pragmas.db"))
             .await?;
-
-        let rendered: String = query_scalar("SELECT CAST(1.0 / 3.0 AS TEXT)")
-            .fetch_one(&pool)
-            .await?;
-        assert_eq!(rendered, "0.3333");
-
-        let error = Musq::new()
-            .floating_point_text_digits(3)
-            .open_in_memory()
-            .await
-            .unwrap_err();
-        assert_configuration_contains(error, "between 4 and 23");
-
+        for (sql, expected) in [
+            ("PRAGMA busy_timeout", 73),
+            ("PRAGMA synchronous", 3),
+            ("PRAGMA auto_vacuum", 1),
+            ("PRAGMA page_size", 8192),
+            ("PRAGMA foreign_keys", 0),
+        ] {
+            assert_eq!(
+                query_scalar::<i64>(sql).fetch_one(&pool).await?,
+                expected,
+                "{sql}"
+            );
+        }
+        for (sql, expected) in [
+            ("PRAGMA locking_mode", "exclusive"),
+            ("PRAGMA journal_mode", "truncate"),
+        ] {
+            assert_eq!(
+                query_scalar::<String>(sql).fetch_one(&pool).await?,
+                expected,
+                "{sql}"
+            );
+        }
         pool.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn defensive_mode_ignores_schema_version_writes() -> anyhow::Result<()> {
+        for enabled in [false, true] {
+            let pool = Musq::new().defensive(enabled).open_in_memory().await?;
+            query("PRAGMA schema_version = 73").execute(&pool).await?;
+            let version: i64 = query_scalar("PRAGMA schema_version")
+                .fetch_one(&pool)
+                .await?;
+            assert_eq!(version, if enabled { 0 } else { 73 });
+            pool.close().await;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_trusted_schemas_can_call_non_innocuous_functions() -> anyhow::Result<()> {
+        for (enabled, options) in [
+            (false, Musq::new()),
+            (true, Musq::new().trusted_schema(true)),
+        ] {
+            let pool = options
+                .function(
+                    "marker",
+                    0,
+                    FunctionFlags {
+                        direct_only: false,
+                        ..FunctionFlags::default()
+                    },
+                    |_| {
+                        Ok(Value::Integer {
+                            value: 7,
+                            type_info: None,
+                        })
+                    },
+                )
+                .open_in_memory()
+                .await?;
+            query("CREATE VIEW v AS SELECT marker() AS value")
+                .execute(&pool)
+                .await?;
+            let value = query_scalar::<i64>("SELECT value FROM v")
+                .fetch_one(&pool)
+                .await;
+            if enabled {
+                assert_eq!(value?, 7);
+            } else {
+                assert!(
+                    value
+                        .unwrap_err()
+                        .as_sqlite()
+                        .unwrap()
+                        .message
+                        .contains("marker")
+                );
+            }
+            pool.close().await;
+        }
         Ok(())
     }
 
@@ -223,17 +324,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn double_quoted_strings_are_disabled_by_default() -> anyhow::Result<()> {
-        let pool = Musq::new().open_in_memory().await?;
-        let error = query(r#"SELECT "no_such_column""#)
-            .execute(&pool)
-            .await
-            .unwrap_err();
-        assert!(
-            error.as_sqlite().is_some(),
-            "expected SQLite error for unknown double-quoted identifier, got {error:?}"
-        );
-        pool.close().await;
+    async fn double_quoted_strings_require_opt_in_for_ddl_and_dml() -> anyhow::Result<()> {
+        for (enabled, options) in [
+            (false, Musq::new()),
+            (true, Musq::new().double_quoted_strings(true)),
+        ] {
+            let pool = options.open_in_memory().await?;
+            for sql in [
+                r#"SELECT "no_such_column""#,
+                r#"CREATE TABLE t (name TEXT CHECK (name != "no_such_column"))"#,
+            ] {
+                let result = query(sql).execute(&pool).await;
+                if enabled {
+                    result?;
+                } else {
+                    assert!(result.unwrap_err().as_sqlite().is_some(), "{sql}");
+                }
+            }
+            pool.close().await;
+        }
         Ok(())
     }
 
