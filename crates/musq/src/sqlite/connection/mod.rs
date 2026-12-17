@@ -505,17 +505,7 @@ impl Connection {
         Self: Sized,
         E: From<Error>,
     {
-        let mut transaction = self.begin().await?;
-        match callback(&mut transaction).await {
-            Ok(ret) => {
-                transaction.commit().await?;
-                Ok(ret)
-            }
-            Err(err) => {
-                transaction.rollback().await?;
-                Err(err)
-            }
-        }
+        self.begin().await?.run(callback).await
     }
 
     /// Establish a new database connection with the provided options.

@@ -127,17 +127,7 @@ impl Pool {
         F: AsyncFnOnce(&mut Transaction<PoolConnection>) -> result::Result<R, E>,
         E: From<Error>,
     {
-        let mut tx = self.begin().await?;
-        match callback(&mut tx).await {
-            Ok(ret) => {
-                tx.commit().await?;
-                Ok(ret)
-            }
-            Err(err) => {
-                tx.rollback().await?;
-                Err(err)
-            }
-        }
+        self.begin().await?.run(callback).await
     }
 
     /// Return runtime identity and compile options from a pooled connection.

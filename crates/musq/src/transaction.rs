@@ -1,10 +1,11 @@
 use std::{
     fmt::{self, Debug, Formatter},
     ops::{Deref, DerefMut},
+    result,
     sync::atomic::Ordering,
 };
 
-use crate::{Connection, PoolConnection, Result};
+use crate::{Connection, Error, PoolConnection, Result};
 
 /// How SQLite starts a top-level transaction.
 ///
@@ -108,6 +109,25 @@ where
         self.connection.deref().worker.rollback().await?;
         self.open = false;
         Ok(())
+    }
+
+    /// Run `callback` in this transaction. Commit if it returns `Ok`, and roll
+    /// back if it returns `Err`.
+    pub(crate) async fn run<F, R, E>(mut self, callback: F) -> result::Result<R, E>
+    where
+        F: AsyncFnOnce(&mut Self) -> result::Result<R, E>,
+        E: From<Error>,
+    {
+        match callback(&mut self).await {
+            Ok(ret) => {
+                self.commit().await?;
+                Ok(ret)
+            }
+            Err(err) => {
+                self.rollback().await?;
+                Err(err)
+            }
+        }
     }
 }
 
