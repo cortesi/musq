@@ -874,7 +874,6 @@ impl Connection {
     ///
     /// The returned future **must** be awaited to ensure the connection is
     /// fully closed.
-    #[must_use = "futures returned by `Connection::close` must be awaited"]
     pub async fn close(self) -> crate::Result<()>;
 
     /// Establish a new database connection with the provided options.
@@ -2230,7 +2229,6 @@ impl Pool {
     ///
     /// The returned future **must** be awaited to ensure the pool is fully
     /// closed.
-    #[must_use = "futures returned by `Pool::close` must be awaited"]
     pub async fn close(&self);
 
     /// Get a future that resolves when [`Pool::close()`] is called.
@@ -2368,7 +2366,6 @@ impl PoolConnection {
     ///
     /// The returned future **must** be awaited to ensure the connection is
     /// fully closed.
-    #[must_use = "futures returned by `PoolConnection::close` must be awaited"]
     pub async fn close(self) -> crate::Result<()>;
 }
 

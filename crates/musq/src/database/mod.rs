@@ -246,7 +246,7 @@ impl Database {
         options: DatabaseOptions,
     ) -> Result<Self> {
         if let Err(err) = init_writable_database(&pool, &canonical, &options).await {
-            let () = pool.close().await;
+            pool.close().await;
             return Err(err);
         }
 
@@ -296,7 +296,7 @@ impl Database {
         let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
 
         if let Err(err) = verify_header(&pool, &canonical, &options).await {
-            let () = pool.close().await;
+            pool.close().await;
             return Err(err);
         }
 
@@ -550,7 +550,7 @@ impl Database {
         let journal_res: Result<String> = query_scalar("PRAGMA journal_mode = DELETE")
             .fetch_one(&archive_pool)
             .await;
-        let () = archive_pool.close().await;
+        archive_pool.close().await;
         let journal_mode = journal_res?;
         if !journal_mode.eq_ignore_ascii_case("delete") {
             return Err(Error::ArchiveVerification(format!(
@@ -567,7 +567,7 @@ impl Database {
             .open(dest)
             .await?;
         let check_res = ro_pool.quick_check().await;
-        let () = ro_pool.close().await;
+        ro_pool.close().await;
         let report = check_res?;
         if !report.is_ok() {
             return Err(Error::ArchiveVerification(format!(
@@ -586,7 +586,7 @@ impl Database {
             Some(writer) => writer.close().await,
             None => Ok(()),
         };
-        let () = self.0.pool.close().await;
+        self.0.pool.close().await;
         writer_res
     }
 }
@@ -684,7 +684,7 @@ async fn bootstrap_new_wal_file(path: &Path, busy_timeout: Duration) -> Result<(
         .open(path)
         .await?;
     let wal_res = query("PRAGMA journal_mode = WAL").execute(&bootstrap).await;
-    let () = bootstrap.close().await;
+    bootstrap.close().await;
     wal_res?;
     Ok(())
 }
@@ -867,7 +867,7 @@ async fn probe_existing_sqlite(path: &Path, options: &DatabaseOptions) -> Result
         verify_header(&probe, path, options).await
     }
     .await;
-    let () = probe.close().await;
+    probe.close().await;
     check
 }
 
@@ -888,7 +888,7 @@ pub async fn probe_existing_with_module<M: Module>(
         verify_header(&probe, path, options).await
     }
     .await;
-    let () = probe.close().await;
+    probe.close().await;
     check
 }
 

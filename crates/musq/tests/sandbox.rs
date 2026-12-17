@@ -1693,7 +1693,7 @@ mod tests {
         }
 
         drop(plain);
-        let () = pool.close().await;
+        pool.close().await;
         db.close().await?;
         Ok(())
     }

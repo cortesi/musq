@@ -49,6 +49,6 @@ async fn main() -> musq::Result<()> {
         .await?;
 
     println!("int8 type: {int8_type}, bit type: {bit_type}");
-    let _ = pool.close().await;
+    pool.close().await;
     Ok(())
 }

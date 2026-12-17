@@ -132,7 +132,7 @@ mod tests {
         let close_event = begin_pool.close_event();
         let closer = begin_pool.clone();
         tokio::spawn(async move {
-            let _ = closer.close().await;
+            closer.close().await;
         });
         timeout(Duration::from_secs(1), close_event)
             .await
@@ -350,7 +350,7 @@ mod tests {
             assert!(checkpoint.checkpointed_frames.is_some(), "mode {mode:?}");
         }
 
-        let _ = pool.close().await;
+        pool.close().await;
         Ok(())
     }
 
@@ -404,7 +404,7 @@ mod tests {
         let expected: i64 = query_scalar("SELECT 21 + 21").fetch_one(&pool).await?;
         assert_eq!(expected, 42);
 
-        let _ = pool.close().await;
+        pool.close().await;
         Ok(())
     }
 
@@ -419,7 +419,7 @@ mod tests {
         query("INSERT INTO r (id) VALUES (1)")
             .execute(&pool)
             .await?;
-        let _ = pool.close().await;
+        pool.close().await;
 
         let read_only = Musq::new().read_only(true).open(&path).await?;
         let count: i64 = query_scalar("SELECT COUNT(*) FROM r")
@@ -432,7 +432,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        let _ = read_only.close().await;
+        read_only.close().await;
 
         let immutable = Musq::new()
             .read_only(true)
@@ -443,14 +443,14 @@ mod tests {
             .fetch_one(&immutable)
             .await?;
         assert_eq!(count, 1);
-        let _ = immutable.close().await;
+        immutable.close().await;
 
         #[cfg(unix)]
         {
             let vfs = Musq::new().vfs("unix").open_in_memory().await?;
             let one: i64 = query_scalar("SELECT 1").fetch_one(&vfs).await?;
             assert_eq!(one, 1);
-            let _ = vfs.close().await;
+            vfs.close().await;
         }
         Ok(())
     }

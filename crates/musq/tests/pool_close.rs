@@ -42,7 +42,7 @@ mod tests {
 
         let pool_for_close = pool.clone();
         let closer = tokio::spawn(async move {
-            let _ = pool_for_close.close().await;
+            pool_for_close.close().await;
         });
 
         timeout(Duration::from_secs(1), pool.close_event())
@@ -71,7 +71,7 @@ mod tests {
 
         let pool_for_close = pool.clone();
         let closer = tokio::spawn(async move {
-            let _ = pool_for_close.close().await;
+            pool_for_close.close().await;
         });
 
         assert_eq!(
@@ -128,7 +128,7 @@ mod tests {
 
         let pool_for_close = pool.clone();
         let closer = tokio::spawn(async move {
-            let _ = pool_for_close.close().await;
+            pool_for_close.close().await;
         });
 
         assert_eq!(
@@ -173,7 +173,7 @@ mod tests {
             let pool = Musq::new().max_connections(2).open_in_memory().await?;
             let closer_pool = pool.clone();
             let closer = tokio::spawn(async move {
-                let _ = closer_pool.close().await;
+                closer_pool.close().await;
             });
 
             timeout(Duration::from_secs(1), pool.close_event())

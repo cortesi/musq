@@ -34,8 +34,8 @@ mod tests {
 
         assert_eq!(source_count, 3);
         assert_eq!(copy_count, 2);
-        let _ = pool.close().await;
-        let _ = copy.close().await;
+        pool.close().await;
+        copy.close().await;
         Ok(())
     }
 
@@ -53,8 +53,8 @@ mod tests {
             .fetch_one(&copy)
             .await?;
         assert_eq!(name, "one");
-        let _ = pool.close().await;
-        let _ = copy.close().await;
+        pool.close().await;
+        copy.close().await;
         Ok(())
     }
 
@@ -71,12 +71,12 @@ mod tests {
         query("CREATE TABLE existing(id INTEGER PRIMARY KEY)")
             .execute(&existing)
             .await?;
-        let _ = existing.close().await;
+        existing.close().await;
 
         let error = pool.vacuum_into(&destination).await.unwrap_err();
         assert_sqlite_message(error, "output file already exists");
 
-        let _ = pool.close().await;
+        pool.close().await;
         Ok(())
     }
 
@@ -90,7 +90,7 @@ mod tests {
         let error = pool.vacuum_into(&destination).await.unwrap_err();
         assert_sqlite_message(error, "unable to open database");
 
-        let _ = pool.close().await;
+        pool.close().await;
         Ok(())
     }
 
@@ -101,7 +101,7 @@ mod tests {
         let error = pool.vacuum_into(Path::new("copy\0.db")).await.unwrap_err();
         assert_invalid_path(error, "must not contain nul bytes");
 
-        let _ = pool.close().await;
+        pool.close().await;
         Ok(())
     }
 
@@ -114,7 +114,7 @@ mod tests {
         let error = pool.vacuum_into(destination).await.unwrap_err();
         assert_invalid_path(error, "must be valid UTF-8");
 
-        let _ = pool.close().await;
+        pool.close().await;
         Ok(())
     }
 

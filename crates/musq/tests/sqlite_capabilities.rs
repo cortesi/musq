@@ -30,7 +30,7 @@ mod tests {
             );
         }
 
-        let _ = pool.close().await;
+        pool.close().await;
         Ok(())
     }
 }

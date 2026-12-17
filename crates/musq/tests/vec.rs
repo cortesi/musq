@@ -32,7 +32,7 @@ mod tests {
 
         let pool = Musq::new().open_in_memory().await?;
         assert_vec_version(&pool).await?;
-        let _ = pool.close().await;
+        pool.close().await;
         Ok(())
     }
 

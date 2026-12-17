@@ -2441,7 +2441,7 @@ mod tests {
             assert!(seen.is_empty(), "{mode:?}");
 
             drop((reader, writer));
-            let () = pool.close().await;
+            pool.close().await;
         }
         Ok(())
     }

@@ -525,7 +525,7 @@ mod tests {
         query("CREATE TABLE plain (id INTEGER PRIMARY KEY)")
             .execute(&pool)
             .await?;
-        let () = pool.close().await;
+        pool.close().await;
 
         let ro = Database::open_read_only(&legacy_path, false).await?;
         assert!(ro.mounted_modules().await?.is_empty());
@@ -664,7 +664,7 @@ mod tests {
         let record = mount.await??;
         assert_eq!(record.installed_at, "2026-01-01T00:00:00Z");
         assert_eq!(record.meta_json, r#"{"by":"other"}"#);
-        let () = other.close().await;
+        other.close().await;
         db.close().await?;
         Ok(())
     }

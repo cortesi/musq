@@ -423,7 +423,7 @@ mod tests {
             .await?;
         assert_eq!(result, 42);
         drop(conn);
-        let () = pool.close().await;
+        pool.close().await;
         Ok(())
     }
 
@@ -822,7 +822,7 @@ mod tests {
         .fetch_one(db.pool())
         .await?;
         assert_eq!(has_modules, 1);
-        let () = raw_pool.close().await;
+        raw_pool.close().await;
 
         // A strict header mismatch must still return `IncompatibleFormat`.
         let mismatched = Database::open(

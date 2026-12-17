@@ -94,7 +94,6 @@ impl PoolConnection {
     ///
     /// The returned future **must** be awaited to ensure the connection is
     /// fully closed.
-    #[must_use = "futures returned by `PoolConnection::close` must be awaited"]
     pub async fn close(mut self) -> Result<()> {
         let conn = self.conn.take().expect(EXPECT_MSG);
         let floating = Floating::new(conn, DecrementSizeGuard::new_permit(Arc::clone(&self.pool)));

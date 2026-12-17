@@ -149,7 +149,6 @@ impl Connection {
     ///
     /// The returned future **must** be awaited to ensure the connection is
     /// fully closed.
-    #[must_use = "futures returned by `Connection::close` must be awaited"]
     pub async fn close(self) -> Result<()> {
         if self.optimize_on_close {
             self.execute(crate::query("PRAGMA optimize;")).await?;

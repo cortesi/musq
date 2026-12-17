@@ -25,7 +25,7 @@ mod tests {
         assert_eq!(conn_info.compile_options, pool_info.compile_options);
         drop(conn);
 
-        let _ = pool.close().await;
+        pool.close().await;
         Ok(())
     }
 
@@ -167,7 +167,7 @@ mod tests {
         assert!(checkpointed_frames >= 0);
         assert!(log_frames >= checkpointed_frames);
 
-        let _ = pool.close().await;
+        pool.close().await;
         Ok(())
     }
 
@@ -190,7 +190,7 @@ mod tests {
             .unwrap_err();
         assert_configuration_contains(error, "between 4 and 23");
 
-        let _ = pool.close().await;
+        pool.close().await;
         Ok(())
     }
 
@@ -233,7 +233,7 @@ mod tests {
             error.as_sqlite().is_some(),
             "expected SQLite error for unknown double-quoted identifier, got {error:?}"
         );
-        let _ = pool.close().await;
+        pool.close().await;
         Ok(())
     }
 
@@ -251,7 +251,7 @@ mod tests {
         query("INSERT INTO items (value) VALUES ('ok')")
             .execute(&writable)
             .await?;
-        let _ = writable.close().await;
+        writable.close().await;
 
         let immutable = Musq::new()
             .read_only(true)
@@ -262,7 +262,7 @@ mod tests {
             .fetch_one(&immutable)
             .await?;
         assert_eq!(value, "ok");
-        let _ = immutable.close().await;
+        immutable.close().await;
         Ok(())
     }
 

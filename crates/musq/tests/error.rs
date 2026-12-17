@@ -176,7 +176,7 @@ mod tests {
             error.to_string(),
             r#"SQLITE_ERROR at byte 9: near "FORM": syntax error"#
         );
-        let _ = pool.close().await;
+        pool.close().await;
         Ok(())
     }
 }
