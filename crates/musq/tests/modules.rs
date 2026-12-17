@@ -1510,7 +1510,7 @@ mod tests {
                 &SandboxQueryOptions::new(),
             )
             .await?;
-        assert_eq!(result.rows.len(), 1);
+        assert_eq!(result.rows[0][0].int64()?, 0);
 
         db.close().await?;
         Ok(())
