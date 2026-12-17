@@ -161,7 +161,7 @@ async fn transactions() -> musq::Result<()> {
     let name = "Alice";
 
     // snips-start: transaction
-    let mut tx = pool.begin().await?;
+    let tx = pool.begin().await?;
     sql!("INSERT INTO users (id, name) VALUES ({id}, {name})")?
         .execute(&tx)
         .await?;
@@ -229,8 +229,8 @@ fn derives() {
     }
     // snips-end
 
-    // snips-start: json
     #[cfg(feature = "json")]
+    // snips-start: json
     #[derive(musq::Json, serde::Serialize, serde::Deserialize, Debug, PartialEq)]
     struct Metadata {
         tags: Vec<String>,

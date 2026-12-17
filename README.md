@@ -194,11 +194,7 @@ builder.build().execute(&pool).await?;
 
 <!-- snips: crates/musq/examples/readme_snippets.rs#values-null -->
 ```rust
-async fn add_user(
-    pool: &musq::Pool,
-    name: &str,
-    phone: Option<String>,
-) -> musq::Result<()> {
+async fn add_user(pool: &musq::Pool, name: &str, phone: Option<String>) -> musq::Result<()> {
     let user_data = values! {
         "name": name,
         "phone": phone,      // Option: None encodes as NULL
@@ -252,7 +248,7 @@ deadline through `sqlite3_progress_handler`.
 
 <!-- snips: crates/musq/examples/readme_snippets.rs#transaction -->
 ```rust
-let mut tx = pool.begin().await?;
+let tx = pool.begin().await?;
 sql!("INSERT INTO users (id, name) VALUES ({id}, {name})")?
     .execute(&tx)
     .await?;
@@ -371,7 +367,6 @@ derive needs the `json` feature:
 
 <!-- snips: crates/musq/examples/readme_snippets.rs#json -->
 ```rust
-#[cfg(feature = "json")]
 #[derive(musq::Json, serde::Serialize, serde::Deserialize, Debug, PartialEq)]
 struct Metadata {
     tags: Vec<String>,
