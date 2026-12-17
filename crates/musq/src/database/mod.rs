@@ -28,7 +28,8 @@ pub use self::{
 };
 use crate::{
     AutoVacuum, Connection, Error, JournalMode, Musq, Pool, Result, Synchronous, Transaction,
-    TransactionBehavior, query, query_scalar,
+    TransactionBehavior,
+    query::{QueryExecutor, query, query_scalar},
 };
 
 /// Composable schema modules and `_musq_modules` registry.
@@ -313,7 +314,7 @@ impl Database {
         let pool = musq.open(path).await?;
         let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
 
-        if let Err(err) = verify_read_only_header(&pool, &canonical, &options).await {
+        if let Err(err) = verify_header(&pool, &canonical, &options).await {
             let () = pool.close().await;
             return Err(err);
         }
@@ -719,16 +720,7 @@ async fn writable_database_ready(pool: &Pool, path: &Path, options: &DatabaseOpt
         if !module::modules_table_exists(&*tx).await? {
             return Ok(false);
         }
-        if options.stamp_header_if_fresh
-            || (options.application_id.is_none() && options.user_version.is_none())
-        {
-            return Ok(true);
-        }
-        let app_id: i32 = query_scalar("PRAGMA application_id")
-            .fetch_one(&*tx)
-            .await?;
-        let user_ver: i32 = query_scalar("PRAGMA user_version").fetch_one(&*tx).await?;
-        Ok::<bool, Error>(check_header_match(path, app_id, user_ver, options).is_ok())
+        Ok::<bool, Error>(verify_header(&*tx, path, options).await.is_ok())
     }
     .await;
     tx.rollback().await.ok();
@@ -777,9 +769,10 @@ async fn init_writable_database(pool: &Pool, path: &Path, options: &DatabaseOpti
     Ok(())
 }
 
-/// Verify configured host header fields on a read-only connection.
-async fn verify_read_only_header(
-    pool: &Pool,
+/// Verify configured host header fields through `executor`. Nothing is read
+/// when `options` stamps a fresh header or expects no header value.
+async fn verify_header(
+    executor: impl QueryExecutor + Copy,
     path: &Path,
     options: &DatabaseOptions,
 ) -> Result<()> {
@@ -789,9 +782,11 @@ async fn verify_read_only_header(
         return Ok(());
     }
     let app_id: i32 = query_scalar("PRAGMA application_id")
-        .fetch_one(pool)
+        .fetch_one(executor)
         .await?;
-    let user_ver: i32 = query_scalar("PRAGMA user_version").fetch_one(pool).await?;
+    let user_ver: i32 = query_scalar("PRAGMA user_version")
+        .fetch_one(executor)
+        .await?;
     check_header_match(path, app_id, user_ver, options)
 }
 
@@ -876,7 +871,7 @@ async fn probe_existing_sqlite(path: &Path, options: &DatabaseOptions) -> Result
         let _: i64 = query_scalar("SELECT COUNT(*) FROM sqlite_schema")
             .fetch_one(&probe)
             .await?;
-        verify_read_only_header(&probe, path, options).await
+        verify_header(&probe, path, options).await
     }
     .await;
     let () = probe.close().await;
@@ -903,7 +898,7 @@ pub async fn probe_existing_with_module<M: Module>(
         .await?;
     let check = async {
         module::verify_module_from_pool::<M>(&probe).await?;
-        verify_read_only_header(&probe, path, options).await
+        verify_header(&probe, path, options).await
     }
     .await;
     let () = probe.close().await;
