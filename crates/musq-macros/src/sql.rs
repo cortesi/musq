@@ -124,7 +124,7 @@ impl Parse for UpsertArgs {
 
             while !input.is_empty() {
                 let ident = Ident::parse_any(input)?;
-                exclude.push(ident.to_string().trim_start_matches("r#").to_owned());
+                exclude.push(ident.unraw().to_string());
 
                 if input.peek(Token![,]) {
                     input.parse::<Token![,]>()?;
@@ -262,8 +262,7 @@ fn build_sql(
         match arg {
             SqlArg::Positional(e) => positional.push(e),
             SqlArg::Named(id, e) => {
-                let raw = id.to_string();
-                let name = raw.trim_start_matches("r#").to_owned();
+                let name = id.unraw().to_string();
                 if named.insert(name.clone(), Some(e)).is_some() {
                     return Err(syn::Error::new_spanned(
                         &id,
@@ -286,8 +285,7 @@ fn build_sql(
                 sql_parts.push(quote! { _builder.push_bind(&(#expr))?; });
             }
             Segment::Named(ident) => {
-                let name = ident.to_string();
-                let name = name.trim_start_matches("r#");
+                let name = &ident.unraw().to_string();
                 let name_lit = syn::LitStr::new(name, span);
                 if let Some(expr) = named.get_mut(name).and_then(Option::take) {
                     bound_named.insert(name.to_owned());

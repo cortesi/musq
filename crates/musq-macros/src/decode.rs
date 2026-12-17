@@ -138,7 +138,7 @@ fn expand_enum(
 
     let value_arms = variants.iter().map(|v| -> Arm {
         let id = &v.ident;
-        let name = core::variant_name(container, v);
+        let name = container.rename_all.resolve(v.rename.as_deref(), &v.ident);
         parse_quote!(#name => ::std::result::Result::Ok(#ident :: #id),)
     });
 

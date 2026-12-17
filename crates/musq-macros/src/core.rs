@@ -3,7 +3,10 @@ use heck::{ToKebabCase, ToLowerCamelCase, ToShoutySnakeCase, ToSnakeCase, ToUppe
 use proc_macro_crate::{FoundCrate, crate_name};
 use proc_macro2::{Span, TokenStream};
 use quote::format_ident;
-use syn::{DeriveInput, GenericParam, Generics, Lifetime, LifetimeParam, Path, Type, parse_quote};
+use syn::{
+    DeriveInput, GenericParam, Generics, Ident, Lifetime, LifetimeParam, Path, Type, ext::IdentExt,
+    parse_quote,
+};
 
 /// Create a `syn::Error` from a spanned token.
 macro_rules! span_err {
@@ -112,6 +115,12 @@ impl RenameAll {
     /// Return the verbatim variant, the default for row containers.
     pub(crate) fn verbatim() -> Self {
         Self::Verbatim
+    }
+
+    /// Return the explicit `rename`, or apply this rule to `ident` without
+    /// its raw prefix.
+    pub(crate) fn resolve(self, rename: Option<&str>, ident: &Ident) -> String {
+        rename.map_or_else(|| self.rename(&ident.unraw().to_string()), str::to_owned)
     }
 
     /// Apply the case conversion rule to the provided string.
@@ -289,16 +298,6 @@ pub struct TypeVariant {
 
     /// Optional explicit rename.
     pub rename: Option<String>,
-}
-
-/// Returns the canonical name of an enum variant after applying any
-/// `rename` attribute or container level `rename_all` rule.
-pub fn variant_name(container: &TypeContainer, variant: &TypeVariant) -> String {
-    variant.rename.clone().unwrap_or_else(|| {
-        container
-            .rename_all
-            .rename(variant.ident.to_string().trim_start_matches("r#"))
-    })
 }
 
 /// Parsed attributes for the field of a newtype struct.

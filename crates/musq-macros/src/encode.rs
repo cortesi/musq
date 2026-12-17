@@ -36,7 +36,7 @@ fn expand_enum(
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
     let value_arms = variants.iter().map(|v| {
         let id = &v.ident;
-        let name = core::variant_name(container, v);
+        let name = container.rename_all.resolve(v.rename.as_deref(), &v.ident);
         quote!(#ident :: #id => #name,)
     });
 

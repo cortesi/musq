@@ -7,15 +7,8 @@ use super::core;
 
 /// Return the database column name for a named row field.
 fn column_name(container: &core::RowContainer, field: &core::RowField) -> String {
-    match &field.rename {
-        Some(name) => name.clone(),
-        None => {
-            let id = field.ident.as_ref().expect("named field");
-            container
-                .rename_all
-                .rename(id.to_string().trim_start_matches("r#"))
-        }
-    }
+    let id = field.ident.as_ref().expect("named field");
+    container.rename_all.resolve(field.rename.as_deref(), id)
 }
 
 /// Expand a `FromRow` derive into the corresponding implementation.
