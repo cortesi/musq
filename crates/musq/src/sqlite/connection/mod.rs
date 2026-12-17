@@ -466,7 +466,7 @@ impl Connection {
 
     /// Return this connection's configured parser stack depth limit.
     pub async fn parser_depth_limit(&self) -> Result<u32> {
-        self.worker.parser_depth_limit().await
+        self.worker.limit(SqliteLimit::ParserDepth).await
     }
 
     /// Return a per-connection SQLite runtime limit via `sqlite3_limit`.

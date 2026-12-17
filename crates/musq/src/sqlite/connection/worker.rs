@@ -347,11 +347,6 @@ enum Command {
         /// Response channel.
         tx: oneshot::Sender<Result<WalCheckpoint>>,
     },
-    /// Return the parser stack depth limit.
-    ParserDepthLimit {
-        /// Response channel.
-        tx: oneshot::Sender<Result<u32>>,
-    },
     /// Read a per-connection SQLite runtime limit.
     GetLimit {
         /// Limit category.
@@ -545,9 +540,6 @@ impl WorkerSession {
                 let _timeout = arm_timeout(self.timeout.as_deref());
                 tx.send(wal_checkpoint(&self.conn, schema.as_ref(), mode))
                     .ok();
-            }
-            Command::ParserDepthLimit { tx } => {
-                tx.send(parser_depth_limit(&self.conn)).ok();
             }
             Command::GetLimit { kind, tx } => {
                 tx.send(get_limit(&self.conn, kind)).ok();
@@ -1108,12 +1100,6 @@ impl ConnectionWorker {
             .await?
     }
 
-    /// Return the parser stack depth limit from the worker thread.
-    pub(crate) async fn parser_depth_limit(&self) -> Result<u32> {
-        self.oneshot_cmd(|tx| Command::ParserDepthLimit { tx })
-            .await?
-    }
-
     /// Return a per-connection SQLite runtime limit from the worker thread.
     pub(crate) async fn limit(&self, kind: SqliteLimit) -> Result<u32> {
         self.oneshot_cmd(|tx| Command::GetLimit { kind, tx })
@@ -1298,11 +1284,6 @@ fn wal_checkpoint(
         log_frames: frames_to_option(log_frames),
         checkpointed_frames: frames_to_option(checkpointed_frames),
     })
-}
-
-/// Return the parser stack depth limit for the active connection.
-fn parser_depth_limit(conn: &ConnectionState) -> Result<u32> {
-    get_limit(conn, SqliteLimit::ParserDepth)
 }
 
 /// Return a per-connection SQLite runtime limit.
