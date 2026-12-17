@@ -1114,16 +1114,13 @@ struct SandboxSchemaNames {
 
 /// Run pre-authorizer hooks, create `TEMP` views, reject colliding `main`
 /// objects, and enable `PRAGMA query_only = ON`.
-async fn install_surface_views(
-    conn: &mut Connection,
-    surface: &QuerySurface,
-    sql_hint: &str,
-) -> Result<SandboxSchemaNames> {
-    run_prepare_hooks(conn, surface, sql_hint, None).await?;
+async fn install_surface_views(conn: &mut Connection, surface: &QuerySurface) -> Result<()> {
+    run_prepare_hooks(conn, surface, "", None).await?;
     create_temp_views(conn, surface).await?;
-    let schema = read_surface_names(conn, surface).await?;
+    // The read refuses colliding `main` objects. Introspection needs no names.
+    read_surface_names(conn, surface).await?;
     query("PRAGMA query_only = ON").execute(&*conn).await?;
-    Ok(schema)
+    Ok(())
 }
 
 /// Run the pre-authorizer hooks of the surface.
@@ -1217,7 +1214,7 @@ async fn introspect_allowed_tables(
     conn: &mut Connection,
     surface: &QuerySurface,
 ) -> Result<Vec<SandboxTableInfo>> {
-    let _schema = install_surface_views(conn, surface, "").await?;
+    install_surface_views(conn, surface).await?;
     let mut tables = Vec::with_capacity(surface.allowed_views.len());
     for view_name in &surface.allowed_views {
         if let Some(schema) = introspect_view_schema(conn, surface, view_name).await? {
@@ -1237,7 +1234,7 @@ async fn introspect_allowed_schema(
     surface: &QuerySurface,
     allowed_name: &str,
 ) -> Result<SandboxTableSchema> {
-    let _schema = install_surface_views(conn, surface, "").await?;
+    install_surface_views(conn, surface).await?;
     introspect_view_schema(conn, surface, allowed_name)
         .await?
         .ok_or_else(|| {
