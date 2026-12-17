@@ -298,7 +298,7 @@ async fn perform_operations(
     num_records: u64,
     concurrency: usize,
     blob_size: usize,
-) -> Result<TimingData> {
+) -> TimingData {
     let start = Instant::now();
     let timing_data = Arc::new(Mutex::new(TimingData::new(
         num_records,
@@ -339,7 +339,9 @@ async fn perform_operations(
     let duration = start.elapsed();
     println!("Performed {num_records} write/read operations in {duration:?}");
 
-    Ok(Arc::try_unwrap(timing_data).unwrap().into_inner())
+    Arc::try_unwrap(timing_data)
+        .expect("each operation released its timing handle")
+        .into_inner()
 }
 
 #[tokio::main]
@@ -355,7 +357,7 @@ async fn main() -> Result<()> {
         args.journal_mode, args.synchronous, args.max_connections
     );
 
-    let temp_dir = TempDir::new().expect("Failed to create temp directory");
+    let temp_dir = TempDir::new()?;
     let database_path = args.database.as_ref().map_or_else(
         || temp_dir.path().join("temp_database.db"),
         |path| path.to_owned(),
@@ -368,7 +370,7 @@ async fn main() -> Result<()> {
 
     println!("Starting operations...");
     let timing_data =
-        perform_operations(&pool, args.records, args.concurrency, args.blob_size).await?;
+        perform_operations(&pool, args.records, args.concurrency, args.blob_size).await;
 
     // Sanity check. On a reused database, expect the pre-existing rows plus
     // this run's inserts.
@@ -392,5 +394,6 @@ async fn main() -> Result<()> {
     println!("\nFinal timing data:");
     timing_data.process(args.bins);
 
+    pool.close().await;
     Ok(())
 }
