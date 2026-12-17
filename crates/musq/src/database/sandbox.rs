@@ -2003,11 +2003,7 @@ fn format_timeout_seconds(timeout: Duration) -> String {
     if nanos == 0 {
         return format!("{secs}s");
     }
-    let frac = if nanos.is_multiple_of(1_000_000) {
-        format!("{:03}", timeout.subsec_millis())
-    } else {
-        format!("{nanos:09}")
-    };
+    let frac = format!("{nanos:09}");
     format!("{secs}.{}s", frac.trim_end_matches('0'))
 }
 
@@ -2215,15 +2211,28 @@ mod tests {
     use super::{
         AuthorizerPolicy, CteDef, DEFAULT_SANDBOX_TIMEOUT, Pass, QueryDeadline, QuerySurface,
         ReadOnlySandbox, SandboxQueryOptions, SandboxQueryResult, ViewShape, check_names,
-        check_stub_shapes, execute_on_sandbox_conn, extract_cte_defs, introspect_allowed_tables,
-        open_query_surface, query_in_two_passes, replace_views_with_stubs, restore_views,
-        split_named_views, stubs_can_resolve, temp_view_texts, try_names_pass,
-        validate_single_statement, view_shapes,
+        check_stub_shapes, execute_on_sandbox_conn, extract_cte_defs, format_timeout_seconds,
+        introspect_allowed_tables, open_query_surface, query_in_two_passes,
+        replace_views_with_stubs, restore_views, split_named_views, stubs_can_resolve,
+        temp_view_texts, try_names_pass, validate_single_statement, view_shapes,
     };
     use crate::{
         ActionCode, AuthResult, Connection, Error, FunctionFlags, JournalMode, Musq, SandboxError,
         SqliteError, Value, error::PrimaryErrCode, query,
     };
+
+    #[test]
+    fn a_timeout_formats_as_seconds_without_trailing_zeros() {
+        for (timeout, text) in [
+            (Duration::from_secs(5), "5s"),
+            (Duration::from_millis(25), "0.025s"),
+            (Duration::from_millis(1_500), "1.5s"),
+            (Duration::from_micros(250), "0.00025s"),
+            (Duration::from_nanos(1), "0.000000001s"),
+        ] {
+            assert_eq!(format_timeout_seconds(timeout), text);
+        }
+    }
 
     #[test]
     fn single_statement_validator_accepts_one_and_rejects_multi() {
