@@ -15,22 +15,17 @@ fn column_name(container: &core::RowContainer, field: &core::RowField) -> String
 pub fn expand_derive_from_row(input: &DeriveInput) -> syn::Result<TokenStream> {
     let container = core::RowContainer::from_derive_input(input)?;
     core::check_row_attrs(&container)?;
-    Ok(match &container.data {
-        ast::Data::Struct(fields) => {
-            // We know it's either a named struct or a tuple struct from darling
-            // restrictions.
-            let unnamed = fields.iter().filter(|f| f.ident.is_none()).count();
-            let named = fields.iter().filter(|f| f.ident.is_some()).count();
-            if unnamed > 0 {
-                expand_tuple_struct(&container, fields)?
-            } else if named > 0 {
-                expand_struct(&container, fields)?
-            } else {
-                return Err(syn::Error::new_spanned(input, "type not supported"));
-            }
-        }
-        _ => return Err(syn::Error::new_spanned(input, "type not supported")),
-    })
+    // darling admits only named and tuple structs.
+    let ast::Data::Struct(fields) = &container.data else {
+        return Err(syn::Error::new_spanned(input, "type not supported"));
+    };
+    if fields.is_empty() {
+        Err(syn::Error::new_spanned(input, "type not supported"))
+    } else if fields.is_tuple() {
+        expand_tuple_struct(&container, fields)
+    } else {
+        expand_struct(&container, fields)
+    }
 }
 
 /// Expand a named-struct `FromRow` implementation.
@@ -89,12 +84,12 @@ fn read_fields(
 ) -> Vec<FieldValue> {
     fields
         .iter()
-        .filter_map(|field| -> Option<FieldValue> {
-            let id = field.ident.as_ref()?;
+        .map(|field| -> FieldValue {
+            let id = field.ident.as_ref().expect("named struct field");
             let ty = &field.ty;
 
             if field.skip {
-                return Some(parse_quote!(#id: ::std::default::Default::default()));
+                return parse_quote!(#id: ::std::default::Default::default());
             }
 
             let expr: Expr = if field.flatten {
@@ -142,16 +137,16 @@ fn read_fields(
             };
 
             if field.default {
-                Some(parse_quote!(
+                parse_quote!(
                    #id: #expr.or_else(|e| match e {
                        #musq::Error::ColumnNotFound(_) => {
                            ::std::result::Result::Ok(::std::default::Default::default())
                        },
                        e => ::std::result::Result::Err(e)
                    })?
-                ))
+                )
             } else {
-                Some(parse_quote!(#id: #expr?))
+                parse_quote!(#id: #expr?)
             }
         })
         .collect()
@@ -167,8 +162,6 @@ fn null_check_exprs(
     fields
         .iter()
         .filter_map(|field| -> Option<Expr> {
-            field.ident.as_ref()?;
-
             if field.skip {
                 return None;
             }
