@@ -6,6 +6,7 @@
 mod tests {
     use std::{
         collections::{BTreeMap, HashMap},
+        fs,
         path::Path,
         sync::Arc,
         time::Duration,
@@ -429,7 +430,7 @@ mod tests {
     async fn fleet_query_stops_at_the_first_row_past_the_byte_cap() -> anyhow::Result<()> {
         let dir = tempdir()?;
         let long_dir = dir.path().join("x".repeat(100));
-        std::fs::create_dir(&long_dir)?;
+        fs::create_dir(&long_dir)?;
         let long = long_dir.join("one.db");
         let short = dir.path().join("two.db");
         let db1 = seed_db(&long, "first").await?;
