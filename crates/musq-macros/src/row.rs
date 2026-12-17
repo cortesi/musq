@@ -122,17 +122,20 @@ fn read_stmts(
             } else if let Some(try_from) = &field.try_from {
                 let column_name = column_name(container, field);
                 predicates.push(parse_quote!(#try_from: #musq::decode::Decode<#lifetime>));
+                // The read gives its error as the value of the block, so that
+                // `default` can turn a missing column into the default.
                 parse_quote!(
                     {
                         let column_name = ::std::format!("{}{}", prefix, #column_name);
-                        let decoded: #try_from = row.get_value(&column_name)?;
-                        <#ty as ::std::convert::TryFrom::<#try_from>>::try_from(decoded).map_err(|e| #musq::Error::ColumnDecode {
-                            index: ::std::string::String::new(),
-                            column_name: column_name.clone(),
-                            value: row
-                                .get_value::<#musq::Value>(&column_name)
-                                .unwrap_or(#musq::Value::Null { type_info: ::std::option::Option::None }),
-                            source: #musq::error::DecodeError::Conversion(::std::string::ToString::to_string(&e)),
+                        row.get_value::<#try_from>(&column_name).and_then(|decoded| {
+                            <#ty as ::std::convert::TryFrom::<#try_from>>::try_from(decoded).map_err(|e| #musq::Error::ColumnDecode {
+                                index: ::std::string::String::new(),
+                                column_name: column_name.clone(),
+                                value: row
+                                    .get_value::<#musq::Value>(&column_name)
+                                    .unwrap_or(#musq::Value::Null { type_info: ::std::option::Option::None }),
+                                source: #musq::error::DecodeError::Conversion(::std::string::ToString::to_string(&e)),
+                            })
                         })
                     }
                 )

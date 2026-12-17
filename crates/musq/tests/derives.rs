@@ -300,6 +300,26 @@ mod tests {
         Ok(())
     }
 
+    #[derive(Debug, PartialEq, FromRow)]
+    struct TryFromDefault {
+        id: i32,
+        #[musq(try_from = "i64", default)]
+        count: u8,
+    }
+
+    #[tokio::test]
+    async fn try_from_with_default_gives_the_default_for_a_missing_column() -> anyhow::Result<()> {
+        let conn = connection().await?;
+        let missing: TryFromDefault = musq::query_as("SELECT 1 as id").fetch_one(&conn).await?;
+        assert_eq!(missing, TryFromDefault { id: 1, count: 0 });
+
+        let present: TryFromDefault = musq::query_as("SELECT 1 as id, 7 as count")
+            .fetch_one(&conn)
+            .await?;
+        assert_eq!(present, TryFromDefault { id: 1, count: 7 });
+        Ok(())
+    }
+
     #[derive(Debug, PartialEq, musq::Codec)]
     #[musq(rename_all = "lower_case")]
     enum VariantRenamedEnum {
