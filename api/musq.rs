@@ -1091,9 +1091,10 @@ impl Database {
     ///
     /// Enforces `DEPENDS_ON` ordering, unique `TABLE_PREFIX` ownership,
     /// `sqlite_schema` prefix and target-table checks, `PRAGMA
-    /// defer_foreign_keys = ON` + `PRAGMA foreign_key_check` on upgrades,
-    /// idempotency at matching schema version, and downgrade rejection. On
-    /// success, records `module.query_surface()` on this host handle.
+    /// defer_foreign_keys = ON` on upgrades, `PRAGMA foreign_key_check` after
+    /// each install and upgrade, idempotency at matching schema version, and
+    /// downgrade rejection. On success, records `module.query_surface()` on
+    /// this host handle.
     ///
     /// A done mount, with `M` in `_musq_modules` at [`Module::SCHEMA_VERSION`],
     /// reads the registry through the read pool and queues no writer job. Each
