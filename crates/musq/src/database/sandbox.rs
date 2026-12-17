@@ -2,6 +2,7 @@
 
 use std::{
     collections::BTreeMap,
+    iter,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
@@ -447,19 +448,16 @@ pub async fn fleet_query<P: AsRef<Path>>(
     }
 
     let mut merged_columns: Option<Vec<String>> = None;
-    let mut merged_rows: Vec<Vec<Value>> = Vec::new();
-    let mut approx_bytes = 0_usize;
-    let mut truncated = false;
+    let mut merged = CappedRows::new(options);
 
     for path_ref in paths {
-        if merged_rows.len() >= options.max_rows {
-            truncated = true;
+        if merged.full() {
             break;
         }
-        let remaining_rows = options.max_rows.saturating_sub(merged_rows.len());
-        let remaining_bytes = options.max_bytes.saturating_sub(approx_bytes);
-        if !merged_rows.is_empty() && remaining_bytes == 0 {
-            truncated = true;
+        let remaining_rows = options.max_rows.saturating_sub(merged.rows.len());
+        let remaining_bytes = options.max_bytes.saturating_sub(merged.bytes);
+        if !merged.rows.is_empty() && remaining_bytes == 0 {
+            merged.truncated = true;
             break;
         }
 
@@ -469,7 +467,10 @@ pub async fn fleet_query<P: AsRef<Path>>(
             ..options.clone()
         };
         let path = path_ref.as_ref();
-        let file_label = path.to_string_lossy().into_owned();
+        let label = Value::Text {
+            value: Text::new(path.to_string_lossy().into_owned()),
+            type_info: None,
+        };
         let sandbox = ReadOnlySandbox::from_surface(path, options.immutable, surface.clone());
         let partial = sandbox.query(sql, params, &per_file_opts).await?;
 
@@ -481,42 +482,23 @@ pub async fn fleet_query<P: AsRef<Path>>(
         }
 
         for row in partial.rows {
-            if merged_rows.len() >= options.max_rows {
-                truncated = true;
+            if !merged.push(iter::once(label.clone()).chain(row).collect()) {
                 break;
             }
-            let label_val = Value::Text {
-                value: Text::new(file_label.clone()),
-                type_info: None,
-            };
-            let mut tagged = Vec::with_capacity(row.len() + 1);
-            let mut row_bytes = 2_usize.saturating_add(estimate_value_bytes(&label_val));
-            tagged.push(label_val);
-            for cell in row {
-                row_bytes = row_bytes.saturating_add(estimate_value_bytes(&cell));
-                tagged.push(cell);
-            }
-            if !merged_rows.is_empty() && approx_bytes.saturating_add(row_bytes) > options.max_bytes
-            {
-                truncated = true;
-                break;
-            }
-            approx_bytes = approx_bytes.saturating_add(row_bytes);
-            merged_rows.push(tagged);
         }
 
         // The rows are a prefix: a later file adds none after a cap cut this
         // one.
-        if truncated || partial.truncated {
-            truncated = true;
+        if merged.truncated || partial.truncated {
+            merged.truncated = true;
             break;
         }
     }
 
     Ok(SandboxQueryResult {
         columns: merged_columns.unwrap_or_default(),
-        rows: merged_rows,
-        truncated,
+        rows: merged.rows,
+        truncated: merged.truncated,
     })
 }
 
@@ -1753,9 +1735,7 @@ async fn query_in_two_passes(
 
     clear_denial(&last_denial);
     let mut stream = stmt.fetch(&*conn);
-    let mut rows: Vec<Vec<Value>> = Vec::with_capacity(options.max_rows.min(1024));
-    let mut approx_bytes = 0_usize;
-    let mut truncated = false;
+    let mut capped = CappedRows::new(options);
 
     while let Some(row) = stream
         .try_next()
@@ -1763,30 +1743,22 @@ async fn query_in_two_passes(
         .map_err(|err| map_sandbox_error(err, &last_denial, deadline))?
     {
         deadline.check()?;
-        if rows.len() >= options.max_rows {
-            truncated = true;
+        if capped.full() {
             break;
         }
-        let mut row_values = Vec::with_capacity(row.len());
-        let mut row_bytes = 2_usize;
-        for col_idx in 0..row.len() {
-            let val: Value = row.get_value_idx(col_idx)?;
-            row_bytes = row_bytes.saturating_add(estimate_value_bytes(&val));
-            row_values.push(val);
-        }
-        if !rows.is_empty() && approx_bytes.saturating_add(row_bytes) > options.max_bytes {
-            truncated = true;
+        let values = (0..row.len())
+            .map(|idx| row.get_value_idx(idx))
+            .collect::<Result<Vec<Value>>>()?;
+        if !capped.push(values) {
             break;
         }
-        approx_bytes = approx_bytes.saturating_add(row_bytes);
-        rows.push(row_values);
     }
     deadline.check()?;
 
     Ok(SandboxQueryResult {
         columns,
-        rows,
-        truncated,
+        rows: capped.rows,
+        truncated: capped.truncated,
     })
 }
 
@@ -2081,6 +2053,59 @@ fn timeout_error(timeout: Duration) -> Error {
         "query timed out after {}",
         format_timeout_seconds(timeout)
     )))
+}
+
+/// Rows gathered under the row and byte caps of a query. The rows are a
+/// prefix: the first row that does not fit ends them.
+struct CappedRows {
+    /// Rows that fit, in order.
+    rows: Vec<Vec<Value>>,
+    /// Estimated output bytes of `rows`.
+    bytes: usize,
+    /// Most rows to keep.
+    max_rows: usize,
+    /// Most estimated output bytes to keep. The first row always fits.
+    max_bytes: usize,
+    /// Set when a row did not fit.
+    truncated: bool,
+}
+
+impl CappedRows {
+    /// Gather rows under the caps of `options`.
+    fn new(options: &SandboxQueryOptions) -> Self {
+        Self {
+            rows: Vec::with_capacity(options.max_rows.min(1024)),
+            bytes: 0,
+            max_rows: options.max_rows,
+            max_bytes: options.max_bytes,
+            truncated: false,
+        }
+    }
+
+    /// Return `true`, and mark the rows truncated, when they hold `max_rows`.
+    fn full(&mut self) -> bool {
+        let full = self.rows.len() >= self.max_rows;
+        self.truncated |= full;
+        full
+    }
+
+    /// Add `row` and return `true` when it fits the caps. Otherwise mark the
+    /// rows truncated and return `false`.
+    fn push(&mut self, row: Vec<Value>) -> bool {
+        if self.full() {
+            return false;
+        }
+        let bytes = row.iter().fold(2_usize, |sum, value| {
+            sum.saturating_add(estimate_value_bytes(value))
+        });
+        if !self.rows.is_empty() && self.bytes.saturating_add(bytes) > self.max_bytes {
+            self.truncated = true;
+            return false;
+        }
+        self.bytes = self.bytes.saturating_add(bytes);
+        self.rows.push(row);
+        true
+    }
 }
 
 /// Estimate output byte contribution of one [`Value`] for output capping.
