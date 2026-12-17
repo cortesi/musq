@@ -195,8 +195,6 @@ struct DatabaseInner {
     /// Query surfaces contributed by mounted or explicitly registered modules,
     /// keyed by `module_id` in registration order.
     surfaces: RwLock<IndexMap<String, QuerySurface>>,
-    /// Whether this handle was opened read-only.
-    read_only: bool,
     /// Whether this handle was opened with SQLite `immutable=1`.
     immutable: bool,
 }
@@ -220,23 +218,7 @@ impl Database {
         let musq = build_writable_musq(&options);
         let pool = musq.clone().open(path).await?;
         let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-
-        if let Err(err) = init_writable_database(&pool, &canonical, &options).await {
-            let () = pool.close().await;
-            return Err(err);
-        }
-
-        let writer_opts = build_writable_musq(&options).filename(&canonical);
-        let writer = LazyWriter::new(writer_opts, options.writer_thread_name);
-
-        Ok(Self(Arc::new(DatabaseInner {
-            path: canonical,
-            pool,
-            writer: Some(writer),
-            surfaces: RwLock::new(IndexMap::new()),
-            read_only: false,
-            immutable: false,
-        })))
+        Self::finish_writable_open(pool, canonical, musq, options).await
     }
 
     /// Open an existing SQLite database file writable without creating missing
@@ -252,21 +234,28 @@ impl Database {
 
         let musq = build_writable_musq(&options).create_if_missing(false);
         let pool = musq.clone().open(&canonical).await?;
+        Self::finish_writable_open(pool, canonical, musq, options).await
+    }
 
+    /// Initialize the writable database behind `pool`, and return a host whose
+    /// writer opens `canonical` with `musq`. Close the pool on failure.
+    async fn finish_writable_open(
+        pool: Pool,
+        canonical: PathBuf,
+        musq: Musq,
+        options: DatabaseOptions,
+    ) -> Result<Self> {
         if let Err(err) = init_writable_database(&pool, &canonical, &options).await {
             let () = pool.close().await;
             return Err(err);
         }
 
-        let writer_opts = musq.filename(&canonical);
-        let writer = LazyWriter::new(writer_opts, options.writer_thread_name);
-
+        let writer = LazyWriter::new(musq.filename(&canonical), options.writer_thread_name);
         Ok(Self(Arc::new(DatabaseInner {
             path: canonical,
             pool,
             writer: Some(writer),
             surfaces: RwLock::new(IndexMap::new()),
-            read_only: false,
             immutable: false,
         })))
     }
@@ -324,7 +313,6 @@ impl Database {
             pool,
             writer: None,
             surfaces: RwLock::new(IndexMap::new()),
-            read_only: true,
             immutable,
         })))
     }
@@ -344,7 +332,7 @@ impl Database {
     /// Return `true` if this host was opened read-only.
     #[must_use]
     pub fn is_read_only(&self) -> bool {
-        self.0.read_only
+        self.0.writer.is_none()
     }
 
     /// Return `true` if this host was opened with SQLite `immutable=1`.
