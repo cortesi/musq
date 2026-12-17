@@ -1101,7 +1101,8 @@ fn is_forbidden_catalog_table(name: &str) -> bool {
             .is_some_and(|head| head.eq_ignore_ascii_case(b"sqlite_"))
 }
 
-/// Return `true` if `needle` matches any entry in lowercased `haystack`.
+/// Return `true` if `needle` matches any entry of `haystack`, ignoring ASCII
+/// case.
 fn contains_ascii_ci(haystack: &[String], needle: &str) -> bool {
     haystack
         .iter()
@@ -1578,10 +1579,11 @@ fn stubs_can_resolve(refusal: &Error) -> bool {
 /// Run the names pass, in one try or two, and restore the views.
 ///
 /// The first try gives a stub to each view whose name the text of the
-/// statement holds. When SQLite refuses to compile the statement there, the
-/// second try gives a stub to each view, and its result is the result of the
-/// names pass. Each other refusal is the result of the first try. Both tries
-/// end by one deadline.
+/// statement holds. When the policy refuses a read there, which SQLite
+/// reports as `SQLITE_AUTH` ([`stubs_can_resolve`]), and some views have no
+/// stub, the second try gives a stub to each view, and its result is the
+/// result of the names pass. Each other refusal is the result of the first
+/// try. Both tries end by one deadline.
 async fn check_names(
     conn: &Connection,
     policy: &impl Fn(Pass) -> AuthorizerPolicy,
@@ -1663,8 +1665,9 @@ async fn execute_on_sandbox_conn(
 /// view that keeps its body in the names pass can cause a refusal, and never
 /// an approval. The first try of the names pass gives a stub only to each
 /// view whose name the text of the statement holds, because the stubs cost
-/// time. That match can be wrong: when the first try fails, the second try
-/// gives a stub to each view, and its result is the result of the names pass.
+/// time. That match can be wrong: when the policy refuses a read in the first
+/// try, the second try gives a stub to each view, and its result is the
+/// result of the names pass.
 ///
 /// The two passes resolve each name alike, because:
 ///
@@ -1835,8 +1838,9 @@ impl QueryDeadline {
 }
 
 /// Reject CTE names that collide with an allowlisted or `TEMP` sandbox view
-/// (which would spoof SQLite's `trigger_or_view` authorizer context) or with a
-/// built-in table-valued function such as `json_each` or `json_tree`.
+/// (which would spoof SQLite's `trigger_or_view` authorizer context), with a
+/// forbidden catalog table, or with a built-in table-valued function such as
+/// `json_each` or `json_tree`.
 fn reject_colliding_cte_names(
     cte_defs: &[CteDef],
     allowed_views: &[String],
