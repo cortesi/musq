@@ -2325,7 +2325,7 @@ impl Pool {
 /// must run on the same connection but are not part of a formal transaction.
 ///
 /// For most database interactions, it is more convenient to execute queries
-/// directly on a a shared [`crate::Pool`] reference or to use a
+/// directly on a shared [`crate::Pool`] reference or to use a
 /// [`crate::Transaction`].
 ///
 /// A `PoolConnection` is automatically returned to the pool when it is dropped.

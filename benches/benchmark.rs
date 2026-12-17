@@ -6,7 +6,7 @@ use tokio::runtime::Runtime;
 /// SQL schema used by benchmarks.
 const BENCH_SCHEMA: &str = include_str!("benchschema.sql");
 
-/// Set min and max pool connections to the same value.
+/// Maximum connections in each benchmark pool.
 const CONNECTIONS: u32 = 5;
 
 /// Row counts exercised by the read benchmark.
