@@ -505,8 +505,11 @@ pub async fn fleet_query<P: AsRef<Path>>(
             merged_rows.push(tagged);
         }
 
-        if partial.truncated {
+        // The rows are a prefix: a later file adds none after a cap cut this
+        // one.
+        if truncated || partial.truncated {
             truncated = true;
+            break;
         }
     }
 

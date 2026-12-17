@@ -423,6 +423,41 @@ mod tests {
         Ok(())
     }
 
+    /// A fleet result is a prefix: once a row passes the byte cap, no row of a
+    /// later file follows, even one small enough to fit.
+    #[tokio::test]
+    async fn fleet_query_stops_at_the_first_row_past_the_byte_cap() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let long_dir = dir.path().join("x".repeat(100));
+        std::fs::create_dir(&long_dir)?;
+        let long = long_dir.join("one.db");
+        let short = dir.path().join("two.db");
+        let db1 = seed_db(&long, "first").await?;
+        let db2 = seed_db(&short, "second").await?;
+        let surface = db1.query_surface();
+        db1.close().await?;
+        db2.close().await?;
+
+        // A row of `SELECT id` costs 2 bytes, the label text and 2, and 12 for
+        // the integer. The cap fits one row of each file, so the second row of
+        // the long file is past it.
+        let row_bytes = |path: &Path| path.to_string_lossy().len() + 16;
+        let max_bytes = row_bytes(&long) + row_bytes(&short);
+        let capped = fleet_query(
+            &[&long, &short],
+            &surface,
+            "SELECT id FROM v_a_items ORDER BY id",
+            &BTreeMap::new(),
+            &SandboxQueryOptions::new().max_bytes(max_bytes),
+        )
+        .await?;
+
+        assert!(capped.truncated);
+        assert_eq!(capped.rows.len(), 1);
+        assert!(capped.rows[0][0].text()?.ends_with("one.db"));
+        Ok(())
+    }
+
     #[cfg(feature = "json")]
     #[tokio::test]
     async fn json_param_and_row_helpers_round_trip() -> anyhow::Result<()> {
