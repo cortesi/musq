@@ -87,16 +87,9 @@ impl Pool {
     /// If that timeout elapses, this will return [`Error::PoolTimedOut`].
     ///
     /// ### Note: Cancellation/Timeout May Drop Connections
-    /// If `acquire` is cancelled or times out after it acquires a connection
-    /// from the idle queue or opens a new one, it will drop that connection
-    /// because we don't want to assume it is safe to return to the pool,
-    /// and testing it to see if it's safe to release could introduce subtle
-    /// bugs if not implemented correctly. To avoid that entirely, we've decided
-    /// to not gracefully handle cancellation here.
-    ///
-    /// However, if your workload is sensitive to dropped connections such as
-    /// using an in-memory SQLite database with a pool size of 1, care
-    /// should be taken to avoid cancelling `acquire()` calls.
+    /// If `acquire` is cancelled or times out while it opens a new
+    /// connection, it drops that connection. A connection from the idle queue
+    /// is returned as soon as it is taken, so cancellation cannot drop it.
     pub async fn acquire(&self) -> Result<PoolConnection> {
         self.0.acquire().await.map(Floating::reattach)
     }

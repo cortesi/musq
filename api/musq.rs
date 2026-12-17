@@ -62,10 +62,8 @@ impl<'r, T> AllNull<'r> for Option<T> where T: AllNull<'r> {}
 pub trait Execute: Send + Sized + crate::executor::sealed::Sealed {
     /// Returns the arguments to be bound against the query string.
     ///
-    /// Returning `None` for `Arguments` indicates to use a "simple" query
-    /// protocol and to not prepare the query. Returning
-    /// `Some(Default::default())` is an empty arguments object that will be
-    /// prepared (and cached) before execution.
+    /// Returning `None` binds no arguments. The query is prepared and cached
+    /// either way.
     fn arguments(&mut self) -> Option<Arguments>;
 
     /// Gets the SQL that will be executed.
@@ -633,7 +631,7 @@ pub trait QueryExecutor: crate::query::query_executor_sealed::Sealed {
     /// Execute the query and collect all rows.
     fn fetch_all_query(self, query: Query) -> impl Future<Output = crate::Result<Vec<Row>>> + Send;
 
-    /// Execute the query and fetch exactly one row.
+    /// Execute the query and fetch the first row, or fail with `RowNotFound`.
     fn fetch_one_query(self, query: Query) -> impl Future<Output = crate::Result<Row>> + Send;
 
     /// Execute the query and fetch at most one row.
@@ -1495,9 +1493,8 @@ pub enum Error {
     /// Error occurred while encoding a value.
     #[error("error occurred while encoding: {0}")]
     Encode(EncodeError),
-    /// A [`Pool::acquire`] timed out due to connections not becoming available
-    /// or because another task encountered too many errors while trying to
-    /// open a new connection.
+    /// A [`Pool::acquire`] timed out because no connection became available,
+    /// or a new connection did not open, before the acquire timeout.
     ///
     /// [`Pool::acquire`]: crate::Pool::acquire
     #[error("pool timed out while waiting for an open connection")]
@@ -1824,17 +1821,14 @@ impl Musq {
     /// Set the maximum amount of time to spend waiting for a connection in
     /// [`crate::Pool::acquire`].
     ///
-    /// Caps the total amount of time `Pool::acquire()` can spend waiting across
-    /// multiple phases:
+    /// Caps the total amount of time `Pool::acquire()` can spend across two
+    /// phases:
     ///
     /// * First, it may need to wait for a permit from the semaphore, which
     ///   grants it the privilege of opening a connection or popping one from
-    ///   the idle queue.
-    /// * If an existing idle connection is acquired, it will be checked for
-    ///   liveness and integrity before being returned, which may require
-    ///   executing a command on the connection.
-    /// * If a new connection needs to be opened, that will obviously require
-    ///   I/O, handshaking, and initialization commands.
+    ///   the idle queue. An idle connection is returned as it is.
+    /// * If a new connection needs to be opened, that requires file I/O and the
+    ///   initialization commands, such as the configured pragmas.
     #[must_use]
     pub fn acquire_timeout(self, timeout: Duration) -> Self;
 
@@ -2184,16 +2178,9 @@ impl Pool {
     /// If that timeout elapses, this will return [`Error::PoolTimedOut`].
     ///
     /// ### Note: Cancellation/Timeout May Drop Connections
-    /// If `acquire` is cancelled or times out after it acquires a connection
-    /// from the idle queue or opens a new one, it will drop that connection
-    /// because we don't want to assume it is safe to return to the pool,
-    /// and testing it to see if it's safe to release could introduce subtle
-    /// bugs if not implemented correctly. To avoid that entirely, we've decided
-    /// to not gracefully handle cancellation here.
-    ///
-    /// However, if your workload is sensitive to dropped connections such as
-    /// using an in-memory SQLite database with a pool size of 1, care
-    /// should be taken to avoid cancelling `acquire()` calls.
+    /// If `acquire` is cancelled or times out while it opens a new
+    /// connection, it drops that connection. A connection from the idle queue
+    /// is returned as soon as it is taken, so cancellation cannot drop it.
     pub async fn acquire(&self) -> crate::Result<PoolConnection>;
 
     /// Retrieves a connection and immediately begins a new transaction.
@@ -2426,7 +2413,8 @@ impl Query {
     where
         E: QueryExecutor;
 
-    /// Execute the query and returns exactly one row.
+    /// Execute the query and return the first row, or fail with
+    /// [`Error::RowNotFound`](crate::Error::RowNotFound).
     pub async fn fetch_one<E>(self, executor: E) -> crate::Result<Row>
     where
         E: QueryExecutor;
@@ -2465,9 +2453,9 @@ impl Query {
 
     /// Attempt to bind a value for use with this SQL query.
     ///
-    /// If the number of times this is called does not match the number of bind
-    /// parameters that appear in the query then an error will be returned
-    /// when this query is executed.
+    /// Returns an error if the value fails to encode. When the query runs, a
+    /// parameter without a bound value is an error, and values past the last
+    /// parameter are ignored.
     pub fn try_bind<'q, T: 'q + Encode + Send>(self, value: T) -> crate::Result<Self>;
 
     /// Attempt to bind a value to a named parameter.
@@ -2809,7 +2797,7 @@ impl ReadOnlySandbox {
 /// A specialized `Result` type for Musq.
 pub type Result<T> = Result<T, Error>;
 
-/// Implementation of [`Row`] for SQLite.
+/// A row of a query result.
 #[derive(Clone)]
 pub struct Row {/* private fields */}
 
@@ -3696,9 +3684,8 @@ pub mod encode {
 
     /// Encode a single value to be sent to the database.
     pub trait Encode {
-        /// Writes the value of `self` into `buf` in the expected format for the
-        /// database. Takes `&self` to avoid consuming the value, allowing for
-        /// more flexible usage patterns.
+        /// Encode `self` as a database value. Takes `&self`, so the caller keeps
+        /// the value.
         fn encode(&self) -> Result<Value, EncodeError>;
     }
 
@@ -4073,7 +4060,8 @@ pub mod query {
         where
             E: QueryExecutor;
 
-        /// Execute the query and returns exactly one row.
+        /// Execute the query and return the first row, or fail with
+        /// [`Error::RowNotFound`](crate::Error::RowNotFound).
         pub async fn fetch_one<E>(self, executor: E) -> crate::Result<O>
         where
             E: QueryExecutor;

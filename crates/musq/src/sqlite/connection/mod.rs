@@ -647,7 +647,7 @@ impl Connection {
         self.fetch(query).try_collect().boxed()
     }
 
-    /// Execute a query and return exactly one row.
+    /// Execute a query and return the first row, or fail with `RowNotFound`.
     pub(crate) fn fetch_one<'c, 'q: 'c, E>(&'c self, query: E) -> BoxFuture<'c, Result<Row>>
     where
         E: Execute + 'q,

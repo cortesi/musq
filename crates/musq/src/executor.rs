@@ -26,10 +26,8 @@ pub trait Execute: sealed::Sealed + Send + Sized {
 
     /// Returns the arguments to be bound against the query string.
     ///
-    /// Returning `None` for `Arguments` indicates to use a "simple" query
-    /// protocol and to not prepare the query. Returning
-    /// `Some(Default::default())` is an empty arguments object that will be
-    /// prepared (and cached) before execution.
+    /// Returning `None` binds no arguments. The query is prepared and cached
+    /// either way.
     fn arguments(&mut self) -> Option<Arguments>;
 }
 

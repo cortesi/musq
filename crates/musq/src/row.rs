@@ -10,7 +10,7 @@ use crate::{
     sqlite::{ColumnDecl, SqliteDataType, Text, Value, statement::StatementHandle},
 };
 
-/// Implementation of [`Row`] for SQLite.
+/// A row of a query result.
 #[derive(Clone)]
 pub struct Row {
     /// Values for each column in the row.

@@ -307,9 +307,8 @@ pub enum Error {
     #[error("error occurred while encoding: {0}")]
     Encode(#[source] EncodeError),
 
-    /// A [`Pool::acquire`] timed out due to connections not becoming available
-    /// or because another task encountered too many errors while trying to
-    /// open a new connection.
+    /// A [`Pool::acquire`] timed out because no connection became available,
+    /// or a new connection did not open, before the acquire timeout.
     ///
     /// [`Pool::acquire`]: crate::Pool::acquire
     #[error("pool timed out while waiting for an open connection")]

@@ -241,7 +241,7 @@ pub trait QueryExecutor: query_executor_sealed::Sealed {
         Self: 'c;
     /// Execute the query and collect all rows.
     fn fetch_all_query(self, query: Query) -> impl Future<Output = Result<Vec<Row>>> + Send;
-    /// Execute the query and fetch exactly one row.
+    /// Execute the query and fetch the first row, or fail with `RowNotFound`.
     fn fetch_one_query(self, query: Query) -> impl Future<Output = Result<Row>> + Send;
     /// Execute the query and fetch at most one row.
     fn fetch_optional_query(self, query: Query)
@@ -440,9 +440,9 @@ impl Query {
 
     /// Attempt to bind a value for use with this SQL query.
     ///
-    /// If the number of times this is called does not match the number of bind
-    /// parameters that appear in the query then an error will be returned
-    /// when this query is executed.
+    /// Returns an error if the value fails to encode. When the query runs, a
+    /// parameter without a bound value is an error, and values past the last
+    /// parameter are ignored.
     pub fn try_bind<'q, T: 'q + Send + Encode>(self, value: T) -> Result<Self> {
         self.try_bind_value(value)
     }
@@ -523,7 +523,8 @@ impl Query {
         executor.fetch_all_query(self).await
     }
 
-    /// Execute the query and returns exactly one row.
+    /// Execute the query and return the first row, or fail with
+    /// [`Error::RowNotFound`](crate::Error::RowNotFound).
     pub async fn fetch_one<E>(self, executor: E) -> Result<Row>
     where
         E: QueryExecutor,
@@ -599,7 +600,8 @@ where
         Ok(results)
     }
 
-    /// Execute the query and returns exactly one row.
+    /// Execute the query and return the first row, or fail with
+    /// [`Error::RowNotFound`](crate::Error::RowNotFound).
     pub async fn fetch_one<E>(self, executor: E) -> Result<O>
     where
         E: QueryExecutor,

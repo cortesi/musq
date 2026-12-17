@@ -612,7 +612,7 @@ impl Musq {
         self
     }
 
-    /// Collect all `PRAMGA` commands into a single string
+    /// Collect all `PRAGMA` commands into a single string
     pub(crate) fn pragma_string(&self) -> String {
         let mut string = String::new();
         for (key, opt_value) in &self.pragmas {
@@ -645,17 +645,14 @@ impl Musq {
     /// Set the maximum amount of time to spend waiting for a connection in
     /// [`crate::Pool::acquire`].
     ///
-    /// Caps the total amount of time `Pool::acquire()` can spend waiting across
-    /// multiple phases:
+    /// Caps the total amount of time `Pool::acquire()` can spend across two
+    /// phases:
     ///
     /// * First, it may need to wait for a permit from the semaphore, which
     ///   grants it the privilege of opening a connection or popping one from
-    ///   the idle queue.
-    /// * If an existing idle connection is acquired, it will be checked for
-    ///   liveness and integrity before being returned, which may require
-    ///   executing a command on the connection.
-    /// * If a new connection needs to be opened, that will obviously require
-    ///   I/O, handshaking, and initialization commands.
+    ///   the idle queue. An idle connection is returned as it is.
+    /// * If a new connection needs to be opened, that requires file I/O and the
+    ///   initialization commands, such as the configured pragmas.
     #[must_use]
     pub fn acquire_timeout(mut self, timeout: Duration) -> Self {
         self.pool_acquire_timeout = timeout;
