@@ -120,23 +120,24 @@ impl QueryBuilder {
                 self.sql.push_str(", ");
             }
             first = false;
-            match val {
-                crate::ValuesEntry::Value(v) => {
-                    self.sql.push('?');
-                    self.arguments.values.push(v.clone());
-                }
-                crate::ValuesEntry::Expr(expr) => {
-                    self.push_fragment(
-                        expr.sql.clone(),
-                        expr.arguments.clone(),
-                        expr.tainted,
-                        true,
-                    )?;
-                }
-            }
+            self.push_entry(val)?;
         }
         self.sql.push(')');
         Ok(())
+    }
+
+    /// Append one value entry: a placeholder with its value, or an expression.
+    fn push_entry(&mut self, entry: &crate::ValuesEntry) -> Result<()> {
+        match entry {
+            crate::ValuesEntry::Value(v) => {
+                self.sql.push('?');
+                self.arguments.values.push(v.clone());
+                Ok(())
+            }
+            crate::ValuesEntry::Expr(expr) => {
+                self.push_fragment(expr.sql.clone(), expr.arguments.clone(), expr.tainted, true)
+            }
+        }
     }
 
     /// Append a SET clause from provided values.
@@ -151,21 +152,8 @@ impl QueryBuilder {
             }
             first = false;
             self.sql.push_str(&crate::quote_identifier(k));
-            match entry {
-                crate::ValuesEntry::Value(v) => {
-                    self.sql.push_str(" = ?");
-                    self.arguments.values.push(v.clone());
-                }
-                crate::ValuesEntry::Expr(expr) => {
-                    self.sql.push_str(" = ");
-                    self.push_fragment(
-                        expr.sql.clone(),
-                        expr.arguments.clone(),
-                        expr.tainted,
-                        true,
-                    )?;
-                }
-            }
+            self.sql.push_str(" = ");
+            self.push_entry(entry)?;
         }
         Ok(())
     }
@@ -183,23 +171,11 @@ impl QueryBuilder {
             }
             first = false;
             self.sql.push_str(&crate::quote_identifier(k));
-            match entry {
-                crate::ValuesEntry::Value(v) => match v {
-                    crate::Value::Null { .. } => self.sql.push_str(" IS NULL"),
-                    _ => {
-                        self.sql.push_str(" = ?");
-                        self.arguments.values.push(v.clone());
-                    }
-                },
-                crate::ValuesEntry::Expr(expr) => {
-                    self.sql.push_str(" = ");
-                    self.push_fragment(
-                        expr.sql.clone(),
-                        expr.arguments.clone(),
-                        expr.tainted,
-                        true,
-                    )?;
-                }
+            if matches!(entry, crate::ValuesEntry::Value(crate::Value::Null { .. })) {
+                self.sql.push_str(" IS NULL");
+            } else {
+                self.sql.push_str(" = ");
+                self.push_entry(entry)?;
             }
         }
         Ok(())
@@ -207,12 +183,9 @@ impl QueryBuilder {
 
     /// Append an UPSERT update clause, excluding the named columns.
     pub fn push_upsert(&mut self, values: &crate::Values, exclude: &[&str]) -> Result<()> {
-        if values.is_empty() {
-            return Err(crate::Error::Query("empty values".into()));
-        }
-
         let exclude: HashSet<&str> = exclude.iter().copied().collect();
 
+        // This also refuses empty values.
         if values.keys().all(|k| exclude.contains(k.as_str())) {
             return Err(crate::Error::Query("empty values".into()));
         }
@@ -260,7 +233,7 @@ impl QueryBuilder {
         if !query.sql().is_empty() {
             let needs_space = !self.sql.is_empty();
             let tainted = query.tainted;
-            if !self.sql.is_empty() {
+            if needs_space {
                 self.sql.push(' ');
             }
             let sql = query.sql;
