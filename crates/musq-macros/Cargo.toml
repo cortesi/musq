@@ -19,7 +19,7 @@ heck = "0.5.0"
 proc-macro-crate = "3"
 proc-macro2 = "1.0.107"
 quote = "1.0.47"
-syn = "3.0.10"
+syn = { version = "3.0.10", features = ["full", "extra-traits"] }
 
 [lints]
 workspace = true
