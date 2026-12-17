@@ -1029,8 +1029,8 @@ impl AuthorizerPolicy {
             self.record_view_authorized_table(table);
         }
 
-        let in_outer_or_cte_context = trigger_or_view.is_none()
-            || trigger_or_view.is_some_and(|ctx| contains_ascii_ci(&self.cte_names, ctx));
+        let in_outer_or_cte_context =
+            trigger_or_view.is_none_or(|ctx| contains_ascii_ci(&self.cte_names, ctx));
         let reading_cte = db_name.is_none()
             && arg2 == Some("")
             && in_outer_or_cte_context
