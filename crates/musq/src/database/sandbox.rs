@@ -431,6 +431,10 @@ impl ReadOnlySandbox {
 /// Execute one bounded read-only SQL query across multiple database files and
 /// merge rows with a leading `source_file` column while enforcing global row
 /// and byte caps.
+///
+/// The rows follow the order of `paths`. The result is a prefix: when a cap
+/// cuts the rows of a file, the merge stops there, and later files add no
+/// rows.
 pub async fn fleet_query<P: AsRef<Path>>(
     paths: &[P],
     surface: &QuerySurface,

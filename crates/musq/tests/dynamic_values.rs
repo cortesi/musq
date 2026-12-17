@@ -398,8 +398,28 @@ mod tests {
     async fn values_macro_encode_error() -> anyhow::Result<()> {
         // The macro gives the error as its value, and does not return it from
         // the function that holds it.
-        let res: musq::Result<Values> = values! { "a": 1, "b": Bad, "c": 3 };
+        let mut evaluated = false;
+        let res: musq::Result<Values> = values! {
+            "a": 1,
+            "b": Bad,
+            "c": {
+                evaluated = true;
+                3
+            },
+        };
         assert!(res.is_err());
+        assert!(!evaluated, "a value after the failed one was evaluated");
+        Ok(())
+    }
+
+    #[test]
+    fn values_macro_values_can_leave_a_loop_of_the_caller() -> anyhow::Result<()> {
+        let mut lens = Vec::new();
+        for id in [1, 2, 3] {
+            let values = values! { "id": if id == 2 { continue } else { id } }?;
+            lens.push(values.len());
+        }
+        assert_eq!(lens, [1, 1]);
         Ok(())
     }
 

@@ -600,8 +600,8 @@ fn build_writable_musq(options: &DatabaseOptions) -> Musq {
         .synchronous(Synchronous::Normal)
 }
 
-/// Return the settings that the read pool of each host takes from `options`:
-/// timeouts, pool size, and cache tuning.
+/// Return the settings that each host, writable or read-only, takes from
+/// `options`: timeouts, pool size, and cache tuning.
 fn host_musq(options: &DatabaseOptions) -> Musq {
     Musq::new()
         .busy_timeout(options.busy_timeout)

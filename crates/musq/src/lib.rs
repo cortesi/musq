@@ -118,14 +118,15 @@ macro_rules! values {
     () => { $crate::Result::<$crate::Values>::Ok($crate::Values::new()) };
     { $($key:literal : $value:expr),* $(,)? } => {{
         let mut _values = $crate::Values::new();
-        let _inserted: $crate::Result<()> = 'insert: {
-            $(
-                if let ::std::result::Result::Err(err) = _values.insert($key, $value) {
-                    break 'insert ::std::result::Result::Err(err);
-                }
-            )*
-            ::std::result::Result::Ok(())
-        };
+        let _inserted: $crate::Result<()> = ::std::result::Result::Ok(());
+        // Each value runs in the caller, outside a labeled block, so it can
+        // use `?`, `.await`, `break`, and `continue`.
+        $(
+            let _inserted = match _inserted {
+                ::std::result::Result::Ok(()) => _values.insert($key, $value),
+                err => err,
+            };
+        )*
         _inserted.map(|()| _values)
     }};
 }

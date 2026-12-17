@@ -124,7 +124,7 @@ impl RenameAll {
     }
 
     /// Apply the case conversion rule to the provided string.
-    pub(crate) fn rename(self, s: &str) -> String {
+    fn rename(self, s: &str) -> String {
         match self {
             Self::LowerCase => s.to_lowercase(),
             Self::SnakeCase => s.to_snake_case(),
