@@ -317,6 +317,16 @@ mod tests {
             .fetch_one(&conn)
             .await?;
         assert_eq!(present, TryFromDefault { id: 1, count: 7 });
+
+        // The default stands in for a missing column, not for a value that
+        // does not convert.
+        let overflow = musq::query_as::<TryFromDefault>("SELECT 1 as id, 300 as count")
+            .fetch_one(&conn)
+            .await;
+        assert!(
+            matches!(overflow, Err(musq::Error::ColumnDecode { .. })),
+            "{overflow:?}"
+        );
         Ok(())
     }
 

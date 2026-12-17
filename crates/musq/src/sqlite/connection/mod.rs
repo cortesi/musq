@@ -721,6 +721,27 @@ mod tests {
         assert_send_sync::<Connection>();
     }
 
+    /// A step that re-prepares a cached statement and gives no row still
+    /// changes the column names that a later prepare reports.
+    #[tokio::test]
+    async fn prepare_reports_the_columns_of_a_reprepared_statement() -> anyhow::Result<()> {
+        let conn = Connection::connect_with(&Musq::new()).await?;
+        query("CREATE TABLE shape (a INTEGER)")
+            .execute(&conn)
+            .await?;
+        query("SELECT * FROM shape").fetch_all(&conn).await?;
+        query("ALTER TABLE shape ADD COLUMN b INTEGER")
+            .execute(&conn)
+            .await?;
+        // The table is empty, so this step re-prepares the statement but
+        // builds no row.
+        query("SELECT * FROM shape").fetch_all(&conn).await?;
+        let prepared = conn.prepare_described("SELECT * FROM shape").await?;
+        assert_eq!(prepared.columns, ["a", "b"]);
+        conn.close().await?;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn deserialize_updates_cached_statements_size() -> anyhow::Result<()> {
         let conn = Connection::connect_with(&Musq::new()).await?;

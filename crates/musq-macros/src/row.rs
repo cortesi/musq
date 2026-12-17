@@ -84,8 +84,9 @@ fn expand_struct(
 
 /// Build the field initializers and collect their where predicates.
 ///
-/// The reads initialize the struct literal and bind no locals, so a field
-/// named `prefix` or `row` cannot shadow the parameters of `from_row`.
+/// The reads initialize the struct literal directly and bind no field to a
+/// local, so a field named `prefix` or `row` cannot shadow the parameters of
+/// `from_row`.
 fn read_fields(
     container: &core::RowContainer,
     fields: &ast::Fields<core::RowField>,

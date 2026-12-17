@@ -1194,12 +1194,12 @@ fn prepare(conn: &mut ConnectionState, query: &str) -> Result<Prepared> {
     let mut columns: Option<Vec<String>> = None;
     let mut statements = 0;
 
-    while let Some(prepared) = statement.prepare_next(&conn.handle)? {
+    while let Some(mut prepared) = statement.prepare_next(&conn.handle)? {
         statements += 1;
         if columns.is_none() {
             columns = Some(
                 prepared
-                    .columns
+                    .columns()?
                     .decls
                     .iter()
                     .map(|(name, _)| name.as_ref().to_owned())

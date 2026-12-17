@@ -73,25 +73,39 @@ impl Columns {
             reprepares: statement.reprepare_count(),
         })
     }
+
+    /// Read the columns again if SQLite has prepared `statement` again since
+    /// the last read.
+    ///
+    /// A schema change makes SQLite prepare a statement again in a step, and
+    /// the result columns can change with it. The step that does so need not
+    /// give a row.
+    fn refresh(&mut self, statement: &StatementHandle) -> Result<()> {
+        if statement.reprepare_count() != self.reprepares {
+            *self = Self::read(statement)?;
+        }
+        Ok(())
+    }
 }
 
 /// Prepared statement metadata for the current statement.
 pub struct PreparedStatement<'a> {
     /// Statement handle.
     pub(crate) handle: &'a mut StatementHandle,
-    /// Result columns of the statement.
-    pub(crate) columns: &'a mut Columns,
+    /// Result columns of the statement. Each read goes through `refresh`.
+    columns: &'a mut Columns,
 }
 
 impl PreparedStatement<'_> {
+    /// Return the result columns, as SQLite last prepared the statement.
+    pub(crate) fn columns(&mut self) -> Result<&Columns> {
+        self.columns.refresh(self.handle)?;
+        Ok(self.columns)
+    }
+
     /// Build the row at the current step.
-    ///
-    /// A schema change makes SQLite prepare the statement again in a step, and
-    /// the result columns can change with it, so they are read again first.
     pub(crate) fn row(&mut self) -> Result<Row> {
-        if self.handle.reprepare_count() != self.columns.reprepares {
-            *self.columns = Columns::read(self.handle)?;
-        }
+        self.columns.refresh(self.handle)?;
         Row::current(self.handle, &self.columns.decls, &self.columns.names)
     }
 }
