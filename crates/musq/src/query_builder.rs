@@ -12,11 +12,11 @@ use crate::{
 /// Incrementally build a SQL query with bound parameters.
 pub struct QueryBuilder {
     /// Accumulated SQL string.
-    pub(crate) sql: String,
+    sql: String,
     /// Bound arguments.
-    pub(crate) arguments: Arguments,
+    arguments: Arguments,
     /// Whether the query is tainted with raw SQL.
-    pub(crate) tainted: bool,
+    tainted: bool,
 }
 
 impl QueryBuilder {

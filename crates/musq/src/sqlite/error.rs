@@ -173,11 +173,6 @@ sqlite_result_codes! {
 }
 
 impl ExtendedErrCode {
-    /// Convert a raw SQLite error code into an extended code.
-    fn from_code(code: i32) -> Self {
-        Self::from_raw(code)
-    }
-
     /// Returns `true` when this extended code represents a busy condition.
     pub(crate) fn is_busy(&self) -> bool {
         matches!(
@@ -215,7 +210,7 @@ impl SqliteError {
         let extended = if code & 255 == code {
             None
         } else {
-            Some(ExtendedErrCode::from_code(code))
+            Some(ExtendedErrCode::from_raw(code))
         };
         Self {
             primary,

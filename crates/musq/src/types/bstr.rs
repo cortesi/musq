@@ -1,7 +1,6 @@
 #[doc(no_inline)]
 pub use bstr::{BStr, BString, ByteSlice};
 
-/// Conversions between `bstr` types and SQL types.
 use crate::{
     SqliteDataType, Value,
     decode::Decode,

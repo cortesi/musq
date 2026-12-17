@@ -116,7 +116,7 @@ impl PoolInner {
     }
 
     /// Future that resolves when the pool closes.
-    pub(crate) fn close_event(&self) -> impl Future<Output = ()> + '_ {
+    pub(super) fn close_event(&self) -> impl Future<Output = ()> + '_ {
         let mut rx = self.on_closed.subscribe();
         async move {
             rx.wait_for(|&closed| closed).await.ok();

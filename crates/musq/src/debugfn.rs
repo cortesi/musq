@@ -1,6 +1,6 @@
 use std::{
     fmt::{self, Debug, Formatter},
-    ops::{Deref, DerefMut},
+    ops::Deref,
 };
 
 /// A wrapper for `Fn`s that provides a debug impl that just says "Function".
@@ -11,12 +11,6 @@ impl<F: ?Sized> Deref for DebugFn<F> {
 
     fn deref(&self) -> &Self::Target {
         &self.0
-    }
-}
-
-impl<F: ?Sized> DerefMut for DebugFn<F> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
     }
 }
 

@@ -18,7 +18,7 @@ pub struct Row {
     /// Column names and declared types in index order.
     columns: Arc<[ColumnDecl]>,
     /// Column name lookup table.
-    pub(crate) column_names: Arc<HashMap<Arc<str>, usize>>,
+    column_names: Arc<HashMap<Arc<str>, usize>>,
 }
 
 impl Row {
