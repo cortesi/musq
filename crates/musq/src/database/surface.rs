@@ -150,19 +150,12 @@ impl QuerySurface {
     /// Attach a human-readable description to `column` of view `view`.
     #[must_use]
     pub fn describe_column(
-        mut self,
+        self,
         view: impl Into<String>,
         column: impl Into<String>,
         description: impl Into<String>,
     ) -> Self {
-        let view_key = view.into().to_ascii_lowercase();
-        let col_key = column.into().to_ascii_lowercase();
-        self.view_metadata
-            .entry(view_key)
-            .or_default()
-            .columns
-            .insert(col_key, description.into());
-        self
+        self.describe_columns(view, [(column, description)])
     }
 
     /// Attach human-readable descriptions to multiple columns of view `view`.
