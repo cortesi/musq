@@ -415,9 +415,9 @@ impl ReadOnlySandbox {
             .iter()
             .find(|view| view.eq_ignore_ascii_case(name))
         else {
-            return Err(Error::Sandbox(SandboxError::Rejected(format!(
+            return Err(rejected(format!(
                 "view `{name}` is not exposed by this sandbox"
-            ))));
+            )));
         };
 
         let mut conn = self.open_conn(&SandboxQueryOptions::new()).await?;
@@ -540,15 +540,11 @@ pub fn validate_single_statement(sql: &str) -> Result<()> {
             continue;
         }
         if saw_semicolon {
-            return Err(Error::Sandbox(SandboxError::Rejected(
-                "multi-statement SQL is not allowed".to_owned(),
-            )));
+            return Err(rejected("multi-statement SQL is not allowed"));
         }
         if ch == b';' {
             if !saw_token {
-                return Err(Error::Sandbox(SandboxError::Rejected(
-                    "empty SQL statement".to_owned(),
-                )));
+                return Err(rejected("empty SQL statement"));
             }
             saw_semicolon = true;
             pos += 1;
@@ -559,9 +555,7 @@ pub fn validate_single_statement(sql: &str) -> Result<()> {
     }
 
     if !saw_token {
-        return Err(Error::Sandbox(SandboxError::Rejected(
-            "empty SQL statement".to_owned(),
-        )));
+        return Err(rejected("empty SQL statement"));
     }
     Ok(())
 }
@@ -584,9 +578,7 @@ fn skip_comment(bytes: &[u8], pos: usize) -> Result<Option<usize>> {
             }
             cursor += 1;
         }
-        return Err(Error::Sandbox(SandboxError::Rejected(
-            "unterminated block comment in SQL".to_owned(),
-        )));
+        return Err(rejected("unterminated block comment in SQL"));
     }
     Ok(None)
 }
@@ -1273,9 +1265,9 @@ async fn introspect_allowed_schema(
     introspect_view_schema(conn, surface, allowed_name)
         .await?
         .ok_or_else(|| {
-            Error::Sandbox(SandboxError::Rejected(format!(
+            rejected(format!(
                 "allowlisted view `{allowed_name}` does not exist in temp schema"
-            )))
+            ))
         })
 }
 
@@ -1447,9 +1439,9 @@ fn check_stub_shapes(views: &[ViewShape], stubs: &[ViewShape]) -> Result<()> {
     if stubs.iter().all(|stub| stub.columns.is_some()) && outline(views) == outline(stubs) {
         Ok(())
     } else {
-        Err(Error::Sandbox(SandboxError::Rejected(
-            "a stub of a sandbox view does not have the columns of its view".to_owned(),
-        )))
+        Err(rejected(
+            "a stub of a sandbox view does not have the columns of its view",
+        ))
     }
 }
 
@@ -1457,10 +1449,10 @@ fn check_stub_shapes(views: &[ViewShape], stubs: &[ViewShape]) -> Result<()> {
 /// `temp.sqlite_schema`, which SQLite starts with `CREATE VIEW` and the name.
 fn temp_view_ddl(view: &ViewShape) -> Result<String> {
     let definition = view.sql.strip_prefix("CREATE VIEW ").ok_or_else(|| {
-        Error::Sandbox(SandboxError::Rejected(format!(
+        rejected(format!(
             "the stored text of sandbox view `{}` does not start with `CREATE VIEW`",
             view.name
-        )))
+        ))
     })?;
     // The line break ends a line comment at the end of the text.
     Ok(format!("CREATE TEMP VIEW {definition}\n;\n"))
@@ -1485,9 +1477,9 @@ async fn restore_views(
     if temp_view_texts(conn).await? == before {
         Ok(())
     } else {
-        Err(Error::Sandbox(SandboxError::Rejected(
-            "the sandbox views are not the same after the names pass".to_owned(),
-        )))
+        Err(rejected(
+            "the sandbox views are not the same after the names pass",
+        ))
     }
 }
 
@@ -1554,9 +1546,7 @@ async fn compile_one_statement(
     clear_denial(last_denial);
     Ok(match conn.prepare_described(sql).await {
         Ok(prepared) if prepared.statements == 1 => Ok(prepared.columns),
-        Ok(_) => Err(Error::Sandbox(SandboxError::Rejected(
-            "multi-statement SQL is not allowed".to_owned(),
-        ))),
+        Ok(_) => Err(rejected("multi-statement SQL is not allowed")),
         Err(err) => Err(err),
     })
 }
@@ -1754,9 +1744,9 @@ async fn query_in_two_passes(
     restored?;
 
     if conn.is_autocommit().await? {
-        return Err(Error::Sandbox(SandboxError::Rejected(
-            "the read transaction of the sandbox query ended before the run".to_owned(),
-        )));
+        return Err(rejected(
+            "the read transaction of the sandbox query ended before the run",
+        ));
     }
     StatementLimits::of(options).set(conn).await?;
     let policy = AuthorizerPolicy::from_surface_for_query(
@@ -1894,22 +1884,22 @@ fn reject_colliding_cte_names(
 ) -> Result<()> {
     for def in cte_defs {
         if contains_ascii_ci(allowed_views, &def.name) || contains_ascii_ci(temp_views, &def.name) {
-            return Err(Error::Sandbox(SandboxError::Rejected(format!(
+            return Err(rejected(format!(
                 "CTE `{}` collides with a sandbox view",
                 def.name
-            ))));
+            )));
         }
         if is_forbidden_catalog_table(&def.name) {
-            return Err(Error::Sandbox(SandboxError::Rejected(format!(
+            return Err(rejected(format!(
                 "CTE `{}` collides with a forbidden catalog table",
                 def.name
-            ))));
+            )));
         }
         if is_builtin_table_function(&def.name) {
-            return Err(Error::Sandbox(SandboxError::Rejected(format!(
+            return Err(rejected(format!(
                 "CTE `{}` collides with a built-in table function",
                 def.name
-            ))));
+            )));
         }
     }
     Ok(())
@@ -1932,14 +1922,14 @@ async fn reject_colliding_main_objects(
     let mut main_tables = Vec::new();
     for (obj_type, obj_name) in main_objects {
         if obj_type == "view" && contains_ascii_ci(allowed_views, &obj_name) {
-            return Err(Error::Sandbox(SandboxError::Rejected(format!(
+            return Err(rejected(format!(
                 "main schema contains view `{obj_name}` colliding with sandbox TEMP view"
-            ))));
+            )));
         }
         if is_builtin_table_function(&obj_name) {
-            return Err(Error::Sandbox(SandboxError::Rejected(format!(
+            return Err(rejected(format!(
                 "main schema contains {obj_type} `{obj_name}` colliding with built-in table function"
-            ))));
+            )));
         }
         if obj_type == "table" {
             main_tables.push(obj_name);
@@ -1964,9 +1954,9 @@ async fn reject_nameless_columns(conn: &Connection, count_only_tables: &[String]
             nameless |= row.get_value::<String>("name")?.is_empty();
         }
         if nameless {
-            return Err(Error::Sandbox(SandboxError::Rejected(format!(
+            return Err(rejected(format!(
                 "count-only table `{table}` has a column with an empty name"
-            ))));
+            )));
         }
     }
     Ok(())
@@ -2069,7 +2059,7 @@ fn map_sandbox_error(
                 denial.message = sqlite.message.clone();
                 return Error::Sandbox(SandboxError::Denied(Box::new(denial)));
             }
-            return Error::Sandbox(SandboxError::Rejected(sqlite.message.clone()));
+            return rejected(sqlite.message.clone());
         }
         if sqlite.primary == PrimaryErrCode::TooBig
             || sqlite.message.contains("too large")
@@ -2090,6 +2080,11 @@ fn map_interruption(err: Error, deadline: QueryDeadline) -> Error {
         }
         _ => err,
     }
+}
+
+/// Return the error of a query that the sandbox rejects before SQLite runs it.
+fn rejected(message: impl Into<String>) -> Error {
+    Error::Sandbox(SandboxError::Rejected(message.into()))
 }
 
 /// Return the error of a query that ran out of `timeout`.
