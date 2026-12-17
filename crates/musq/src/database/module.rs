@@ -11,7 +11,8 @@ use futures_core::future::BoxFuture;
 
 use super::surface::QuerySurface;
 use crate::{
-    Connection, Error, ModuleError, Pool, Result, Transaction, query, query_as, query_scalar,
+    Connection, Error, ModuleError, Pool, Result, Transaction,
+    query::{QueryExecutor, query, query_as, query_scalar},
 };
 
 /// Registry entry recorded in `_musq_modules`.
@@ -315,7 +316,7 @@ fn mount_step(meta: ModuleMeta, installed: &[ModuleRecord]) -> Result<MountStep>
 /// an upgrade, a refusal, or a failed read. That transaction decides again, and
 /// returns each refusal and each error, so a mount needs only the writer.
 pub async fn done_mount_from_pool<M: Module>(pool: &Pool) -> Option<ModuleRecord> {
-    let installed = load_modules_from_pool(pool).await.ok()?;
+    let installed = load_modules(pool).await.ok()?;
     match mount_step(ModuleMeta::of::<M>(), &installed) {
         Ok(MountStep::Done(record)) => Some(record),
         Ok(MountStep::Install | MountStep::Upgrade(_)) | Err(_) => None,
@@ -332,7 +333,7 @@ pub(super) async fn done_mounts_from_pool(
     pool: &Pool,
     specs: &[ModuleSpec],
 ) -> Option<Vec<ModuleRecord>> {
-    let installed = load_modules_from_pool(pool).await.ok()?;
+    let installed = load_modules(pool).await.ok()?;
     let mut records = Vec::with_capacity(specs.len());
     for spec in specs {
         match mount_step(spec.meta, &installed) {
@@ -350,7 +351,7 @@ pub async fn mount_in_tx<M: Module>(
     meta_json: &str,
 ) -> Result<ModuleRecord> {
     let meta = ModuleMeta::of::<M>();
-    let installed = load_modules_in_tx(tx).await?;
+    let installed = load_modules(&**tx).await?;
     match mount_step(meta, &installed)? {
         MountStep::Done(existing) => Ok(existing),
         MountStep::Install => install_module_in_tx::<M>(tx, meta, meta_json).await,
@@ -372,7 +373,7 @@ pub(super) async fn mount_specs_in_tx(
 ) -> Result<Vec<ModuleRecord>> {
     let mut records = Vec::with_capacity(specs.len());
     for spec in specs {
-        let installed = load_modules_in_tx(tx).await?;
+        let installed = load_modules(&**tx).await?;
         let record = match mount_step(spec.meta, &installed)? {
             MountStep::Done(existing) => existing,
             MountStep::Install => {
@@ -430,7 +431,7 @@ async fn finish_install_in_tx(
     .execute(&**tx)
     .await?;
 
-    load_module_in_tx(tx, meta.id).await?.ok_or_else(|| {
+    load_module(&**tx, meta.id).await?.ok_or_else(|| {
         Error::Protocol(format!(
             "module `{}` missing from `_musq_modules` immediately after install",
             meta.id
@@ -483,7 +484,7 @@ async fn finish_upgrade_in_tx(
     .execute(&**tx)
     .await?;
 
-    load_module_in_tx(tx, meta.id).await?.ok_or_else(|| {
+    load_module(&**tx, meta.id).await?.ok_or_else(|| {
         Error::Protocol(format!(
             "module `{}` missing from `_musq_modules` immediately after migration",
             meta.id
@@ -724,20 +725,7 @@ pub async fn list_modules_from_pool(pool: &Pool) -> Result<Vec<ModuleRecord>> {
     if !modules_table_exists(pool).await? {
         return Ok(Vec::new());
     }
-    load_modules_from_pool(pool).await
-}
-
-/// Load all rows of `_musq_modules` using `pool`. The table must exist, as it
-/// does on each writable host.
-async fn load_modules_from_pool(pool: &Pool) -> Result<Vec<ModuleRecord>> {
-    let rows: Vec<RawModuleRow> = query_as(
-        "SELECT module_id, table_prefix, schema_version, installed_at, meta_json
-         FROM _musq_modules
-         ORDER BY module_id ASC",
-    )
-    .fetch_all(pool)
-    .await?;
-    rows.into_iter().map(decode_module_row).collect()
+    load_modules(pool).await
 }
 
 /// Load one module record by `module_id` from `pool`, returning `None` if
@@ -746,15 +734,7 @@ pub async fn load_module_from_pool(pool: &Pool, module_id: &str) -> Result<Optio
     if !modules_table_exists(pool).await? {
         return Ok(None);
     }
-    let row: Option<RawModuleRow> = query_as(
-        "SELECT module_id, table_prefix, schema_version, installed_at, meta_json
-         FROM _musq_modules
-         WHERE module_id = ?",
-    )
-    .bind(module_id)
-    .fetch_optional(pool)
-    .await?;
-    row.map(decode_module_row).transpose()
+    load_module(pool, module_id).await
 }
 
 /// Verify that module `M` is installed in `pool` with matching prefix and an
@@ -783,30 +763,32 @@ pub async fn verify_module_from_pool<M: Module>(pool: &Pool) -> Result<ModuleRec
 }
 
 /// Return `true` when `_musq_modules` exists in `sqlite_schema`.
-async fn modules_table_exists(pool: &Pool) -> Result<bool> {
+pub(super) async fn modules_table_exists(executor: impl QueryExecutor) -> Result<bool> {
     let count: i64 = query_scalar(
         "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name = '_musq_modules'",
     )
-    .fetch_one(pool)
+    .fetch_one(executor)
     .await?;
     Ok(count > 0)
 }
 
-/// Load all rows from `_musq_modules` inside an active write transaction.
-async fn load_modules_in_tx(tx: &Transaction<&mut Connection>) -> Result<Vec<ModuleRecord>> {
+/// Load all rows of `_musq_modules`. The table must exist, as it does on each
+/// writable host.
+async fn load_modules(executor: impl QueryExecutor) -> Result<Vec<ModuleRecord>> {
     let rows: Vec<RawModuleRow> = query_as(
         "SELECT module_id, table_prefix, schema_version, installed_at, meta_json
          FROM _musq_modules
          ORDER BY module_id ASC",
     )
-    .fetch_all(&**tx)
+    .fetch_all(executor)
     .await?;
     rows.into_iter().map(decode_module_row).collect()
 }
 
-/// Load one row from `_musq_modules` inside an active write transaction.
-async fn load_module_in_tx(
-    tx: &Transaction<&mut Connection>,
+/// Load the row of `module_id` from `_musq_modules`, or `None` when there is
+/// none. The table must exist.
+async fn load_module(
+    executor: impl QueryExecutor,
     module_id: &str,
 ) -> Result<Option<ModuleRecord>> {
     let row: Option<RawModuleRow> = query_as(
@@ -815,7 +797,7 @@ async fn load_module_in_tx(
          WHERE module_id = ?",
     )
     .bind(module_id)
-    .fetch_optional(&**tx)
+    .fetch_optional(executor)
     .await?;
     row.map(decode_module_row).transpose()
 }

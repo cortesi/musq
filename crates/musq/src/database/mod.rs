@@ -716,12 +716,7 @@ async fn writable_database_ready(pool: &Pool, path: &Path, options: &DatabaseOpt
         return false;
     };
     let ready = async {
-        let has_modules: i64 = query_scalar(
-            "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name = '_musq_modules'",
-        )
-        .fetch_one(&*tx)
-        .await?;
-        if has_modules == 0 {
+        if !module::modules_table_exists(&*tx).await? {
             return Ok(false);
         }
         if options.stamp_header_if_fresh
