@@ -571,8 +571,7 @@ impl WorkerSession {
             }
             #[cfg(test)]
             Command::ClearCache { tx } => {
-                self.conn.statements.clear();
-                update_cached_statements_size(&self.conn, &self.shared.cached_statements_size);
+                self.clear_statements();
                 tx.send(()).ok();
             }
             Command::Shutdown { tx } => {
@@ -785,8 +784,7 @@ impl WorkerSession {
                 // referenced.
                 unsafe { sqlite_hooks::drop_authorizer(prev) };
             }
-            self.conn.statements.clear();
-            update_cached_statements_size(&self.conn, &self.shared.cached_statements_size);
+            self.clear_statements();
         });
         tx.send(res.map_err(Error::from)).ok();
     }
@@ -801,8 +799,7 @@ impl WorkerSession {
                 // longer referenced.
                 unsafe { sqlite_hooks::drop_authorizer(prev) };
             }
-            self.conn.statements.clear();
-            update_cached_statements_size(&self.conn, &self.shared.cached_statements_size);
+            self.clear_statements();
         });
         tx.send(res.map_err(Error::from)).ok();
     }
@@ -817,10 +814,15 @@ impl WorkerSession {
         let db = self.conn.handle.as_ptr();
         // SAFETY: the worker owns a live SQLite connection handle.
         let res = unsafe { register_function(db, function) }.inspect(|()| {
-            self.conn.statements.clear();
-            update_cached_statements_size(&self.conn, &self.shared.cached_statements_size);
+            self.clear_statements();
         });
         tx.send(res).ok();
+    }
+
+    /// Clear cached statements and publish the new cache size.
+    fn clear_statements(&mut self) {
+        self.conn.statements.clear();
+        update_cached_statements_size(&self.conn, &self.shared.cached_statements_size);
     }
 
     /// Remove SQLite hooks and free their userdata.
