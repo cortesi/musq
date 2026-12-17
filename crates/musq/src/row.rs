@@ -146,7 +146,7 @@ impl Row {
 
     /// Returns `true` if this row has no columns.
     pub fn is_empty(&self) -> bool {
-        self.columns.len() == 0
+        self.values.is_empty()
     }
 
     /// Return the number of columns in this row.
