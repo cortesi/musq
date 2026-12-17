@@ -1784,6 +1784,18 @@ mod tests {
             other => panic!("expected SandboxError::Denied, got {other:?}"),
         }
 
+        db.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_immutable_sandbox_refuses_a_live_wal_and_reads_its_archive() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let db_path = dir.path().join("immutable.db");
+        let db = seed_db(&db_path, "imm").await?;
+        let empty = BTreeMap::new();
+        let opts = SandboxQueryOptions::new();
+
         ensure_no_live_wal(&db_path).expect_err("live WAL sidecars refused");
         let imm_live = ReadOnlySandbox::from_surface(&db_path, true, db.query_surface());
         let wal_err = imm_live.query("SELECT 1", &empty, &opts).await.unwrap_err();
