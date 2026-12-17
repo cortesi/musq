@@ -290,15 +290,7 @@ impl Database {
             ensure_no_live_wal(path)?;
         }
 
-        let musq = Musq::new()
-            .read_only(true)
-            .immutable(immutable)
-            .busy_timeout(options.busy_timeout)
-            .max_connections(options.max_connections)
-            .acquire_timeout(options.acquire_timeout)
-            .pragma("temp_store", "FILE")
-            .pragma("cache_size", &options.cache_size_kib.to_string())
-            .pragma("mmap_size", &options.mmap_size_bytes.to_string());
+        let musq = host_musq(&options).read_only(true).immutable(immutable);
 
         let pool = musq.open(path).await?;
         let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
@@ -600,12 +592,18 @@ impl Database {
 
 /// Build the standard writable [`Musq`] configuration from [`DatabaseOptions`].
 fn build_writable_musq(options: &DatabaseOptions) -> Musq {
-    Musq::new()
+    host_musq(options)
         .create_if_missing(true)
-        .busy_timeout(options.busy_timeout)
         .foreign_keys(true)
         .journal_mode(JournalMode::Wal)
         .synchronous(Synchronous::Normal)
+}
+
+/// Return the settings that the read pool of each host takes from `options`:
+/// timeouts, pool size, and cache tuning.
+fn host_musq(options: &DatabaseOptions) -> Musq {
+    Musq::new()
+        .busy_timeout(options.busy_timeout)
         .max_connections(options.max_connections)
         .acquire_timeout(options.acquire_timeout)
         .pragma("temp_store", "FILE")
@@ -845,16 +843,22 @@ fn ensure_existing_nonempty_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Probe an existing database read-only to confirm it is a readable SQLite file
-/// whose headers satisfy `options`, without mutating the file on disk.
-async fn probe_existing_sqlite(path: &Path, options: &DatabaseOptions) -> Result<()> {
-    let probe = Musq::new()
+/// Open a one-connection read-only pool on `path`, to probe the file without
+/// writing to it.
+async fn open_probe(path: &Path, options: &DatabaseOptions) -> Result<Pool> {
+    Musq::new()
         .read_only(true)
         .busy_timeout(options.busy_timeout)
         .max_connections(1)
         .acquire_timeout(options.acquire_timeout)
         .open(path)
-        .await?;
+        .await
+}
+
+/// Probe an existing database read-only to confirm it is a readable SQLite file
+/// whose headers satisfy `options`, without mutating the file on disk.
+async fn probe_existing_sqlite(path: &Path, options: &DatabaseOptions) -> Result<()> {
+    let probe = open_probe(path, options).await?;
     let check = async {
         let _: i64 = query_scalar("SELECT COUNT(*) FROM sqlite_schema")
             .fetch_one(&probe)
@@ -877,13 +881,7 @@ pub async fn probe_existing_with_module<M: Module>(
             module_id: M::ID.to_owned(),
         }));
     }
-    let probe = Musq::new()
-        .read_only(true)
-        .busy_timeout(options.busy_timeout)
-        .max_connections(1)
-        .acquire_timeout(options.acquire_timeout)
-        .open(path)
-        .await?;
+    let probe = open_probe(path, options).await?;
     let check = async {
         module::verify_module_from_pool::<M>(&probe).await?;
         verify_header(&probe, path, options).await
