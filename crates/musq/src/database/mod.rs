@@ -670,7 +670,7 @@ fn ensure_parent_dir(path: &Path) -> Result<()> {
 /// `journal_mode = WAL` to a brand-new database file before its first page is
 /// written.
 async fn bootstrap_new_wal_file(path: &Path, busy_timeout: Duration) -> Result<()> {
-    let existed = path.exists() && fs::metadata(path).is_ok_and(|meta| meta.len() > 0);
+    let existed = fs::metadata(path).is_ok_and(|meta| meta.len() > 0);
     if existed {
         return Ok(());
     }
