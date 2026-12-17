@@ -113,7 +113,7 @@ Placeholders:
 
 | Placeholder                       | Expansion                                                     |
 | --------------------------------- | ------------------------------------------------------------- |
-| `{expr}`, `{}`                    | one bound parameter                                           |
+| `{name}`, `{}`                    | one bound parameter                                           |
 | `{values:list}`                   | `?, ?, ?` — one parameter per element, for `IN (...)`. An empty list yields `IN ()` (false) and `NOT IN ()` (true for every row) |
 | `{ident:expr}`                    | one quoted identifier                                         |
 | `{idents:list}`                   | comma-separated quoted identifiers                            |

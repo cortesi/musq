@@ -257,7 +257,7 @@ pub fn check_row_attrs(container: &RowContainer) -> syn::Result<()> {
     Ok(())
 }
 
-/// Parsed inputs for repr enum derives.
+/// Parsed inputs for the `Encode`, `Decode`, and `Codec` derives.
 #[derive(Debug, FromDeriveInput)]
 #[darling(attributes(musq))]
 pub struct TypeContainer {
@@ -265,7 +265,7 @@ pub struct TypeContainer {
     pub ident: syn::Ident,
     /// Generic parameters.
     pub generics: syn::Generics,
-    /// Parsed enum data.
+    /// Parsed enum variants or newtype field.
     pub data: ast::Data<TypeVariant, TypeField>,
 
     /// Rename rule to apply to variants.
@@ -301,7 +301,7 @@ pub fn variant_name(container: &TypeContainer, variant: &TypeVariant) -> String 
     })
 }
 
-/// Parsed attributes for a single enum field.
+/// Parsed attributes for the field of a newtype struct.
 #[derive(Debug, FromField)]
 #[darling(attributes(musq))]
 pub struct TypeField {

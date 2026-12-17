@@ -102,7 +102,7 @@ fn expand_struct(
     let generics = &container.generics;
     let (_, ty_generics, _) = generics.split_for_impl();
 
-    // add db type for impl generics & where clause
+    // add the Encode bound to the where clause
     let mut generics = generics.clone();
 
     generics

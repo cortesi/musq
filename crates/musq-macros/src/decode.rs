@@ -23,7 +23,7 @@ fn expand_struct(
     let generics = &container.generics;
     let (_, ty_generics, _) = generics.split_for_impl();
 
-    // add db type for impl generics & where clause
+    // add a fresh lifetime and the Decode bound
     let mut generics = generics.clone();
     let lifetime = core::add_fresh_lifetime(&mut generics);
     generics
