@@ -200,7 +200,7 @@ mod tests {
             Some(PrimaryErrCode::Auth)
         );
 
-        // Replacing or clearing the authorizer leaves the connection usable.
+        // Clearing the authorizer leaves the connection usable.
         conn.clear_authorizer().await?;
         let count: i64 = query_scalar("SELECT COUNT(*) FROM t")
             .fetch_one(&conn)

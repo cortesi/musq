@@ -2280,13 +2280,14 @@ mod tests {
         execute_on_sandbox_conn(conn, surface, sql, params, options, deadline).await
     }
 
-    /// Open a connection with one table and the `TEMP` views of `ddl`.
-    async fn conn_with_views(ddl: &str) -> anyhow::Result<Connection> {
+    /// Open a connection with the table `items`, then run `sql` on it, such as
+    /// the DDL of `TEMP` views.
+    async fn conn_with_views(sql: &str) -> anyhow::Result<Connection> {
         let conn = Connection::connect_with(&sandbox_musq()).await?;
         query("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL)")
             .execute(&conn)
             .await?;
-        query(ddl).execute(&conn).await?;
+        query(sql).execute(&conn).await?;
         Ok(conn)
     }
 

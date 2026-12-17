@@ -518,7 +518,7 @@ mod tests {
     async fn read_only_discovery_on_legacy_db_without_registry_table() -> anyhow::Result<()> {
         let dir = tempdir()?;
         let legacy_path = dir.path().join("legacy.db");
-        let pool = musq::Musq::new()
+        let pool = Musq::new()
             .create_if_missing(true)
             .open(&legacy_path)
             .await?;

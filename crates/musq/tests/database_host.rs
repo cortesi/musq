@@ -372,7 +372,7 @@ mod tests {
         .await?;
 
         // Hold an active reader connection while exporting mid-WAL.
-        let _reader = db.pool().acquire().await?;
+        let reader = db.pool().acquire().await?;
         db.export_archive(&archive_path).await?;
 
         assert!(archive_path.exists());
@@ -391,7 +391,7 @@ mod tests {
         assert_eq!(count, 50);
 
         archived.close().await?;
-        drop(_reader);
+        drop(reader);
         db.close().await?;
         Ok(())
     }
