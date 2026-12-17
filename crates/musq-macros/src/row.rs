@@ -1,7 +1,7 @@
 use darling::{FromDeriveInput, ast};
 use proc_macro2::TokenStream;
 use quote::quote;
-use syn::{DeriveInput, Expr, Stmt, parse_quote};
+use syn::{DeriveInput, Expr, FieldValue, parse_quote};
 
 use super::core;
 
@@ -57,21 +57,18 @@ fn expand_struct(
     };
 
     let mut predicates = Vec::new();
-    let reads = read_stmts(container, fields, &mut predicates, &lifetime, &musq);
+    let reads = read_fields(container, fields, &mut predicates, &lifetime, &musq);
     let null_checks = null_check_exprs(container, fields, &lifetime, &musq);
     generics.make_where_clause().predicates.extend(predicates);
 
     let (impl_generics, _, where_clause) = generics.split_for_impl();
-    let names = fields.iter().map(|field| &field.ident);
 
     Ok(quote!(
         #[automatically_derived]
         impl #impl_generics #musq::FromRow<#lifetime> for #ident #ty_generics #where_clause {
             fn from_row(prefix: &str, row: &#lifetime #musq::Row) -> #musq::Result<Self> {
-                #(#reads)*
-
                 ::std::result::Result::Ok(#ident {
-                    #(#names),*
+                    #(#reads),*
                 })
             }
         }
@@ -85,24 +82,25 @@ fn expand_struct(
     ))
 }
 
-/// Build the field read statements and collect their where predicates.
-fn read_stmts(
+/// Build the field initializers and collect their where predicates.
+///
+/// The reads initialize the struct literal and bind no locals, so a field
+/// named `prefix` or `row` cannot shadow the parameters of `from_row`.
+fn read_fields(
     container: &core::RowContainer,
     fields: &ast::Fields<core::RowField>,
     predicates: &mut Vec<syn::WherePredicate>,
     lifetime: &syn::Lifetime,
     musq: &syn::Path,
-) -> Vec<Stmt> {
+) -> Vec<FieldValue> {
     fields
         .iter()
-        .filter_map(|field| -> Option<Stmt> {
+        .filter_map(|field| -> Option<FieldValue> {
             let id = field.ident.as_ref()?;
             let ty = &field.ty;
 
             if field.skip {
-                return Some(parse_quote!(
-                    let #id: #ty = ::std::default::Default::default();
-                ));
+                return Some(parse_quote!(#id: ::std::default::Default::default()));
             }
 
             let expr: Expr = if field.flatten {
@@ -151,17 +149,15 @@ fn read_stmts(
 
             if field.default {
                 Some(parse_quote!(
-                   let #id: #ty = #expr.or_else(|e| match e {
+                   #id: #expr.or_else(|e| match e {
                        #musq::Error::ColumnNotFound(_) => {
                            ::std::result::Result::Ok(::std::default::Default::default())
                        },
                        e => ::std::result::Result::Err(e)
-                   })?;
+                   })?
                 ))
             } else {
-                Some(parse_quote!(
-                    let #id: #ty = #expr?;
-                ))
+                Some(parse_quote!(#id: #expr?))
             }
         })
         .collect()

@@ -320,6 +320,31 @@ mod tests {
         Ok(())
     }
 
+    #[derive(Debug, PartialEq, FromRow)]
+    struct ParameterNames {
+        prefix: String,
+        row: String,
+        number: i32,
+    }
+
+    #[tokio::test]
+    async fn fields_may_share_the_names_of_the_from_row_parameters() -> anyhow::Result<()> {
+        let conn = connection().await?;
+        let fields: ParameterNames =
+            musq::query_as("SELECT 'p' as prefix, 'r' as row, 7 as number")
+                .fetch_one(&conn)
+                .await?;
+        assert_eq!(
+            fields,
+            ParameterNames {
+                prefix: "p".into(),
+                row: "r".into(),
+                number: 7,
+            }
+        );
+        Ok(())
+    }
+
     #[derive(Debug, PartialEq, musq::Codec)]
     #[musq(rename_all = "lower_case")]
     enum VariantRenamedEnum {
