@@ -605,6 +605,17 @@ pub(in crate::sqlite) unsafe fn column_count(stmt: *mut sqlite3_stmt) -> i32 {
     unsafe { ffi_sys::sqlite3_column_count(stmt) as i32 }
 }
 
+/// Wrapper around [`sqlite3_stmt_status`], without resetting the counter.
+///
+/// # Safety
+/// - `stmt` must be a valid prepared statement pointer.
+///
+/// See <https://www.sqlite.org/c3ref/stmt_status.html>
+#[inline]
+pub(in crate::sqlite) unsafe fn stmt_status(stmt: *mut sqlite3_stmt, op: c_int) -> i32 {
+    unsafe { ffi_sys::sqlite3_stmt_status(stmt, op, 0) }
+}
+
 /// Wrapper around [`sqlite3_stmt_readonly`].
 ///
 /// # Safety

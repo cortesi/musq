@@ -1200,6 +1200,7 @@ fn prepare(conn: &mut ConnectionState, query: &str) -> Result<Prepared> {
             columns = Some(
                 prepared
                     .columns
+                    .decls
                     .iter()
                     .map(|(name, _)| name.as_ref().to_owned())
                     .collect(),

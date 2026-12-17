@@ -72,7 +72,7 @@ impl Iterator for ExecuteIter<'_> {
     type Item = Result<Either<QueryResult, Row>>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let statement = if self.goto_next {
+        let mut statement = if self.goto_next {
             let statement = match self.statement.prepare_next(self.handle) {
                 Ok(Some(statement)) => statement,
                 Ok(None) => return None,
@@ -104,10 +104,7 @@ impl Iterator for ExecuteIter<'_> {
                     logger.inc_rows_returned();
                 }
 
-                match Row::current(statement.handle, statement.columns, statement.column_names) {
-                    Ok(row) => Some(Ok(Either::Right(row))),
-                    Err(e) => Some(Err(e)),
-                }
+                Some(statement.row().map(Either::Right))
             }
             Ok(false) => {
                 let last_insert_rowid = self.handle.last_insert_rowid();

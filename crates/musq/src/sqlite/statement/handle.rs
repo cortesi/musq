@@ -5,7 +5,7 @@ use std::{
     result::Result as StdResult,
 };
 
-use libsqlite3_sys::{SQLITE_ROW, sqlite3, sqlite3_stmt};
+use libsqlite3_sys::{SQLITE_ROW, SQLITE_STMTSTATUS_REPREPARE, sqlite3, sqlite3_stmt};
 
 use crate::sqlite::{error::SqliteError, ffi, type_info::SqliteDataType};
 
@@ -43,6 +43,14 @@ impl StatementHandle {
         // https://sqlite.org/c3ref/column_count.html
         // SAFETY: this handle owns a live prepared statement.
         unsafe { ffi::column_count(self.0.as_ptr()) as usize }
+    }
+
+    /// Return how many times SQLite has prepared this statement again, as it
+    /// does in a step after a schema change.
+    pub(crate) fn reprepare_count(&self) -> i32 {
+        // https://sqlite.org/c3ref/stmt_status.html
+        // SAFETY: this handle owns a live prepared statement.
+        unsafe { ffi::stmt_status(self.0.as_ptr(), SQLITE_STMTSTATUS_REPREPARE) }
     }
 
     /// Return the number of changes from the last statement.

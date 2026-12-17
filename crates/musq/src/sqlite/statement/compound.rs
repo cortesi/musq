@@ -10,7 +10,7 @@ use bytes::{Buf, Bytes};
 use libsqlite3_sys::{SQLITE_PREPARE_PERSISTENT, sqlite3_stmt};
 
 use crate::{
-    SqliteDataType,
+    Row, SqliteDataType,
     error::{Error, Result},
     sqlite::{ColumnDecl, connection::ConnectionHandle, ffi, statement::StatementHandle},
 };
@@ -34,21 +34,66 @@ pub struct CompoundStatement {
     /// Underlying SQLite handles for each inner statement.
     handles: Vec<StatementHandle>,
 
-    /// Column names and declared types for each statement, in index order.
-    columns: Vec<Arc<[ColumnDecl]>>,
+    /// Result columns of each statement, in index order.
+    columns: Vec<Columns>,
+}
 
-    /// Column name lookup tables for each statement.
-    column_names: Vec<Arc<HashMap<Arc<str>, usize>>>,
+/// The result columns of a statement, as SQLite last prepared it.
+#[derive(Debug)]
+pub struct Columns {
+    /// Column names and declared types in index order.
+    pub(crate) decls: Arc<[ColumnDecl]>,
+    /// Column name lookup table.
+    names: Arc<HashMap<Arc<str>, usize>>,
+    /// The re-prepare count of the statement when the columns were read.
+    reprepares: i32,
+}
+
+impl Columns {
+    /// Read the result columns of a statement.
+    fn read(statement: &StatementHandle) -> Result<Self> {
+        let num = statement.column_count();
+
+        let mut decls = Vec::with_capacity(num);
+        let mut names = HashMap::with_capacity(num);
+
+        for i in 0..num {
+            let name: Arc<str> = statement.column_name(i)?.into();
+            // A column without a declared type, such as an expression, has no
+            // type here.
+            let type_info = statement.column_decltype(i).unwrap_or(SqliteDataType::Null);
+
+            names.insert(Arc::clone(&name), i);
+            decls.push((name, type_info));
+        }
+
+        Ok(Self {
+            decls: Arc::from(decls),
+            names: Arc::new(names),
+            reprepares: statement.reprepare_count(),
+        })
+    }
 }
 
 /// Prepared statement metadata for the current statement.
 pub struct PreparedStatement<'a> {
     /// Statement handle.
     pub(crate) handle: &'a mut StatementHandle,
-    /// Column names and declared types in index order.
-    pub(crate) columns: &'a Arc<[ColumnDecl]>,
-    /// Column name lookup table.
-    pub(crate) column_names: &'a Arc<HashMap<Arc<str>, usize>>,
+    /// Result columns of the statement.
+    pub(crate) columns: &'a mut Columns,
+}
+
+impl PreparedStatement<'_> {
+    /// Build the row at the current step.
+    ///
+    /// A schema change makes SQLite prepare the statement again in a step, and
+    /// the result columns can change with it, so they are read again first.
+    pub(crate) fn row(&mut self) -> Result<Row> {
+        if self.handle.reprepare_count() != self.columns.reprepares {
+            *self.columns = Columns::read(self.handle)?;
+        }
+        Row::current(self.handle, &self.columns.decls, &self.columns.names)
+    }
 }
 
 impl CompoundStatement {
@@ -68,7 +113,6 @@ impl CompoundStatement {
             handles: Vec::new(),
             index: None,
             columns: Vec::new(),
-            column_names: Vec::new(),
         })
     }
 
@@ -90,25 +134,8 @@ impl CompoundStatement {
 
             match prepare_next_statement(conn, &mut self.tail)? {
                 Some(statement) => {
-                    let num = statement.column_count();
-
-                    let mut columns = Vec::with_capacity(num);
-                    let mut column_names = HashMap::with_capacity(num);
-
-                    for i in 0..num {
-                        let name: Arc<str> = statement.column_name(i)?.into();
-                        // No row exists before a step, so a column without a
-                        // declared type has no type here.
-                        let type_info =
-                            statement.column_decltype(i).unwrap_or(SqliteDataType::Null);
-
-                        column_names.insert(Arc::clone(&name), i);
-                        columns.push((name, type_info));
-                    }
-
+                    self.columns.push(Columns::read(&statement)?);
                     self.handles.push(statement);
-                    self.columns.push(Arc::from(columns));
-                    self.column_names.push(Arc::new(column_names));
                 }
                 None => {
                     // nothing more to prepare
@@ -126,8 +153,7 @@ impl CompoundStatement {
             .filter(|&idx| idx < self.handles.len())
             .map(move |idx| PreparedStatement {
                 handle: &mut self.handles[idx],
-                columns: &self.columns[idx],
-                column_names: &self.column_names[idx],
+                columns: &mut self.columns[idx],
             })
     }
 

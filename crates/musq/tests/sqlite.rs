@@ -1009,4 +1009,43 @@ mod tests {
 
         Ok(())
     }
+
+    #[tokio::test]
+    async fn a_cached_select_star_follows_a_schema_change() -> anyhow::Result<()> {
+        let conn = connection().await?;
+        query("CREATE TABLE shape (a INTEGER, b INTEGER, c INTEGER)")
+            .execute(&conn)
+            .await?;
+        query("INSERT INTO shape VALUES (1, 2, 3)")
+            .execute(&conn)
+            .await?;
+
+        let row = query("SELECT * FROM shape").fetch_one(&conn).await?;
+        assert_eq!(row.len(), 3);
+
+        query("ALTER TABLE shape ADD COLUMN d INTEGER DEFAULT 4")
+            .execute(&conn)
+            .await?;
+        let row = query("SELECT * FROM shape").fetch_one(&conn).await?;
+        assert_eq!(row.len(), 4);
+        assert_eq!(row.get_value::<i32>("d")?, 4);
+
+        query("ALTER TABLE shape DROP COLUMN b")
+            .execute(&conn)
+            .await?;
+        let row = query("SELECT * FROM shape").fetch_one(&conn).await?;
+        assert_eq!(row.len(), 3);
+        assert_eq!(row.get_value::<i32>("c")?, 3);
+        assert!(matches!(
+            row.get_value::<i32>("b"),
+            Err(Error::ColumnNotFound(_))
+        ));
+
+        query("ALTER TABLE shape RENAME COLUMN c TO e")
+            .execute(&conn)
+            .await?;
+        let row = query("SELECT * FROM shape").fetch_one(&conn).await?;
+        assert_eq!(row.get_value::<i32>("e")?, 3);
+        Ok(())
+    }
 }
