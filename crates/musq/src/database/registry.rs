@@ -99,13 +99,7 @@ impl DatabaseRegistry {
         }
 
         let db = Database::open(canonical, options).await?;
-        guard.insert(
-            canonical.to_path_buf(),
-            RegisteredDb {
-                db: Arc::downgrade(&db.0),
-                identity: file_identity(canonical),
-            },
-        );
+        register(&mut guard, canonical, &db);
         Ok(db)
     }
 
@@ -123,13 +117,7 @@ impl DatabaseRegistry {
         }
 
         let db = Database::open_existing(canonical, options).await?;
-        guard.insert(
-            canonical.to_path_buf(),
-            RegisteredDb {
-                db: Arc::downgrade(&db.0),
-                identity: file_identity(canonical),
-            },
-        );
+        register(&mut guard, canonical, &db);
         Ok(db)
     }
 
@@ -157,13 +145,7 @@ impl DatabaseRegistry {
             db.close().await.ok();
             return Err(err);
         }
-        guard.insert(
-            canonical.to_path_buf(),
-            RegisteredDb {
-                db: Arc::downgrade(&db.0),
-                identity: file_identity(canonical),
-            },
-        );
+        register(&mut guard, canonical, &db);
         Ok(db)
     }
 
@@ -187,6 +169,18 @@ impl DatabaseRegistry {
     pub async fn is_empty(&self) -> bool {
         self.len().await == 0
     }
+}
+
+/// Record `db` as the live database of `canonical`, with the current on-disk
+/// identity of the file.
+fn register(guard: &mut HashMap<PathBuf, RegisteredDb>, canonical: &Path, db: &Database) {
+    guard.insert(
+        canonical.to_path_buf(),
+        RegisteredDb {
+            db: Arc::downgrade(&db.0),
+            identity: file_identity(canonical),
+        },
+    );
 }
 
 /// Prune dropped handles and return a live [`Database`] for `canonical` when
