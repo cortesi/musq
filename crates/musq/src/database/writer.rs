@@ -212,18 +212,17 @@ impl RunningWriter {
                 while let Some(message) = rx.recv().await {
                     match message {
                         WriterMessage::Job(job) => {
-                            if write_conn.is_none() {
-                                match Connection::connect_with(&write_options).await {
-                                    Ok(conn) => write_conn = Some(conn),
+                            let conn = match &mut write_conn {
+                                Some(conn) => conn,
+                                None => match Connection::connect_with(&write_options).await {
+                                    Ok(conn) => write_conn.insert(conn),
                                     Err(err) => {
                                         job.fail(err);
                                         continue;
                                     }
-                                }
-                            }
-                            if let Some(conn) = write_conn.as_mut() {
-                                job.run(conn).await;
-                            }
+                                },
+                            };
+                            job.run(conn).await;
                         }
                         WriterMessage::Shutdown(reply) => {
                             let res = match write_conn.take() {
