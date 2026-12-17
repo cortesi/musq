@@ -1,6 +1,10 @@
 //! Documentation snippets used by the README.
 
-#![allow(dead_code, unused)]
+#![allow(
+    dead_code,
+    unused_variables,
+    reason = "the README shows types and bindings that the snippets do not use"
+)]
 
 /// Demonstrate opening a database with options.
 async fn open() -> musq::Result<()> {
@@ -63,7 +67,7 @@ async fn sql() -> musq::Result<()> {
 
 /// Demonstrate value helpers and macros.
 async fn values() -> musq::Result<()> {
-    use musq::{FromRow, Musq, Null, Values, sql, sql_as, values};
+    use musq::{FromRow, Musq, sql, values};
     // snips-start: values-null
     async fn add_user(pool: &musq::Pool, name: &str, phone: Option<String>) -> musq::Result<()> {
         let user_data = values! {
