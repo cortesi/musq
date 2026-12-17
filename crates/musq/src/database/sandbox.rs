@@ -754,6 +754,11 @@ fn parse_cte_defs(tokens: &[SqlToken], base_depth: usize, out: &mut Vec<CteDef>)
     }
 }
 
+/// Return `true` when `token` is the word `keyword`, ignoring ASCII case.
+fn is_keyword(token: Option<&SqlToken>, keyword: &str) -> bool {
+    matches!(token, Some(SqlToken::Word(word)) if word.eq_ignore_ascii_case(keyword))
+}
+
 /// Parse one `WITH [RECURSIVE] cte_1 AS (...), cte_2 AS (...)` clause starting
 /// immediately after the `WITH` token, returning the index after the clause.
 fn parse_with_clause(
@@ -762,10 +767,7 @@ fn parse_with_clause(
     depth: usize,
     out: &mut Vec<CteDef>,
 ) -> usize {
-    if matches!(
-        tokens.get(idx),
-        Some(SqlToken::Word(word)) if word.eq_ignore_ascii_case("RECURSIVE")
-    ) {
+    if is_keyword(tokens.get(idx), "RECURSIVE") {
         idx += 1;
     }
 
@@ -777,10 +779,7 @@ fn parse_with_clause(
             idx = skip_balanced_parens(tokens, idx);
         }
 
-        if !matches!(
-            tokens.get(idx),
-            Some(SqlToken::Word(word)) if word.eq_ignore_ascii_case("AS")
-        ) {
+        if !is_keyword(tokens.get(idx), "AS") {
             break;
         }
         idx += 1;
@@ -791,16 +790,10 @@ fn parse_with_clause(
         });
 
         // Skip optional `[NOT] MATERIALIZED` modifier.
-        if matches!(
-            tokens.get(idx),
-            Some(SqlToken::Word(word)) if word.eq_ignore_ascii_case("NOT")
-        ) {
+        if is_keyword(tokens.get(idx), "NOT") {
             idx += 1;
         }
-        if matches!(
-            tokens.get(idx),
-            Some(SqlToken::Word(word)) if word.eq_ignore_ascii_case("MATERIALIZED")
-        ) {
+        if is_keyword(tokens.get(idx), "MATERIALIZED") {
             idx += 1;
         }
 
