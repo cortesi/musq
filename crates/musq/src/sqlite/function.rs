@@ -309,13 +309,7 @@ unsafe fn value_from_sqlite(value: *mut sqlite3_value) -> Value {
             // the UTF-8 byte length first.
             let ptr = unsafe { ffi_sys::sqlite3_value_text(value) };
             let len = unsafe { ffi_sys::sqlite3_value_bytes(value) };
-            let bytes = if ptr.is_null() {
-                Bytes::new()
-            } else {
-                Bytes::copy_from_slice(unsafe {
-                    slice::from_raw_parts(ptr, usize::try_from(len).unwrap_or(0))
-                })
-            };
+            let bytes = Bytes::copy_from_slice(unsafe { bytes_from_ptr(ptr.cast(), len) });
             match Text::from_utf8(bytes) {
                 Ok(text) => Value::Text {
                     value: text,
@@ -327,15 +321,8 @@ unsafe fn value_from_sqlite(value: *mut sqlite3_value) -> Value {
         SQLITE_BLOB => {
             let ptr = unsafe { ffi_sys::sqlite3_value_blob(value) };
             let len = unsafe { ffi_sys::sqlite3_value_bytes(value) };
-            let bytes = if ptr.is_null() {
-                Bytes::new()
-            } else {
-                Bytes::copy_from_slice(unsafe {
-                    slice::from_raw_parts(ptr.cast::<u8>(), usize::try_from(len).unwrap_or(0))
-                })
-            };
             Value::Blob {
-                value: bytes,
+                value: Bytes::copy_from_slice(unsafe { bytes_from_ptr(ptr, len) }),
                 type_info: None,
             }
         }
@@ -376,7 +363,8 @@ unsafe fn result_error(ctx: *mut sqlite3_context, message: &str) {
     unsafe { ffi_sys::sqlite3_result_error(ctx, cstr.as_ptr(), -1) }
 }
 
-/// Borrow bytes from a collation argument pointer.
+/// Borrow `len` bytes at `ptr`, or none when `ptr` is null or `len` is not
+/// positive.
 unsafe fn bytes_from_ptr<'a>(ptr: *const c_void, len: c_int) -> &'a [u8] {
     if ptr.is_null() || len <= 0 {
         &[]

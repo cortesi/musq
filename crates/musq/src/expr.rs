@@ -16,7 +16,7 @@
 
 #[cfg(feature = "json")]
 use crate::error::EncodeError;
-use crate::{Arguments, Query, Value};
+use crate::{Arguments, Query, Text, Value};
 
 /// A SQL expression fragment with optional bound parameters.
 ///
@@ -73,9 +73,14 @@ pub fn now_rfc3339_utc() -> Expr {
 /// The JSON text is bound as a parameter; SQLite will store it using its
 /// internal JSONB encoding.
 pub fn jsonb(json: &str) -> Expr {
+    jsonb_text(json.into())
+}
+
+/// Bind JSON text as the argument of SQLite's `jsonb(...)` function.
+fn jsonb_text(json: Text) -> Expr {
     let mut arguments = Arguments::default();
     arguments.values.push(Value::Text {
-        value: json.into(),
+        value: json,
         type_info: None,
     });
     Expr {
@@ -99,17 +104,7 @@ where
             "failed to encode value as JSON: {e}"
         )))
     })?;
-
-    let mut arguments = Arguments::default();
-    arguments.values.push(Value::Text {
-        value: json.into(),
-        type_info: None,
-    });
-    Ok(Expr {
-        sql: "jsonb(?)".to_string(),
-        arguments,
-        tainted: false,
-    })
+    Ok(jsonb_text(json.into()))
 }
 
 /// Embed raw SQL as an expression and taint the resulting query.
