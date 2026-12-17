@@ -617,18 +617,9 @@ fn check_object_ownership(
         return Ok(());
     }
 
-    let view_prefix = format!("v_{prefix}");
     match obj.obj_type.as_str() {
-        "table" => {
-            if !starts_with_ascii_ci(&obj.name, prefix) {
-                return Err(schema_violation(
-                    module_id,
-                    obj,
-                    format!("{change} table outside prefix `{prefix}`"),
-                ));
-            }
-        }
-        "index" | "trigger" => {
+        // A table is its own `tbl_name`, so its target check always passes.
+        "table" | "index" | "trigger" => {
             if !starts_with_ascii_ci(&obj.name, prefix) {
                 return Err(schema_violation(
                     module_id,
@@ -648,6 +639,7 @@ fn check_object_ownership(
             }
         }
         "view" => {
+            let view_prefix = format!("v_{prefix}");
             if !starts_with_ascii_ci(&obj.name, prefix)
                 && !starts_with_ascii_ci(&obj.name, &view_prefix)
             {
