@@ -11,7 +11,6 @@ use syn::{
     Expr, Ident, LitStr, Token,
     ext::IdentExt,
     parse::{Parse, ParseStream, Parser},
-    punctuated::Punctuated,
 };
 
 use super::core;
@@ -37,7 +36,7 @@ struct SqlMacroInput {
     /// Format string literal.
     fmt: LitStr,
     /// Parsed argument list.
-    args: Punctuated<SqlArg, Token![,]>,
+    args: Vec<SqlArg>,
 }
 
 /// Macro arguments for `sql!` expansions.
@@ -51,7 +50,7 @@ enum SqlArg {
 impl Parse for SqlMacroInput {
     fn parse(input: ParseStream) -> syn::Result<Self> {
         let fmt: LitStr = input.parse()?;
-        let mut args = Punctuated::new();
+        let mut args = Vec::new();
         if input.is_empty() {
             return Ok(Self { fmt, args });
         }
@@ -263,7 +262,7 @@ fn build_sql(
             SqlArg::Positional(e) => positional.push(e),
             SqlArg::Named(id, e) => {
                 let name = id.unraw().to_string();
-                if named.insert(name.clone(), Some(e)).is_some() {
+                if named.insert(name.clone(), e).is_some() {
                     return Err(syn::Error::new_spanned(
                         &id,
                         format!("duplicate named argument `{name}`"),
@@ -287,7 +286,7 @@ fn build_sql(
             Segment::Named(ident) => {
                 let name = &ident.unraw().to_string();
                 let name_lit = syn::LitStr::new(name, span);
-                if let Some(expr) = named.get_mut(name).and_then(Option::take) {
+                if let Some(expr) = named.remove(name) {
                     bound_named.insert(name.to_owned());
                     sql_parts.push(quote! { _builder.push_bind_named(#name_lit, &(#expr))?; });
                 } else if bound_named.contains(name) {
@@ -317,7 +316,7 @@ fn build_sql(
     if positional.next().is_some() {
         return Err(syn::Error::new(span, "unused positional arguments"));
     }
-    if named.values().any(Option::is_some) {
+    if !named.is_empty() {
         return Err(syn::Error::new(span, "unused named arguments"));
     }
     let builder_inits = quote! { let mut _builder = #musq::QueryBuilder::new(); };
