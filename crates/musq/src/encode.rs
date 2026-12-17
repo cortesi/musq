@@ -236,20 +236,8 @@ mod tests {
     }
 
     #[test]
-    fn test_null_unit_struct() {
-        let null_val = Null;
-        let encoded = null_val.encode().unwrap();
-
-        if let Value::Null { type_info } = encoded {
-            assert_eq!(type_info, None);
-        } else {
-            panic!("Expected Null value, got {:?}", encoded);
-        }
-    }
-
-    #[test]
     fn test_null_reference() {
-        let encoded = Null.encode().unwrap();
+        let encoded = <&Null as Encode>::encode(&&Null).unwrap();
 
         if let Value::Null { type_info } = encoded {
             assert_eq!(type_info, None);
