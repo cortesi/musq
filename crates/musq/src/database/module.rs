@@ -223,47 +223,28 @@ type RawModuleRow = (String, String, i64, String, String);
 
 /// Validate `M::ID` and `M::TABLE_PREFIX` before starting a mount transaction.
 pub fn validate_module_identity(module_id: &str, prefix: &str) -> Result<()> {
-    if module_id.trim().is_empty() {
-        return Err(Error::Module(ModuleError::InvalidPrefix {
-            module_id: module_id.to_owned(),
-            prefix: prefix.to_owned(),
-            reason: "module_id must not be empty".to_owned(),
-        }));
-    }
-    if prefix.is_empty() {
-        return Err(Error::Module(ModuleError::InvalidPrefix {
-            module_id: module_id.to_owned(),
-            prefix: prefix.to_owned(),
-            reason: "table_prefix must not be empty".to_owned(),
-        }));
-    }
-    if prefixes_overlap(prefix, "_musq_") {
-        return Err(Error::Module(ModuleError::InvalidPrefix {
-            module_id: module_id.to_owned(),
-            prefix: prefix.to_owned(),
-            reason: "prefix overlaps reserved `_musq_` host metadata namespace".to_owned(),
-        }));
-    }
-    if prefixes_overlap(prefix, "sqlite_") {
-        return Err(Error::Module(ModuleError::InvalidPrefix {
-            module_id: module_id.to_owned(),
-            prefix: prefix.to_owned(),
-            reason: "prefix overlaps reserved `sqlite_` namespace".to_owned(),
-        }));
-    }
-    let bytes = prefix.as_bytes();
-    let valid_first = bytes[0].is_ascii_alphabetic() || bytes[0] == b'_';
-    let valid_rest = bytes
-        .iter()
-        .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_');
-    if !valid_first || !valid_rest {
-        return Err(Error::Module(ModuleError::InvalidPrefix {
-            module_id: module_id.to_owned(),
-            prefix: prefix.to_owned(),
-            reason: "table_prefix must start with an ASCII letter or `_` and contain only ASCII letters, digits, or `_`".to_owned(),
-        }));
-    }
-    Ok(())
+    let reason = if module_id.trim().is_empty() {
+        "module_id must not be empty"
+    } else if prefix.is_empty() {
+        "table_prefix must not be empty"
+    } else if prefixes_overlap(prefix, "_musq_") {
+        "prefix overlaps reserved `_musq_` host metadata namespace"
+    } else if prefixes_overlap(prefix, "sqlite_") {
+        "prefix overlaps reserved `sqlite_` namespace"
+    } else if !prefix.starts_with(|ch: char| ch.is_ascii_alphabetic() || ch == '_')
+        || !prefix
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    {
+        "table_prefix must start with an ASCII letter or `_` and contain only ASCII letters, digits, or `_`"
+    } else {
+        return Ok(());
+    };
+    Err(Error::Module(ModuleError::InvalidPrefix {
+        module_id: module_id.to_owned(),
+        prefix: prefix.to_owned(),
+        reason: reason.to_owned(),
+    }))
 }
 
 /// Next step of a mount of `M`, decided from the installed module records.
