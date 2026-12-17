@@ -1,25 +1,23 @@
 //! Demonstrates executor interchangeability for query execution.
 
-use std::{error::Error, sync::Arc};
+use std::error::Error;
 
 use musq::{Connection, Musq, Pool, query, query::QueryExecutor, query_as};
 
-/// This example demonstrates that query.execute() now accepts
+/// This example demonstrates that query.execute() accepts
 /// Pool, Connection, PoolConnection, and Transaction interchangeably
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     // Create a pool and standalone connection
-    let pool = Arc::new(Musq::new().open_in_memory().await?);
+    let pool = Musq::new().open_in_memory().await?;
     let standalone_conn = Connection::connect_with(&Musq::new()).await?;
 
     // Setup schema on both
-    setup_schema(&*pool).await?;
+    setup_schema(&pool).await?;
     setup_schema(&standalone_conn).await?;
 
-    println!("✅ All executor types work interchangeably with query.execute()!");
-
     // Test with Pool directly
-    insert_user(&*pool, 1, "Alice").await?;
+    insert_user(&pool, 1, "Alice").await?;
     println!("📊 Inserted user via Pool");
 
     // Test with PoolConnection
@@ -38,7 +36,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     println!("📊 Inserted user via Transaction");
 
     // Query data back using different executor types
-    let pool_users = get_users(&*pool).await?;
+    let pool_users = get_users(&pool).await?;
     println!("👥 Pool users: {pool_users:?}");
 
     let standalone_users = get_users(&standalone_conn).await?;
@@ -48,6 +46,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     println!("🚀 Testing concurrent pool usage...");
     test_concurrent_pool_usage(&pool).await?;
 
+    println!("✅ All executor types work interchangeably with query.execute()!");
     Ok(())
 }
 
@@ -77,14 +76,14 @@ async fn get_users<E: QueryExecutor>(executor: E) -> musq::Result<Vec<(i32, Stri
 }
 
 /// Test concurrent usage of Pool as Executor
-async fn test_concurrent_pool_usage(pool: &Arc<Pool>) -> musq::Result<()> {
+async fn test_concurrent_pool_usage(pool: &Pool) -> musq::Result<()> {
     let mut handles = vec![];
 
     for i in 10..15 {
-        let pool_clone = Arc::clone(pool);
+        let pool = pool.clone();
         let handle = tokio::spawn(async move {
             let name = format!("User{i}");
-            insert_user(&*pool_clone, i, &name).await
+            insert_user(&pool, i, &name).await
         });
         handles.push(handle);
     }
@@ -96,7 +95,7 @@ async fn test_concurrent_pool_usage(pool: &Arc<Pool>) -> musq::Result<()> {
 
     // Count total users
     let count: (i64,) = query_as("SELECT COUNT(*) FROM users")
-        .fetch_one(&**pool)
+        .fetch_one(pool)
         .await?;
 
     println!("🎯 Total users after concurrent operations: {}", count.0);
