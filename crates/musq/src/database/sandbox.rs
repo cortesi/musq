@@ -3091,12 +3091,7 @@ mod tests {
             .with_prepare_hook(move |conn, _sql| {
                 let calls = Arc::clone(&calls);
                 Box::pin(async move {
-                    let flags = FunctionFlags {
-                        deterministic: false,
-                        direct_only: true,
-                        innocuous: false,
-                    };
-                    conn.register_function("wait", 0, flags, move |_args| {
+                    conn.register_function("wait", 0, FunctionFlags::default(), move |_args| {
                         if calls.fetch_add(1, Ordering::SeqCst) + 1 == slow {
                             thread::sleep(timeout);
                         }
@@ -3189,15 +3184,15 @@ mod tests {
                 .with_prepare_hook(move |conn, _sql| {
                     Box::pin(async move {
                         let handle = conn.interrupt_handle();
-                        let flags = FunctionFlags {
-                            deterministic: false,
-                            direct_only: true,
-                            innocuous: false,
-                        };
-                        conn.register_function("cancel", 0, flags, move |_args| {
-                            handle.interrupt();
-                            Ok(Value::Null { type_info: None })
-                        })
+                        conn.register_function(
+                            "cancel",
+                            0,
+                            FunctionFlags::default(),
+                            move |_args| {
+                                handle.interrupt();
+                                Ok(Value::Null { type_info: None })
+                            },
+                        )
                         .await?;
                         if in_hook {
                             query(
@@ -3315,12 +3310,7 @@ mod tests {
             .with_prepare_hook(move |conn, _sql| {
                 let ran = Arc::clone(&ran);
                 Box::pin(async move {
-                    let flags = FunctionFlags {
-                        deterministic: false,
-                        direct_only: true,
-                        innocuous: false,
-                    };
-                    conn.register_function("ran", 0, flags, move |_args| {
+                    conn.register_function("ran", 0, FunctionFlags::default(), move |_args| {
                         ran.store(true, Ordering::SeqCst);
                         Ok(Value::Null { type_info: None })
                     })
