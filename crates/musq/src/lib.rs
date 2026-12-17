@@ -110,11 +110,22 @@ pub use crate::{
 
 #[macro_export]
 /// Build a [`Values`](crate::Values) collection from literal key/value pairs.
+///
+/// The macro evaluates to a [`Result`](crate::Result): the first value that
+/// fails to encode gives its error, and the values after it are not
+/// evaluated.
 macro_rules! values {
     () => { $crate::Result::<$crate::Values>::Ok($crate::Values::new()) };
     { $($key:literal : $value:expr),* $(,)? } => {{
         let mut _values = $crate::Values::new();
-        $( _values.insert($key, $value)?; )*
-        $crate::Result::<$crate::Values>::Ok(_values)
+        let _inserted: $crate::Result<()> = 'insert: {
+            $(
+                if let ::std::result::Result::Err(err) = _values.insert($key, $value) {
+                    break 'insert ::std::result::Result::Err(err);
+                }
+            )*
+            ::std::result::Result::Ok(())
+        };
+        _inserted.map(|()| _values)
     }};
 }

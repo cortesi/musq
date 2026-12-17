@@ -3611,6 +3611,10 @@ pub fn validate_single_statement(sql: &str) -> crate::Result<()>;
 pub fn value_to_json(value: &Value) -> serde_json::Value;
 
 /// Build a [`Values`](crate::Values) collection from literal key/value pairs.
+///
+/// The macro evaluates to a [`Result`](crate::Result): the first value that
+/// fails to encode gives its error, and the values after it are not
+/// evaluated.
 #[macro_export]
 macro_rules! values {
     () => { ... };

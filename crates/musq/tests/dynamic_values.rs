@@ -396,9 +396,9 @@ mod tests {
 
     #[tokio::test]
     async fn values_macro_encode_error() -> anyhow::Result<()> {
-        let res: musq::Result<Values> = (|| {
-            values! { "b": Bad }
-        })();
+        // The macro gives the error as its value, and does not return it from
+        // the function that holds it.
+        let res: musq::Result<Values> = values! { "a": 1, "b": Bad, "c": 3 };
         assert!(res.is_err());
         Ok(())
     }
