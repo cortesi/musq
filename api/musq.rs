@@ -815,11 +815,47 @@ pub enum BindingError {
     Mixed,
 }
 
+/// Borrowed SQLite data valid only during the cost callback.
+#[derive(Clone, Copy)]
+pub enum BorrowedValue<'a> {
+    /// SQL NULL.
+    Null,
+    /// Signed 64-bit integer.
+    Integer(i64),
+    /// Floating-point number.
+    Double(f64),
+    /// UTF-8 text.
+    Text(&'a str),
+    /// Raw binary data.
+    Blob(&'a [u8]),
+}
+
 /// A retained value stays charged until the last reader releases it.
 #[derive(Clone)]
 pub struct CachedBytes(_);
 
 impl AsRef<[u8]> for CachedBytes {}
+
+/// A result violates a required row or column shape.
+#[derive(Clone, Copy, Debug, Display, Eq, PartialEq, std::error::Error)]
+#[non_exhaustive]
+pub enum CardinalityError {
+    /// The second row was stepped but not copied.
+    #[error("expected at most one row")]
+    TooManyRows,
+    /// The caller requested a scalar.
+    #[error("expected one column, got {actual}")]
+    ColumnCount {
+        /// Actual column count.
+        actual: usize,
+    },
+    /// Two columns would use the same object key.
+    #[error("duplicate result column name")]
+    DuplicateName,
+    /// Two fleet inputs produced different column lists.
+    #[error("incompatible result columns")]
+    IncompatibleColumns,
+}
 
 /// A collection of typed query fragments joined as one `WHERE` clause.
 #[derive(Default)]
@@ -2617,6 +2653,47 @@ impl QueryBuilder {
     pub fn try_push_query(&mut self, query: Query) -> crate::Result<()>;
 }
 
+/// Why a successful query stopped.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum QueryCompletion {
+    /// All rows were returned, including when SQL itself specified a LIMIT.
+    Complete,
+    /// At least one more row existed beyond the row cap.
+    RowLimit,
+    /// At least one more row existed beyond the estimated byte cap.
+    ByteLimit,
+}
+
+/// Effective result and time limits of one operation, including all fleet
+/// inputs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct QueryLimits {
+    /// Maximum number of rows.
+    pub max_rows: usize,
+    /// Maximum estimated result bytes.
+    pub max_bytes: usize,
+    /// Elapsed-time budget.
+    pub timeout: Duration,
+}
+
+/// One contribution to a bounded result. See [`SandboxQueryOptions::cost`].
+#[derive(Clone, Copy)]
+pub enum QueryPart<'a> {
+    /// Fixed result fields, including completion metadata.
+    Envelope,
+    /// One entry in the column list.
+    Column(&'a str),
+    /// One row's framing and separator.
+    Row,
+    /// One cell, including any object key and field separator.
+    Cell {
+        /// Output name, including `source_file` in a fleet.
+        name: &'a str,
+        /// Uncopied SQLite value.
+        value: BorrowedValue<'a>,
+    },
+}
+
 /// Summary information returned after executing a query.
 #[derive(Debug, Default)]
 pub struct QueryResult {/* private fields */}
@@ -2912,6 +2989,16 @@ impl ReadOnlySandbox {
         options: &SandboxQueryOptions,
     ) -> crate::Result<SandboxQueryResult>;
 
+    /// Return the only row, or `None` if there is no match. A second row is
+    /// an error. A row containing SQL NULL is still a match. Set
+    /// [`SandboxQueryOptions::single_column`] for a scalar result.
+    pub async fn query_one(
+        &self,
+        sql: &str,
+        params: &SandboxBindings,
+        options: &SandboxQueryOptions,
+    ) -> crate::Result<Option<SandboxRow>>;
+
     /// Return detailed schema metadata for one allowlisted view named `name`.
     ///
     /// Runs on a trusted read-only connection without exposing `sqlite_schema`
@@ -3078,6 +3165,15 @@ pub enum SandboxError {
     /// Query exceeded a SQLite runtime limit.
     #[error("sandbox query exceeded limit: {0}")]
     LimitExceeded(String),
+    /// The result would not fit even its first row or its metadata.
+    #[error("sandbox output exceeds the {max_bytes}-byte limit")]
+    OutputTooLarge {
+        /// Maximum estimated output size.
+        max_bytes: usize,
+    },
+    /// The result violates the requested shape.
+    #[error("invalid sandbox result: {0}")]
+    Cardinality(CardinalityError),
     /// The supplied bindings do not match the statement.
     #[error("invalid sandbox bindings: {0}")]
     Binding(BindingError),
@@ -3153,6 +3249,13 @@ pub type SandboxPrepareHook = Arc<
 /// A request above the ceiling in [`SandboxLimits`] uses the ceiling.
 #[derive(Clone, Debug, Default)]
 pub struct SandboxQueryOptions {
+    /// Require distinct case-sensitive result names, including on empty
+    /// results.
+    pub unique_names: bool,
+    /// Require exactly one result column, including on empty results.
+    pub single_column: bool,
+    /// Cost of each result part. See [`Self::cost`].
+    pub cost: for<'a> fn(_: QueryPart<'a>) -> Option<usize>,
     /// Maximum number of rows returned.
     pub max_rows: usize,
     /// Maximum cumulative estimated output bytes.
@@ -3185,6 +3288,14 @@ impl SandboxQueryOptions {
     /// Stop waiting and interrupt SQLite when the host cancels this token.
     #[must_use]
     pub fn cancellation(self, token: SandboxCancellation) -> Self;
+
+    /// Bound the encoded result with a synchronous function on the SQLite
+    /// worker. Charge the envelope, each column, each row and each cell,
+    /// including keys, separators and encoding overhead. Return `None` on
+    /// overflow. The default is [`json_query_cost`]. Native memory is bounded
+    /// separately.
+    #[must_use]
+    pub const fn cost(self, cost: for<'a> fn(_: QueryPart<'a>) -> Option<usize>) -> Self;
 
     /// Set the limits on each [`fleet_query`] connection. Use
     /// [`SandboxLimits::default`] for known application schemas.
@@ -3223,9 +3334,17 @@ impl SandboxQueryOptions {
     #[must_use]
     pub const fn new() -> Self;
 
+    /// Require exactly one output column for a scalar read.
+    #[must_use]
+    pub const fn single_column(self, required: bool) -> Self;
+
     /// Set the timeout of a query.
     #[must_use]
     pub const fn timeout(self, timeout: Duration) -> Self;
+
+    /// Require unique output names when encoding rows as objects.
+    #[must_use]
+    pub const fn unique_names(self, required: bool) -> Self;
 
     /// Set the cumulative work limits for this operation.
     #[must_use]
@@ -3239,14 +3358,29 @@ pub struct SandboxQueryResult {
     pub columns: Vec<String>,
     /// Rows of SQLite values in column order.
     pub rows: Vec<Vec<Value>>,
-    /// `true` when the query hit `max_rows` or `max_bytes`.
-    pub truncated: bool,
+    /// Whether all matching rows fit the result.
+    pub completion: QueryCompletion,
+    /// Charged output cost, including metadata.
+    pub estimated_bytes: usize,
+    /// Total time since the operation started.
+    pub elapsed: Duration,
+    /// Effective bounds on this result.
+    pub limits: QueryLimits,
 }
 
 impl SandboxQueryResult {
     /// Convert every row into JSON values (blobs rendered as lowercase hex).
     #[must_use]
     pub fn rows_as_json(&self) -> Vec<Vec<serde_json::Value>>;
+}
+
+/// One complete row returned by [`crate::ReadOnlySandbox::query_one`].
+#[derive(Clone, Debug)]
+pub struct SandboxRow {
+    /// Column names in statement order.
+    pub columns: Vec<String>,
+    /// Values in column order, including SQL NULL.
+    pub values: Vec<Value>,
 }
 
 /// Summary metadata for one allowlisted view exposed by a [`ReadOnlySandbox`].
@@ -4047,6 +4181,11 @@ pub async fn fleet_query<P: AsRef<Path>>(
 pub fn json_bindings(
     params: &BTreeMap<String, serde_json::Value>,
 ) -> crate::Result<SandboxBindings>;
+
+/// Conservative bytes for compact JSON array rows, with a fixed allowance
+/// for metadata. A custom encoding can reuse this for individual parts.
+#[must_use]
+pub fn json_query_cost(part: QueryPart<'_>) -> Option<usize>;
 
 /// Make a SQL query.
 pub fn query(sql: &str) -> Query;

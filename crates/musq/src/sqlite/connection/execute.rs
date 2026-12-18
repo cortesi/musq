@@ -1,22 +1,14 @@
 use either::Either;
 
 use crate::{
-    QueryResult, Result, Row, SandboxBindings,
+    QueryResult, Result, Row,
     logger::QueryLogger,
     sqlite::{
         Arguments,
         connection::{ConnectionHandle, ConnectionState},
-        statement::{CompoundStatement, StatementHandle},
+        statement::CompoundStatement,
     },
 };
-
-/// Keep ordinary argument resolution out of sandbox execution.
-pub enum Bindings {
-    /// Ordinary queries can supply arguments for multiple statements.
-    Driver(Option<Arguments>),
-    /// The sandbox authorizes one statement, with exactly these inputs.
-    Sandbox(SandboxBindings),
-}
 
 /// Iterator over results from executing a compound SQLite statement.
 pub struct ExecuteIter<'a> {
@@ -27,7 +19,7 @@ pub struct ExecuteIter<'a> {
     /// Query logger when statement or slow-statement logging is enabled.
     logger: Option<QueryLogger<'a>>,
     /// Bound arguments, if any.
-    args: Bindings,
+    args: Option<Arguments>,
 
     /// Number of arguments bound so far across statements in the compound
     /// query.
@@ -41,7 +33,7 @@ pub struct ExecuteIter<'a> {
 pub fn iter<'a>(
     conn: &'a mut ConnectionState,
     query: &'a str,
-    args: Bindings,
+    args: Option<Arguments>,
 ) -> Result<ExecuteIter<'a>> {
     // fetch the cached statement or allocate a new one
     let statement = conn.statements.get(query)?;
@@ -59,15 +51,6 @@ pub fn iter<'a>(
         args_used: 0,
         goto_next: true,
     })
-}
-
-/// Bind arguments to the provided statement handle.
-fn bind(statement: &StatementHandle, arguments: &Bindings, offset: usize) -> Result<usize> {
-    match arguments {
-        Bindings::Driver(Some(args)) => args.bind(statement, offset),
-        Bindings::Driver(None) => Ok(0),
-        Bindings::Sandbox(args) => args.bind(statement),
-    }
 }
 
 impl Iterator for ExecuteIter<'_> {
@@ -90,9 +73,11 @@ impl Iterator for ExecuteIter<'_> {
 
             statement.handle.clear_bindings();
 
-            match bind(statement.handle, &self.args, self.args_used) {
-                Ok(args_used) => self.args_used += args_used,
-                Err(e) => return Some(Err(e)),
+            if let Some(arguments) = &self.args {
+                match arguments.bind(statement.handle, self.args_used) {
+                    Ok(args_used) => self.args_used += args_used,
+                    Err(e) => return Some(Err(e)),
+                }
             }
 
             statement

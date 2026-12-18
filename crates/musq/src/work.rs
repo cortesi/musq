@@ -344,6 +344,21 @@ impl SandboxWork {
         })
     }
 
+    /// Add to the one native reservation held by the growing result.
+    pub(crate) fn grow(&self, reservation: &mut WorkReservation, bytes: u64) -> Result<()> {
+        assert!(Arc::ptr_eq(&reservation.used, &self.0.memory));
+        self.charge(
+            &self.0.memory,
+            bytes,
+            self.limits().memory_bytes,
+            WorkResource::MemoryBytes,
+        )?;
+        // The shared counter includes this reservation, so the checked
+        // addition above also bounds the per-result sum.
+        reservation.bytes += bytes;
+        Ok(())
+    }
+
     /// Add to a counter without overflow or a transient over-reservation.
     fn charge(
         &self,

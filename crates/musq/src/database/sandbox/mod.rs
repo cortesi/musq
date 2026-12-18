@@ -3,25 +3,25 @@
 #[cfg(feature = "json")]
 use std::collections::BTreeMap;
 use std::{
-    iter,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
-use futures_util::TryStreamExt;
 #[cfg(feature = "json")]
 use serde_json::{Number as JsonNumber, Value as JsonValue};
 
 use super::{Database, ensure_no_live_wal, surface::QuerySurface};
+#[cfg(feature = "json")]
+use crate::Text;
 #[cfg(test)]
 use crate::work::format_timeout_seconds;
 use crate::{
-    ActionCode, AuthResult, BindingError, Connection, Error, Musq, Result, SandboxBindings,
-    SandboxCancellation, SandboxDenial, SandboxError, SandboxLimits, SandboxWork,
-    SandboxWorkLimits, SqlTokenKind, SqliteLimit, Text, Value, bindings::Style,
-    error::PrimaryErrCode, limits, query, query_as, quote_identifier, sql_tokens,
-    work::timeout_error,
+    ActionCode, AuthResult, BindingError, Connection, Error, Musq, QueryCompletion, QueryLimits,
+    QueryPart, Result, SandboxBindings, SandboxCancellation, SandboxDenial, SandboxError,
+    SandboxLimits, SandboxRow, SandboxWork, SandboxWorkLimits, SqlTokenKind, SqliteLimit, Value,
+    bindings::Style, bounded::CappedRows, error::PrimaryErrCode, json_query_cost, limits, query,
+    query_as, quote_identifier, sql_tokens, work::timeout_error,
 };
 
 /// Checked declaration installation and recording authorizer.
@@ -126,6 +126,13 @@ const BUILTIN_ALLOWED_TABLE_FUNCTIONS: &[&str] =
 /// A request above the ceiling in [`SandboxLimits`] uses the ceiling.
 #[derive(Debug, Clone)]
 pub struct SandboxQueryOptions {
+    /// Require distinct case-sensitive result names, including on empty
+    /// results.
+    pub unique_names: bool,
+    /// Require exactly one result column, including on empty results.
+    pub single_column: bool,
+    /// Cost of each result part. See [`Self::cost`].
+    pub cost: for<'a> fn(QueryPart<'a>) -> Option<usize>,
     /// Maximum number of rows returned.
     pub max_rows: usize,
     /// Maximum cumulative estimated output bytes.
@@ -165,6 +172,9 @@ impl SandboxQueryOptions {
     #[must_use]
     pub const fn new() -> Self {
         Self {
+            unique_names: false,
+            single_column: false,
+            cost: json_query_cost,
             max_rows: DEFAULT_SANDBOX_MAX_ROWS,
             max_bytes: DEFAULT_SANDBOX_MAX_BYTES,
             timeout: DEFAULT_SANDBOX_TIMEOUT,
@@ -191,6 +201,31 @@ impl SandboxQueryOptions {
     #[must_use]
     pub fn cancellation(mut self, token: SandboxCancellation) -> Self {
         self.cancellation = Some(token);
+        self
+    }
+
+    /// Require unique output names when encoding rows as objects.
+    #[must_use]
+    pub const fn unique_names(mut self, required: bool) -> Self {
+        self.unique_names = required;
+        self
+    }
+
+    /// Require exactly one output column for a scalar read.
+    #[must_use]
+    pub const fn single_column(mut self, required: bool) -> Self {
+        self.single_column = required;
+        self
+    }
+
+    /// Bound the encoded result with a synchronous function on the SQLite
+    /// worker. Charge the envelope, each column, each row and each cell,
+    /// including keys, separators and encoding overhead. Return `None` on
+    /// overflow. The default is [`json_query_cost`]. Native memory is bounded
+    /// separately.
+    #[must_use]
+    pub const fn cost(mut self, cost: for<'a> fn(QueryPart<'a>) -> Option<usize>) -> Self {
+        self.cost = cost;
         self
     }
 
@@ -266,8 +301,14 @@ pub struct SandboxQueryResult {
     pub columns: Vec<String>,
     /// Rows of SQLite values in column order.
     pub rows: Vec<Vec<Value>>,
-    /// `true` when the query hit `max_rows` or `max_bytes`.
-    pub truncated: bool,
+    /// Whether all matching rows fit the result.
+    pub completion: QueryCompletion,
+    /// Charged output cost, including metadata.
+    pub estimated_bytes: usize,
+    /// Total time since the operation started.
+    pub elapsed: Duration,
+    /// Effective bounds on this result.
+    pub limits: QueryLimits,
 }
 
 impl SandboxQueryResult {
@@ -465,8 +506,31 @@ impl ReadOnlySandbox {
         options: &SandboxQueryOptions,
     ) -> Result<SandboxQueryResult> {
         let work = SandboxWork::new(options);
-        work.run(self.query_with_work(sql, params, options, &work))
-            .await
+        let rows = CappedRows::new(options, &work, false)?;
+        work.run(self.query_with_work(sql, params, options, &work, rows))
+            .await?
+            .finish()
+    }
+
+    /// Return the only row, or `None` if there is no match. A second row is
+    /// an error. A row containing SQL NULL is still a match. Set
+    /// [`SandboxQueryOptions::single_column`] for a scalar result.
+    pub async fn query_one(
+        &self,
+        sql: &str,
+        params: &SandboxBindings,
+        options: &SandboxQueryOptions,
+    ) -> Result<Option<SandboxRow>> {
+        let work = SandboxWork::new(options);
+        let rows = CappedRows::new(options, &work, true)?;
+        let mut result = work
+            .run(self.query_with_work(sql, params, options, &work, rows))
+            .await?
+            .finish()?;
+        Ok(result.rows.pop().map(|values| SandboxRow {
+            columns: result.columns,
+            values,
+        }))
     }
 
     /// Use the same deadline and counters across all files of a fleet.
@@ -476,7 +540,8 @@ impl ReadOnlySandbox {
         params: &SandboxBindings,
         options: &SandboxQueryOptions,
         work: &SandboxWork,
-    ) -> Result<SandboxQueryResult> {
+        rows: CappedRows,
+    ) -> Result<CappedRows> {
         work.check()?;
         work.clear_cache();
         let deadline = QueryDeadline {
@@ -489,7 +554,7 @@ impl ReadOnlySandbox {
         }
         validate_single_statement(sql)?;
         let conn = self.open_conn(options, work).await?;
-        execute_on_sandbox_conn(conn, &self.surface, sql, params, options, deadline).await
+        execute_on_sandbox_conn(conn, &self.surface, sql, params, options, deadline, rows).await
     }
 
     /// List allowlisted views exposed by this sandbox with their host-supplied
@@ -580,62 +645,24 @@ async fn fleet_with_work<P: AsRef<Path>>(
         return Err(rejected("a fleet query requires at least one file"));
     }
 
-    let mut merged_columns: Option<Vec<String>> = None;
-    let mut merged = CappedRows::new(options);
-
-    for path_ref in paths {
-        if merged_columns.is_some() && merged.full() {
-            break;
-        }
-        let remaining_rows = options.max_rows.saturating_sub(merged.rows.len());
-        let remaining_bytes = options.max_bytes.saturating_sub(merged.bytes);
-        if !merged.rows.is_empty() && remaining_bytes == 0 {
-            merged.truncated = true;
-            break;
-        }
-
-        let per_file_opts = SandboxQueryOptions {
-            max_rows: remaining_rows,
-            max_bytes: remaining_bytes.max(1024),
-            ..options.clone()
-        };
-        let path = path_ref.as_ref();
-        let label = Value::Text {
-            value: Text::new(path.to_string_lossy().into_owned()),
-            type_info: None,
-        };
+    let mut rows = CappedRows::new(options, work, false)?;
+    for path in paths {
+        work.check()?;
+        let path = path.as_ref();
+        let label = path
+            .to_str()
+            .ok_or_else(|| rejected("fleet label is not valid UTF-8"))?;
+        rows.set_label(label)?;
         let sandbox = ReadOnlySandbox::from_surface(path, options.immutable, surface.clone())
             .limits(options.fleet_limits);
-        let partial = sandbox
-            .query_with_work(sql, params, &per_file_opts, work)
+        rows = sandbox
+            .query_with_work(sql, params, options, work, rows)
             .await?;
-
-        if merged_columns.is_none() && !partial.columns.is_empty() {
-            let mut cols = Vec::with_capacity(partial.columns.len() + 1);
-            cols.push("source_file".to_owned());
-            cols.extend(partial.columns);
-            merged_columns = Some(cols);
-        }
-
-        for row in partial.rows {
-            if !merged.push(iter::once(label.clone()).chain(row).collect()) {
-                break;
-            }
-        }
-
-        // The rows are a prefix: a later file adds none after a cap cut this
-        // one.
-        if merged.truncated || partial.truncated {
-            merged.truncated = true;
+        if rows.incomplete() {
             break;
         }
     }
-
-    Ok(SandboxQueryResult {
-        columns: merged_columns.unwrap_or_default(),
-        rows: merged.rows,
-        truncated: merged.truncated,
-    })
+    rows.finish()
 }
 
 /// Validate that `sql` contains exactly one non-empty SQL statement (allowing
@@ -1537,12 +1564,14 @@ async fn execute_on_sandbox_conn(
     params: &SandboxBindings,
     options: &SandboxQueryOptions,
     deadline: QueryDeadline,
-) -> Result<SandboxQueryResult> {
-    let outcome = query_in_two_passes(&mut conn, surface, sql, params, options, deadline).await;
+    rows: CappedRows,
+) -> Result<CappedRows> {
+    let outcome =
+        query_in_two_passes(&mut conn, surface, sql, params, options, deadline, rows).await;
     // The deadline can also interrupt a trusted step. An interruption before
     // the deadline has another cause, and stays as it is.
     let outcome = outcome.map_err(|err| map_interruption(err, deadline));
-    // The close waits for the worker, which can read ahead of the last row.
+    // Close before returning the result or the worker failure.
     conn.close().await.ok();
     outcome.and_then(|result| deadline.check().map(|()| result))
 }
@@ -1602,7 +1631,8 @@ async fn query_in_two_passes(
     params: &SandboxBindings,
     options: &SandboxQueryOptions,
     deadline: QueryDeadline,
-) -> Result<SandboxQueryResult> {
+    rows: CappedRows,
+) -> Result<CappedRows> {
     conn.set_deadline(deadline.at).await?;
     deadline.check()?;
     let last_denial: Arc<Mutex<Option<SandboxDenial>>> = Arc::new(Mutex::new(None));
@@ -1630,37 +1660,17 @@ async fn query_in_two_passes(
         Arc::clone(&last_denial),
         Pass::Run(schema.access),
     );
-    let columns = compile_one_statement(conn, policy, sql, &last_denial, deadline)
+    compile_one_statement(conn, policy, sql, &last_denial, deadline)
         .await?
         .map_err(|err| map_sandbox_error(err, &last_denial, deadline))?;
 
     clear_denial(&last_denial);
-    let mut stream = conn.fetch_sandbox(sql, params);
-    let mut capped = CappedRows::new(options);
-
-    while let Some(row) = stream
-        .try_next()
+    let result = conn
+        .bounded(sql, params, rows)
         .await
-        .map_err(|err| map_sandbox_error(err, &last_denial, deadline))?
-    {
-        deadline.check()?;
-        if capped.full() {
-            break;
-        }
-        let values = (0..row.len())
-            .map(|idx| row.get_value_idx(idx))
-            .collect::<Result<Vec<Value>>>()?;
-        if !capped.push(values) {
-            break;
-        }
-    }
+        .map_err(|err| map_sandbox_error(err, &last_denial, deadline))?;
     deadline.check()?;
-
-    Ok(SandboxQueryResult {
-        columns,
-        rows: capped.rows,
-        truncated: capped.truncated,
-    })
+    Ok(result)
 }
 
 /// Run the trusted steps of a query: open the surface, check the CTE names,
@@ -1910,69 +1920,6 @@ fn rejected(message: impl Into<String>) -> Error {
     Error::Sandbox(SandboxError::Rejected(message.into()))
 }
 
-/// Rows gathered under the row and byte caps of a query. The rows are a
-/// prefix: the first row that does not fit ends them.
-struct CappedRows {
-    /// Rows that fit, in order.
-    rows: Vec<Vec<Value>>,
-    /// Estimated output bytes of `rows`.
-    bytes: usize,
-    /// Most rows to keep.
-    max_rows: usize,
-    /// Most estimated output bytes to keep. The first row always fits.
-    max_bytes: usize,
-    /// Set when a row did not fit.
-    truncated: bool,
-}
-
-impl CappedRows {
-    /// Gather rows under the caps of `options`.
-    fn new(options: &SandboxQueryOptions) -> Self {
-        Self {
-            rows: Vec::with_capacity(options.max_rows.min(1024)),
-            bytes: 0,
-            max_rows: options.max_rows,
-            max_bytes: options.max_bytes,
-            truncated: false,
-        }
-    }
-
-    /// Return `true`, and mark the rows truncated, when they hold `max_rows`.
-    fn full(&mut self) -> bool {
-        let full = self.rows.len() >= self.max_rows;
-        self.truncated |= full;
-        full
-    }
-
-    /// Add `row` and return `true` when it fits the caps. Otherwise mark the
-    /// rows truncated and return `false`.
-    fn push(&mut self, row: Vec<Value>) -> bool {
-        if self.full() {
-            return false;
-        }
-        let bytes = row.iter().fold(2_usize, |sum, value| {
-            sum.saturating_add(estimate_value_bytes(value))
-        });
-        if !self.rows.is_empty() && self.bytes.saturating_add(bytes) > self.max_bytes {
-            self.truncated = true;
-            return false;
-        }
-        self.bytes = self.bytes.saturating_add(bytes);
-        self.rows.push(row);
-        true
-    }
-}
-
-/// Estimate output byte contribution of one [`Value`] for output capping.
-fn estimate_value_bytes(value: &Value) -> usize {
-    match value {
-        Value::Null { .. } => 4,
-        Value::Integer { .. } | Value::Double { .. } => 12,
-        Value::Text { value, .. } => value.as_bytes().len().saturating_add(2),
-        Value::Blob { value, .. } => value.len().saturating_mul(2).saturating_add(2),
-    }
-}
-
 /// Convert a [`Value`] to a [`serde_json::Value`] (blobs rendered as lowercase
 /// hex).
 #[cfg(feature = "json")]
@@ -2061,10 +2008,10 @@ mod tests {
     use libsqlite3_sys::{SQLITE_AUTH, SQLITE_ERROR, SQLITE_INTERRUPT, SQLITE_TOOBIG};
 
     use super::{
-        AuthorizerPolicy, CteDef, DEFAULT_SANDBOX_TIMEOUT, Pass, QueryDeadline, QuerySurface,
-        ReadOnlySandbox, SandboxQueryOptions, SandboxQueryResult, ViewShape, check_names,
-        check_stub_shapes, execute_on_sandbox_conn, format_timeout_seconds, inspect_statement,
-        introspect_allowed_tables, open_query_surface, query_in_two_passes,
+        AuthorizerPolicy, CappedRows, CteDef, DEFAULT_SANDBOX_TIMEOUT, Pass, QueryCompletion,
+        QueryDeadline, QuerySurface, ReadOnlySandbox, SandboxQueryOptions, SandboxQueryResult,
+        ViewShape, check_names, check_stub_shapes, execute_on_sandbox_conn, format_timeout_seconds,
+        inspect_statement, introspect_allowed_tables, open_query_surface, query_in_two_passes,
         replace_views_with_stubs, restore_views, split_named_views, stubs_can_resolve,
         temp_view_texts, try_names_pass, validate_single_statement, view_shapes,
     };
@@ -2118,7 +2065,7 @@ mod tests {
         )
         .await?;
 
-        assert!(!res.truncated);
+        assert_eq!(res.completion, QueryCompletion::Complete);
         assert!(res.rows.is_empty());
         assert_eq!(res.columns, ["id", "label", "lower_name"]);
         Ok(())
@@ -2141,7 +2088,10 @@ mod tests {
         options: &SandboxQueryOptions,
     ) -> crate::Result<SandboxQueryResult> {
         let deadline = QueryDeadline::start(options.timeout);
-        execute_on_sandbox_conn(conn, surface, sql, params, options, deadline).await
+        let rows = CappedRows::new(options, &crate::SandboxWork::new(options), false)?;
+        execute_on_sandbox_conn(conn, surface, sql, params, options, deadline, rows)
+            .await?
+            .finish()
     }
 
     /// Open a connection with the table `items`, then run `sql` on it, such as
@@ -2407,6 +2357,7 @@ mod tests {
                 &SandboxBindings::None,
                 &options,
                 QueryDeadline::start(options.timeout),
+                CappedRows::new(&options, &crate::SandboxWork::new(&options), false)?,
             )
             .await;
             assert_eq!(outcome.is_ok(), runs, "`{sql}`: {outcome:?}");
@@ -2871,6 +2822,7 @@ mod tests {
             &SandboxBindings::None,
             &options,
             QueryDeadline::start(options.timeout),
+            CappedRows::new(&options, &crate::SandboxWork::new(&options), false)?,
         )
         .await;
         assert!(
@@ -2950,14 +2902,11 @@ mod tests {
             })
     }
 
-    /// The sandbox checks the deadline after each row, and after the close of
-    /// the connection, which waits for a row that the worker reads ahead.
+    /// Enforce the deadline on both the first row and the one lookahead step.
     #[tokio::test]
     async fn a_row_after_the_deadline_is_a_timeout() -> anyhow::Result<()> {
         let timeout = Duration::from_millis(100);
-        // The first row comes after the deadline. Then the third row of a
-        // query of one row, which the worker reads ahead after the second.
-        for (slow, max_rows) in [(1, 1000), (3, 1)] {
+        for (slow, max_rows) in [(1, 1000), (2, 1)] {
             let calls = Arc::new(AtomicUsize::new(0));
             let conn =
                 conn_with_views("INSERT INTO items VALUES (1, 'a'), (2, 'b'), (3, 'c')").await?;
@@ -2971,7 +2920,7 @@ mod tests {
                     .max_rows(max_rows),
             )
             .await;
-            assert!(calls.load(Ordering::SeqCst) >= slow, "{slow}: {outcome:?}");
+            assert_eq!(calls.load(Ordering::SeqCst), slow, "{slow}: {outcome:?}");
             assert!(
                 matches!(outcome, Err(Error::Sandbox(SandboxError::Timeout(_)))),
                 "{slow}: {outcome:?}"

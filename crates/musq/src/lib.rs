@@ -30,6 +30,8 @@ pub mod __private {
 
 /// Exact sandbox parameter matching.
 mod bindings;
+/// Bounded worker result collection.
+mod bounded;
 /// Typed condition collection.
 mod conditions;
 /// High-level database host, module registry, and read-only sandbox.
@@ -84,6 +86,10 @@ pub use crate::database::{json_bindings, value_to_json};
 pub use crate::types::vec::{VecBit, VecF32, VecInt8};
 pub use crate::{
     bindings::SandboxBindings,
+    bounded::{
+        BorrowedValue, CardinalityError, QueryCompletion, QueryLimits, QueryPart, SandboxRow,
+        json_query_cost,
+    },
     conditions::Conditions,
     database::{
         Database, DatabaseOptions, DatabaseRegistry, DdlScope, Module, ModuleMount, ModuleRecord,

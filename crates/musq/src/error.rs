@@ -275,6 +275,16 @@ pub enum SandboxError {
     #[error("sandbox query exceeded limit: {0}")]
     LimitExceeded(String),
 
+    /// The result would not fit even its first row or its metadata.
+    #[error("sandbox output exceeds the {max_bytes}-byte limit")]
+    OutputTooLarge {
+        /// Maximum estimated output size.
+        max_bytes: usize,
+    },
+    /// The result violates the requested shape.
+    #[error("invalid sandbox result: {0}")]
+    Cardinality(crate::CardinalityError),
+
     /// The supplied bindings do not match the statement.
     #[error("invalid sandbox bindings: {0}")]
     Binding(BindingError),
