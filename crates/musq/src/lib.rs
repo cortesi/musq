@@ -77,6 +77,9 @@ mod work;
 pub mod types;
 
 #[cfg(feature = "json")]
+pub mod json;
+
+#[cfg(feature = "json")]
 #[cfg_attr(docsrs, doc(cfg(feature = "json")))]
 pub use crate::database::{json_bindings, value_to_json};
 #[cfg(feature = "vec")]

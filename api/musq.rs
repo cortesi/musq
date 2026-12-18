@@ -4626,6 +4626,30 @@ pub mod expr {
     pub fn raw(sql: &str) -> Expr;
 }
 
+pub mod json {
+    //! Tagged JSON encoding of SQLite values.
+
+    /// An invalid value or tagged JSON representation.
+    #[derive(Debug, Display, std::error::Error)]
+    pub enum CodecError {
+        /// The object does not have the required shape or tag.
+        #[error("invalid tagged value")]
+        Shape,
+        /// The payload does not match its tag.
+        #[error("invalid tagged value payload")]
+        Payload,
+        /// The SQLite value cannot be represented.
+        #[error("unsupported SQLite value")]
+        Unsupported,
+    }
+
+    /// Decode a tagged JSON value. Declared column type information is absent.
+    pub fn decode(value: &serde_json::Value) -> Result<Value, CodecError>;
+
+    /// Encode a SQLite value. NaN has no representation.
+    pub fn encode(value: &Value) -> Result<serde_json::Value, CodecError>;
+}
+
 pub mod query {
     //! Query types and helpers.
 
