@@ -48,6 +48,7 @@ mod executor;
 pub mod expr;
 /// Row decoding support.
 mod from_row;
+mod limits;
 /// Logging utilities.
 mod logger;
 /// Connection options and configuration.
@@ -97,6 +98,7 @@ pub use crate::{
     executor::Execute,
     expr::Expr,
     from_row::{AllNull, FromRow},
+    limits::SandboxLimits,
     musq::{AutoVacuum, JournalMode, LockingMode, Musq, Synchronous},
     pool::{Pool, PoolConnection, PoolStats},
     query::{

@@ -418,7 +418,7 @@ only integers and text can turn them off:
 musq = { version = "0.0.4", default-features = false }
 ```
 
-- `vec` registers sqlite-vec on every connection and provides `VecF32`,
+- `vec` registers sqlite-vec on driver connections outside the sandbox. It provides `VecF32`,
   `VecInt8`, and `VecBit`. `VecF32` binds directly to vector functions and
   `vec0` tables; wrap `VecInt8` and `VecBit` in SQL as `vec_int8(?)` and
   `vec_bit(?)`. Example: `cargo run -p musq --example vec`.

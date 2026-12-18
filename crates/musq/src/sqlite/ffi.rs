@@ -3,8 +3,6 @@
 
 #[cfg(feature = "vec")]
 use std::mem::transmute;
-#[cfg(feature = "vec")]
-use std::sync::OnceLock;
 use std::{
     ffi::c_void,
     mem::size_of,
@@ -24,17 +22,13 @@ const _: () = {
     assert!(size_of::<c_int>() == 4);
 };
 
-/// Signature expected by SQLite for extension auto-registration.
+/// Signature of an SQLite extension entry point.
 #[cfg(feature = "vec")]
 type ExtensionEntryPoint = unsafe extern "C" fn(
     db: *mut sqlite3,
     pz_err_msg: *mut *mut c_char,
     api: *const ffi_sys::sqlite3_api_routines,
 ) -> c_int;
-
-/// Cached result of sqlite-vec auto-registration.
-#[cfg(feature = "vec")]
-static REGISTER_VEC_RESULT: OnceLock<StdResult<(), SqliteError>> = OnceLock::new();
 
 /// Wrapper around [`sqlite3_open_v2`].
 ///
@@ -106,6 +100,12 @@ pub(in crate::sqlite) enum DbConfigIntOp {
     DqsDml,
     /// `SQLITE_DBCONFIG_TRUSTED_SCHEMA`.
     TrustedSchema,
+    /// `SQLITE_DBCONFIG_ENABLE_VIEW`.
+    EnableView,
+    /// `SQLITE_DBCONFIG_ENABLE_TRIGGER`.
+    EnableTrigger,
+    /// `SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION`.
+    EnableLoadExtension,
     /// `SQLITE_DBCONFIG_DEFENSIVE`.
     Defensive,
 }
@@ -117,6 +117,9 @@ impl DbConfigIntOp {
             Self::DqsDdl => ffi_sys::SQLITE_DBCONFIG_DQS_DDL,
             Self::DqsDml => ffi_sys::SQLITE_DBCONFIG_DQS_DML,
             Self::TrustedSchema => ffi_sys::SQLITE_DBCONFIG_TRUSTED_SCHEMA,
+            Self::EnableView => ffi_sys::SQLITE_DBCONFIG_ENABLE_VIEW,
+            Self::EnableTrigger => ffi_sys::SQLITE_DBCONFIG_ENABLE_TRIGGER,
+            Self::EnableLoadExtension => ffi_sys::SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION,
             Self::Defensive => ffi_sys::SQLITE_DBCONFIG_DEFENSIVE,
         };
         code as c_int
@@ -635,47 +638,49 @@ pub(in crate::sqlite) unsafe fn changes64(db: *mut sqlite3) -> i64 {
     unsafe { ffi_sys::sqlite3_changes64(db) }
 }
 
-/// Wrapper around [`sqlite3_auto_extension`].
+/// Disable both the SQL function and the C extension loader.
 ///
-/// Registers an extension entry point so SQLite loads it automatically for all
-/// subsequently opened connections.
-///
-/// See <https://www.sqlite.org/c3ref/auto_extension.html>
-#[cfg(feature = "vec")]
-#[inline]
-#[must_use = "handle the Result"]
-pub(in crate::sqlite) fn auto_extension(
-    entry_point: Option<ExtensionEntryPoint>,
-) -> StdResult<(), i32> {
-    let rc = unsafe { ffi_sys::sqlite3_auto_extension(entry_point) };
+/// # Safety
+/// `db` must be a live connection owned by the caller.
+pub(in crate::sqlite) unsafe fn disable_extension_loading(
+    db: *mut sqlite3,
+) -> StdResult<(), SqliteError> {
+    // SAFETY: the caller owns this live connection.
+    let rc = unsafe { ffi_sys::sqlite3_enable_load_extension(db, 0) };
     if rc == ffi_sys::SQLITE_OK {
         Ok(())
     } else {
-        Err(rc)
+        Err(SqliteError::from_code(
+            rc,
+            "cannot disable extension loading",
+        ))
     }
 }
 
-/// Register sqlite-vec as an auto extension exactly once.
+/// Install sqlite-vec only on the supplied driver connection. A process-wide
+/// auto-extension would also run when SQLite opens a sandbox connection.
 ///
-/// The first call attempts registration. Subsequent calls reuse that result.
+/// # Safety
+/// `db` must be a newly opened SQLite connection owned by the caller.
 #[cfg(feature = "vec")]
-pub(in crate::sqlite) fn register_vec() -> crate::Result<()> {
-    let result = REGISTER_VEC_RESULT.get_or_init(|| {
-        // sqlite-vec exposes `sqlite3_vec_init` without a typed signature.
-        // SQLite expects the canonical extension init function type here.
-        let entry_point: ExtensionEntryPoint =
-            unsafe { transmute::<unsafe extern "C" fn(), ExtensionEntryPoint>(sqlite3_vec_init) };
-
-        match auto_extension(Some(entry_point)) {
-            Ok(()) => Ok(()),
-            Err(rc) => Err(SqliteError::from_code(
-                rc,
-                format!("sqlite3_auto_extension(sqlite3_vec_init) failed with rc={rc}"),
-            )),
-        }
-    });
-
-    result.clone().map_err(crate::Error::from)
+pub(in crate::sqlite) unsafe fn register_vec(db: *mut sqlite3) -> StdResult<(), SqliteError> {
+    // SAFETY: the crate erases the C signature of sqlite3_vec_init.
+    // Its implementation takes SQLite's three extension arguments.
+    let init =
+        unsafe { transmute::<unsafe extern "C" fn(), ExtensionEntryPoint>(sqlite3_vec_init) };
+    let mut message = ptr::null_mut();
+    // SAFETY: db is live. sqlite-vec builds with SQLITE_CORE, so it ignores
+    // the API table. It returns an optional SQLite-allocated error message.
+    let rc = unsafe { init(db, &mut message, ptr::null()) };
+    if !message.is_null() {
+        // SAFETY: the extension transferred ownership of this error string.
+        unsafe { free(message.cast()) };
+    }
+    if rc == ffi_sys::SQLITE_OK {
+        Ok(())
+    } else {
+        Err(SqliteError::from_code(rc, "sqlite3_vec_init failed"))
+    }
 }
 
 /// Wrapper around [`sqlite3_column_name`]. Returns a pointer to a NUL
