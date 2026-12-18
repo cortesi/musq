@@ -1,8 +1,9 @@
 //! Inventory of a pinned main schema. Only the host can supply executable DDL.
 
-use std::{collections::BTreeMap, path::Path};
+use std::{collections::BTreeMap, fs::canonicalize, path::Path};
 
 use super::{
+    ensure_no_live_wal,
     module::{self, SchemaObject},
     sandbox::{is_builtin_table_function, is_forbidden_catalog_table},
     surface::QuerySurface,
@@ -80,10 +81,36 @@ impl SchemaCatalog {
     /// Begin a transaction with [`Connection::begin`] and pass it to
     /// [`Self::read`]. Never give this connection to a sandbox caller.
     pub async fn open_reader(path: impl AsRef<Path>, limits: SandboxLimits) -> Result<Connection> {
+        Self::connect_reader(path.as_ref(), limits, false).await
+    }
+
+    /// Open a standalone archive for trusted catalog work without creating
+    /// WAL or shared-memory files. The caller must keep the archive unchanged
+    /// until the connection closes.
+    ///
+    /// This uses the limits and deferred transactions of [`Self::open_reader`].
+    /// It refuses a database with a `-wal` or `-shm` file because SQLite reads
+    /// only the main file in immutable mode.
+    pub async fn open_immutable_reader(
+        path: impl AsRef<Path>,
+        limits: SandboxLimits,
+    ) -> Result<Connection> {
+        let path = canonicalize(path)?;
+        ensure_no_live_wal(&path)?;
+        Self::connect_reader(&path, limits, true).await
+    }
+
+    /// Apply one opening profile to live files and standalone archives.
+    async fn connect_reader(
+        path: &Path,
+        limits: SandboxLimits,
+        immutable: bool,
+    ) -> Result<Connection> {
         Connection::connect_with(
             &Musq::new()
                 .filename(path)
                 .read_only(true)
+                .immutable(immutable)
                 .sandbox_limits(limits)
                 .default_transaction_behavior(TransactionBehavior::Deferred),
         )
@@ -92,7 +119,8 @@ impl SchemaCatalog {
 
     /// Pin the main database and inspect it before installing temporary views.
     ///
-    /// Use the transaction from [`Self::open_reader`] for all dependent reads.
+    /// Use the transaction from [`Self::open_reader`] or
+    /// [`Self::open_immutable_reader`] for all dependent reads.
     /// A connection without the opening profile or with changed limits is
     /// refused.
     pub async fn read(tx: &mut Transaction<&mut Connection>) -> Result<Self> {

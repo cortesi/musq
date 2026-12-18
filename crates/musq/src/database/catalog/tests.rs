@@ -430,3 +430,71 @@ async fn default_surface_excludes_storage_and_reserved_names() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn immutable_catalog_preserves_a_standalone_wal_file() -> anyhow::Result<()> {
+    use std::fs;
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("archive.db");
+    let writer = Connection::connect_with(
+        &Musq::new()
+            .filename(&path)
+            .create_if_missing(true)
+            .journal_mode(JournalMode::Wal),
+    )
+    .await?;
+    query("CREATE TABLE evidence(id INTEGER PRIMARY KEY)")
+        .execute(&writer)
+        .await?;
+    writer.close().await?;
+    let before = fs::read(&path)?;
+    assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+    let limits = SandboxLimits::ordinary_file();
+    let mut reader = SchemaCatalog::open_immutable_reader(&path, limits).await?;
+    let mut tx = reader.begin().await?;
+    let catalog = SchemaCatalog::read(&mut tx).await?;
+    assert!(catalog.tables.contains_key("evidence"));
+    assert_eq!(catalog.limits, limits);
+    assert!(query("DROP TABLE evidence").execute(&*tx).await.is_err());
+    assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+    tx.rollback().await?;
+    reader.close().await?;
+    assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+    assert_eq!(fs::read(&path)?, before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn immutable_catalog_refuses_either_sidecar_before_open() -> anyhow::Result<()> {
+    use std::fs;
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("archive.db");
+    fs::write(&path, [])?;
+    for name in ["archive.db-wal", "archive.db-shm"] {
+        let sidecar = dir.path().join(name);
+        fs::write(&sidecar, b"untouched")?;
+        let result = SchemaCatalog::open_immutable_reader(&path, SandboxLimits::default()).await;
+        assert!(matches!(result, Err(Error::Configuration(_))));
+        assert_eq!(fs::read(&sidecar)?, b"untouched");
+        assert_eq!(fs::read_dir(dir.path())?.count(), 2);
+        fs::remove_file(sidecar)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn immutable_catalog_checks_the_target_of_a_symbolic_link() -> anyhow::Result<()> {
+    use std::{fs, os::unix::fs::symlink};
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("archive.db");
+    let alias = dir.path().join("link.db");
+    fs::write(&path, [])?;
+    fs::write(dir.path().join("archive.db-wal"), [])?;
+    symlink(&path, &alias)?;
+    let result = SchemaCatalog::open_immutable_reader(&alias, SandboxLimits::default()).await;
+    assert!(matches!(result, Err(Error::Configuration(_))));
+    Ok(())
+}

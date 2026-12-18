@@ -3958,6 +3958,18 @@ impl SchemaCatalog {
     /// can drop all reads of an excluded table.
     pub fn default_surface(&self) -> crate::Result<QuerySurface>;
 
+    /// Open a standalone archive for trusted catalog work without creating
+    /// WAL or shared-memory files. The caller must keep the archive unchanged
+    /// until the connection closes.
+    ///
+    /// This uses the limits and deferred transactions of [`Self::open_reader`].
+    /// It refuses a database with a `-wal` or `-shm` file because SQLite reads
+    /// only the main file in immutable mode.
+    pub async fn open_immutable_reader(
+        path: impl AsRef<Path>,
+        limits: SandboxLimits,
+    ) -> crate::Result<Connection>;
+
     /// Open a dedicated read-only file connection for trusted catalog work.
     ///
     /// SQLite applies the limits before reading the schema. Use
@@ -3971,7 +3983,8 @@ impl SchemaCatalog {
 
     /// Pin the main database and inspect it before installing temporary views.
     ///
-    /// Use the transaction from [`Self::open_reader`] for all dependent reads.
+    /// Use the transaction from [`Self::open_reader`] or
+    /// [`Self::open_immutable_reader`] for all dependent reads.
     /// A connection without the opening profile or with changed limits is
     /// refused.
     pub async fn read(tx: &mut Transaction<&mut Connection>) -> crate::Result<Self>;
