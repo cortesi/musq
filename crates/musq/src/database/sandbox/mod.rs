@@ -2099,7 +2099,7 @@ fn prepare_failure(message: &str) -> SandboxFailureKind {
         || message.starts_with("parser stack overflow")
     {
         SandboxFailureKind::Resource
-    } else if message.starts_with("no such table: ") {
+    } else if message.starts_with("no such table: ") || message.starts_with("no such module: ") {
         SandboxFailureKind::UnknownRelation
     } else if message.starts_with("no such column: ") {
         SandboxFailureKind::UnknownColumn
@@ -2143,7 +2143,9 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    use libsqlite3_sys::{SQLITE_AUTH, SQLITE_ERROR, SQLITE_INTERRUPT, SQLITE_TOOBIG};
+    use libsqlite3_sys::{
+        SQLITE_AUTH, SQLITE_CORRUPT, SQLITE_ERROR, SQLITE_INTERRUPT, SQLITE_TOOBIG,
+    };
 
     use super::{
         AuthorizerPolicy, CappedRows, CteDef, DEFAULT_SANDBOX_TIMEOUT, Pass, QueryCompletion,
@@ -2156,8 +2158,8 @@ mod tests {
     };
     use crate::{
         ActionCode, AuthResult, Connection, Error, FunctionFlags, JournalMode, Musq,
-        SandboxBindings, SandboxError, SandboxRejection, SqliteError, SqliteLimit, Value,
-        error::PrimaryErrCode, query,
+        SandboxBindings, SandboxError, SandboxFailureKind, SandboxRejection, SandboxStage,
+        SqliteError, SqliteLimit, Value, error::PrimaryErrCode, query,
     };
 
     #[tokio::test]
@@ -3198,6 +3200,19 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn missing_module_classification_requires_a_prepare_error() {
+        for (code, stage) in [
+            (SQLITE_CORRUPT, SandboxStage::Prepare),
+            (SQLITE_ERROR, SandboxStage::Setup),
+            (SQLITE_ERROR, SandboxStage::Execute),
+        ] {
+            let error = Error::Sqlite(SqliteError::from_code(code, "no such module: fts5"));
+            assert!(matches!(super::redact_sqlite(error, stage, None),
+                Error::Sandbox(SandboxError::Sqlite(failure)) if failure.kind == SandboxFailureKind::Other));
+        }
     }
 
     /// Only a refusal of the policy, which SQLite reports as `SQLITE_AUTH`,

@@ -256,6 +256,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn refresh_hooks_cannot_run_private_lookups() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("hook.db");
+        let _pool = fixture(&path).await?;
+        let sample = Sample::default();
+        let probes = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&probes);
+        let surface = surface(&sample).with_prepare_hook(move |conn, hint, _| {
+            let counter = Arc::clone(&counter);
+            Box::pin(async move {
+                if !hint.is_empty() {
+                    assert!(query(CALL).fetch_all(&*conn).await.is_err());
+                    counter.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(())
+            })
+        });
+        let db = ReadOnlySandbox::from_surface(&path, false, surface);
+        let session = db.read_session(&SandboxQueryOptions::new()).await?;
+        for _ in 0..2 {
+            let result = session.query(CALL, &SandboxBindings::None).await?;
+            assert_eq!(result.rows.len(), 2);
+        }
+        assert!(probes.load(Ordering::Relaxed) >= 2);
+        session.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn reject_private_reads_invalid_ranges_and_recursion() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("test.db");

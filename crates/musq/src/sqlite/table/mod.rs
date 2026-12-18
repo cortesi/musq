@@ -133,9 +133,29 @@ impl LookupRow {
 }
 
 thread_local! {
+    /// Only a bounded read with an installed policy may start a lookup.
+    static AUTHORIZED: Cell<bool> = const { Cell::new(false) };
     /// Each SQLite connection runs on a dedicated worker. Only the nested
     /// prepare and step see this grant. No host callback runs in that scope.
     static PRIVATE:Cell<Option<PrivateLookup>>=const{Cell::new(None)};
+}
+
+/// Limit private reads to the worker command that steps the authorized SQL.
+/// Prepare hooks use ordinary queries outside this scope.
+pub(super) struct AuthorizedRead;
+
+impl AuthorizedRead {
+    /// Each worker runs one command at a time.
+    pub(super) fn enter() -> Self {
+        AUTHORIZED.set(true);
+        Self
+    }
+}
+
+impl Drop for AuthorizedRead {
+    fn drop(&mut self) {
+        AUTHORIZED.set(false);
+    }
 }
 
 /// Reset permissions on all exits, including unwinding.
@@ -198,7 +218,8 @@ impl TableContext<'_> {
             .lookups
             .get(index)
             .ok_or_else(refused)?;
-        if PRIVATE.get().is_some()
+        if !AUTHORIZED.get()
+            || PRIVATE.get().is_some()
             || spec.inputs.len() != args.len()
             || !spec.inputs.iter().zip(args).all(|(ty, v)| ty.accepts(v))
         {

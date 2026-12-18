@@ -6,8 +6,8 @@ mod tests {
 
     use musq::{
         Error, FunctionFlags, JournalMode, Musq, Pool, QuerySurface, ReadOnlySandbox,
-        SandboxBindings, SandboxCancellation, SandboxError, SandboxQueryOptions, SandboxWorkLimits,
-        Value, WalCheckpointMode, WorkResource, query,
+        SandboxBindings, SandboxCancellation, SandboxError, SandboxFailureKind,
+        SandboxQueryOptions, SandboxWorkLimits, Value, WalCheckpointMode, WorkResource, query,
     };
     use tokio::{
         sync::Notify,
@@ -51,6 +51,45 @@ mod tests {
                 .await
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn private_fts_probes_report_an_unavailable_relation() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("private.db");
+        let writer = database(&path).await?;
+        query("CREATE VIRTUAL TABLE private_docs USING fts5(body)")
+            .execute(&writer)
+            .await?;
+        let sandbox = ReadOnlySandbox::from_surface(&path, false, surface());
+        let options = SandboxQueryOptions::new();
+        let session = sandbox.read_session(&options).await?;
+        let args = &SandboxBindings::None;
+        let sql = "SELECT * FROM private_docs LIMIT 1";
+        for error in [
+            sandbox.query(sql, args, &options).await.unwrap_err(),
+            session.query(sql, args).await.unwrap_err(),
+            session.query(sql, args).await.unwrap_err(),
+        ] {
+            assert!(
+                matches!(&error, Error::Sandbox(SandboxError::Sqlite(failure))
+                if failure.kind == SandboxFailureKind::UnknownRelation),
+                "{error:?}"
+            );
+            let text = format!("{error:?}");
+            assert!(!text.contains("private_docs") && !text.contains("fts5"));
+        }
+        assert_eq!(
+            session
+                .query("SELECT id FROM visible", args)
+                .await?
+                .rows
+                .len(),
+            2
+        );
+        session.close().await?;
+        writer.close().await;
         Ok(())
     }
 

@@ -32,7 +32,7 @@ use crate::{
         ffi,
         function::{RegisteredFunction, register_function},
         hooks as sqlite_hooks,
-        table::Module as TableModule,
+        table::{AuthorizedRead, Module as TableModule},
     },
     transaction::{TransactionBehavior, TxnState, begin_sql, commit_sql, rollback_sql},
 };
@@ -677,6 +677,9 @@ impl WorkerSession {
             .and_then(|current| {
                 let mut current =
                     current.ok_or_else(|| Error::Protocol("empty authorized statement".into()))?;
+                // The sandbox installs its run policy before this command.
+                // Private FTS queries also use bounded reads without a policy.
+                let _access = self.authorizer.is_some().then(AuthorizedRead::enter);
                 let result = rows.read(&mut current, inputs);
                 self.conn.stats += current.handle.take_stats();
                 rows.add_stats(self.conn.stats);
