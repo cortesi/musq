@@ -1311,6 +1311,8 @@ pub struct DatabaseOptions {
     /// databases without rejecting existing databases that carry another host's
     /// header values.
     pub stamp_header_if_fresh: bool,
+    /// Require recursive triggers on each writer connection.
+    pub require_recursive_triggers: bool,
     /// Thread name for the lazy single-threaded FIFO writer runtime.
     pub writer_thread_name: String,
 }
@@ -1343,6 +1345,10 @@ impl DatabaseOptions {
     /// Construct default [`DatabaseOptions`].
     #[must_use]
     pub fn new() -> Self;
+
+    /// Require recursive triggers on each writer connection.
+    #[must_use]
+    pub const fn require_recursive_triggers(self) -> Self;
 
     /// Stamp `application_id` and `user_version` only on fresh databases,
     /// accepting existing databases with any header values.

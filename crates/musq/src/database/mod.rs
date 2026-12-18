@@ -102,6 +102,8 @@ pub struct DatabaseOptions {
     /// databases without rejecting existing databases that carry another host's
     /// header values.
     pub stamp_header_if_fresh: bool,
+    /// Require recursive triggers on each writer connection.
+    pub require_recursive_triggers: bool,
     /// Thread name for the lazy single-threaded FIFO writer runtime.
     pub writer_thread_name: String,
 }
@@ -125,6 +127,7 @@ impl DatabaseOptions {
             application_id: None,
             user_version: None,
             stamp_header_if_fresh: false,
+            require_recursive_triggers: false,
             writer_thread_name: DEFAULT_WRITER_THREAD_NAME.to_owned(),
         }
     }
@@ -183,6 +186,13 @@ impl DatabaseOptions {
     #[must_use]
     pub const fn stamp_header_if_fresh(mut self) -> Self {
         self.stamp_header_if_fresh = true;
+        self
+    }
+
+    /// Require recursive triggers on each writer connection.
+    #[must_use]
+    pub const fn require_recursive_triggers(mut self) -> Self {
+        self.require_recursive_triggers = true;
         self
     }
 
@@ -282,7 +292,11 @@ impl Database {
             return Err(err);
         }
 
-        let writer = LazyWriter::new(musq.filename(&canonical), options.writer_thread_name);
+        let writer = LazyWriter::new(
+            musq.filename(&canonical),
+            options.writer_thread_name,
+            options.require_recursive_triggers,
+        );
         Ok(Self(Arc::new(DatabaseInner {
             id: DatabaseId::new(),
             path: canonical,
@@ -655,11 +669,16 @@ impl Database {
 
 /// Build the standard writable [`Musq`] configuration from [`DatabaseOptions`].
 fn build_writable_musq(options: &DatabaseOptions) -> Musq {
-    host_musq(options)
+    let musq = host_musq(options)
         .create_if_missing(true)
         .foreign_keys(true)
         .journal_mode(JournalMode::Wal)
-        .synchronous(Synchronous::Normal)
+        .synchronous(Synchronous::Normal);
+    if options.require_recursive_triggers {
+        musq.pragma("recursive_triggers", "ON")
+    } else {
+        musq
+    }
 }
 
 /// Return the settings that each host, writable or read-only, takes from

@@ -152,6 +152,32 @@ where
     }
 }
 
+/// Check connection-local settings outside a transaction.
+async fn verify_writer_settings(
+    conn: &mut Connection,
+    require_recursive_triggers: bool,
+) -> Result<()> {
+    let foreign_keys: i64 = query_scalar("PRAGMA foreign_keys")
+        .fetch_one(&mut *conn)
+        .await?;
+    if foreign_keys != 1 {
+        return Err(Error::Configuration(
+            "writer requires foreign_keys = ON".to_owned(),
+        ));
+    }
+    if require_recursive_triggers {
+        let recursive_triggers: i64 = query_scalar("PRAGMA recursive_triggers")
+            .fetch_one(&mut *conn)
+            .await?;
+        if recursive_triggers != 1 {
+            return Err(Error::Configuration(
+                "writer requires recursive_triggers = ON".to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Runs `work` in a `BEGIN IMMEDIATE` transaction on `conn`: commits on `Ok`,
 /// and rolls back on `Err` or a panic.
 async fn run_in_tx<F, R, E>(conn: &mut Connection, work: F) -> JobOutcome<R, E>
@@ -201,7 +227,11 @@ struct RunningWriter {
 
 impl RunningWriter {
     /// Spawn the dedicated single-threaded runtime and writer loop.
-    fn start(write_options: Musq, thread_name: String) -> Result<Self> {
+    fn start(
+        write_options: Musq,
+        thread_name: String,
+        require_recursive_triggers: bool,
+    ) -> Result<Self> {
         let runtime = Builder::new_current_thread().enable_all().build()?;
         let (tx, mut rx) = mpsc::unbounded_channel::<WriterMessage>();
 
@@ -222,6 +252,12 @@ impl RunningWriter {
                                     }
                                 },
                             };
+                            if let Err(err) =
+                                verify_writer_settings(conn, require_recursive_triggers).await
+                            {
+                                job.fail(err);
+                                continue;
+                            }
                             job.run(conn).await;
                         }
                         WriterMessage::Shutdown(reply) => {
@@ -272,6 +308,8 @@ enum WriterSlot {
 pub struct LazyWriter {
     /// Connection options used when opening the dedicated write connection.
     write_options: Musq,
+    /// Require recursive triggers before each transaction.
+    require_recursive_triggers: bool,
     /// Thread name for the dedicated writer runtime.
     thread_name: String,
     /// State machine protecting lazy startup and shutdown.
@@ -280,9 +318,14 @@ pub struct LazyWriter {
 
 impl LazyWriter {
     /// Create an idle lazy writer configured with `write_options`.
-    pub(crate) fn new(write_options: Musq, thread_name: String) -> Self {
+    pub(crate) fn new(
+        write_options: Musq,
+        thread_name: String,
+        require_recursive_triggers: bool,
+    ) -> Self {
         Self {
             write_options,
+            require_recursive_triggers,
             thread_name,
             slot: Mutex::new(WriterSlot::Idle),
         }
@@ -337,8 +380,11 @@ impl LazyWriter {
             WriterSlot::Running(running) => Ok(running.tx.clone()),
             WriterSlot::Closed => Err(Error::PoolClosed),
             WriterSlot::Idle => {
-                let running =
-                    RunningWriter::start(self.write_options.clone(), self.thread_name.clone())?;
+                let running = RunningWriter::start(
+                    self.write_options.clone(),
+                    self.thread_name.clone(),
+                    self.require_recursive_triggers,
+                )?;
                 let tx = running.tx.clone();
                 *slot = WriterSlot::Running(running);
                 Ok(tx)

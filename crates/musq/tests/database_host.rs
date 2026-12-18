@@ -33,6 +33,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn required_recursive_triggers_survive_reopen() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("triggers.db");
+        let options = DatabaseOptions::new().require_recursive_triggers();
+        let db = Database::open(&path, options.clone()).await?;
+        db.write(async |tx| {
+            query("CREATE TABLE items (id INTEGER PRIMARY KEY)").execute(&**tx).await?;
+            query("CREATE TRIGGER protect_items BEFORE DELETE ON items BEGIN SELECT RAISE(ABORT, 'protected'); END")
+                .execute(&**tx).await?;
+            query("INSERT INTO items VALUES (1)").execute(&**tx).await?;
+            Ok::<_, Error>(())
+        }).await?;
+        db.close().await?;
+        let db = Database::open_existing(&path, options).await?;
+        let result = db
+            .write(async |tx| {
+                query("INSERT OR REPLACE INTO items VALUES (1)")
+                    .execute(&**tx)
+                    .await?;
+                Ok::<_, Error>(())
+            })
+            .await;
+        assert!(result.is_err());
+        db.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn writer_refuses_disabled_required_setting() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let db = Database::open(
+            dir.path().join("settings.db"),
+            DatabaseOptions::new().require_recursive_triggers(),
+        )
+        .await?;
+        db.write(async |tx| {
+            query("PRAGMA recursive_triggers = OFF")
+                .execute(&**tx)
+                .await?;
+            Ok::<_, Error>(())
+        })
+        .await?;
+        let result = db.write(async |_tx| Ok::<_, Error>(())).await;
+        assert!(matches!(result, Err(Error::Configuration(_))));
+        db.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn wal_bootstrap_and_header_stamping() -> anyhow::Result<()> {
         let dir = tempdir()?;
         let db_path = dir.path().join("nested").join("host.db");
