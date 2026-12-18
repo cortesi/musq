@@ -1109,6 +1109,11 @@ impl Database {
     /// file or its WAL/SHM sidecars.
     pub async fn export_archive(&self, dest_path: impl AsRef<Path>) -> crate::Result<()>;
 
+    /// Return the identity shared by all clones. A new open gets a new
+    /// identity.
+    #[must_use]
+    pub fn instance_id(&self) -> DatabaseId;
+
     /// Return `true` if this host was opened with SQLite `immutable=1`.
     #[must_use]
     pub fn is_immutable(&self) -> bool;
@@ -1256,6 +1261,12 @@ impl Database {
         F: 'static + AsyncFnOnce(&mut Transaction<&mut Connection>) -> Result<R, E> + Send,
         R: 'static + Send;
 }
+
+/// Process-local identity of a live database handle.
+///
+/// Use this as a cache key only. It does not identify a file across opens.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct DatabaseId(_);
 
 /// Configuration for opening a [`Database`] host.
 #[derive(Clone, Debug, Default)]
@@ -3290,6 +3301,34 @@ pub struct SqliteRuntimeInfo {
     pub compile_options: Vec<String>,
 }
 
+/// Space used by the main database. File lengths are independent samples
+/// and can change while the logical snapshot stays fixed.
+#[derive(Debug, Eq, PartialEq)]
+pub struct StorageReport {
+    /// Bytes per SQLite page.
+    pub page_size: u64,
+    /// Snapshot pages, including free pages and SQLite bookkeeping pages.
+    pub page_count: u64,
+    /// Pages on the freelist, outside all B-trees.
+    pub free_pages: u64,
+    /// Main file length, or None for an in-memory database.
+    pub main_file_bytes: Option<u64>,
+    /// WAL file length if present. This can include reused or uncommitted
+    /// frames.
+    pub wal_bytes: Option<u64>,
+    /// One entry per physical tree in name order, including sqlite_schema.
+    pub trees: Vec<TreeStorage>,
+}
+
+impl StorageReport {
+    /// Inspect a trusted database in a deferred read transaction.
+    ///
+    /// This scans every B-tree with SQLite's dbstat module. Keep the report
+    /// and its connection separate from the sandbox. A file can contain
+    /// pointer map pages that belong to neither a tree nor the freelist.
+    pub async fn read(tx: &mut Transaction<&mut Connection>) -> crate::Result<Self>;
+}
+
 /// Refer to [SQLite documentation] for the meaning of various synchronous settings.
 ///
 /// [SQLite documentation]: https://www.sqlite.org/pragma.html#pragma_synchronous
@@ -3414,6 +3453,36 @@ pub enum TransactionBehavior {
     Immediate,
     /// `BEGIN EXCLUSIVE`. An exclusive lock is taken at begin.
     Exclusive,
+}
+
+/// Role of a physical B-tree.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TreeKind {
+    /// A table, including the primary tree of a WITHOUT ROWID table.
+    Table,
+    /// An index created with CREATE INDEX.
+    Index,
+    /// An index created to enforce a key constraint.
+    AutomaticIndex,
+}
+
+/// Space occupied by one table or index, including its overflow pages.
+#[derive(Debug, Eq, PartialEq)]
+pub struct TreeStorage {
+    /// SQLite name of the tree.
+    pub name: String,
+    /// Owning table. For table trees this equals the tree name.
+    pub table: String,
+    /// Table or index origin.
+    pub kind: TreeKind,
+    /// Number of pages in this tree.
+    pub page_count: u64,
+    /// Total bytes in these pages, including headers and unused space.
+    pub allocated_bytes: u64,
+    /// Bytes holding record payloads.
+    pub payload_bytes: u64,
+    /// Unused space within the allocated pages.
+    pub unused_bytes: u64,
 }
 
 /// SQLite transaction lock state reported by [`sqlite3_txn_state`].
