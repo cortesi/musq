@@ -379,7 +379,12 @@ impl Connection {
                 "filename passed to SQLite must not contain nul bytes",
             )
         })?;
-        let pages_per_step = i32::try_from(pages_per_step).unwrap_or(i32::MAX);
+        // SQLite uses a negative count to copy all remaining pages.
+        let pages_per_step = if pages_per_step == 0 {
+            -1
+        } else {
+            i32::try_from(pages_per_step).unwrap_or(i32::MAX)
+        };
         self.worker
             .backup_to_path(dest, path.to_path_buf(), pages_per_step)
             .await

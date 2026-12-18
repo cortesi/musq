@@ -4,7 +4,10 @@ mod support;
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use musq::{DeserializeMode, Musq, query, query_scalar};
+    use tokio::time::timeout;
 
     use crate::support::{
         assert_configuration_contains, connection,
@@ -105,6 +108,26 @@ mod tests {
         query("INSERT INTO items(name) VALUES ('three')")
             .execute(&pool)
             .await?;
+
+        let copy = Musq::new().open(&dest).await?;
+        let names: Vec<String> = query_scalar("SELECT name FROM items ORDER BY id")
+            .fetch_all(&copy)
+            .await?;
+        assert_eq!(names, ["one", "two"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn backup_to_path_with_zero_copies_all_pages() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("source.db");
+        let dest = dir.path().join("copy.db");
+        let pool = populated_pool(&source).await?;
+
+        let conn = pool.acquire().await?;
+        let report = timeout(Duration::from_secs(5), conn.backup_to_path(&dest, 0)).await??;
+        assert!(report.pages > 0);
+        assert_eq!(report.remaining, 0);
 
         let copy = Musq::new().open(&dest).await?;
         let names: Vec<String> = query_scalar("SELECT name FROM items ORDER BY id")
