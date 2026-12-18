@@ -96,9 +96,9 @@ pub use crate::{
         Module, ModuleMount, ModuleRecord, QuerySurface, QuerySurfaceBuilder, ReadOnlySandbox,
         ReadSession, SandboxColumnInfo, SandboxPrepareHook, SandboxQueryOptions,
         SandboxQueryResult, SandboxTableInfo, SandboxTableSchema, SchemaCatalog, Scope,
-        SearchCorpus, SearchPage, SearchTokenizer, Selection, StorageReport, TableBuilder,
-        TreeKind, TreeStorage, ViewMetadata, ensure_no_live_wal, fleet_query,
-        validate_single_statement,
+        SearchCorpus, SearchFragments, SearchPage, SearchSource, SearchTokenizer, Selection,
+        StorageReport, TableBuilder, TreeKind, TreeStorage, ViewMetadata, ensure_no_live_wal,
+        fleet_query, validate_single_statement,
     },
     encode::Null,
     error::{

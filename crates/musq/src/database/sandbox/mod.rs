@@ -33,7 +33,7 @@ mod facts;
 mod search;
 mod session;
 pub use declarations::Selection;
-pub use search::{SearchCorpus, SearchPage, SearchTokenizer};
+pub use search::{SearchCorpus, SearchFragments, SearchPage, SearchSource, SearchTokenizer};
 pub use session::ReadSession;
 
 /// Start a tracked read transaction and force SQLite to acquire its snapshot.
@@ -444,15 +444,15 @@ impl ReadOnlySandbox {
     /// selection before indexing, counting, ranking and release. Use the
     /// cancellation signal to interrupt a long stage. No index or cursor
     /// survives this call.
-    pub async fn search(
+    pub async fn search<'a>(
         &self,
-        corpus: &SearchCorpus<'_>,
+        corpus: impl Into<SearchSource<'a>>,
         terms: &str,
         offset: u64,
         options: &SandboxQueryOptions,
         authorize: impl Fn(&Selection) -> Result<()>,
     ) -> Result<SearchPage> {
-        search::search(self, corpus, terms, offset, options, authorize).await
+        search::search(self, corpus.into(), terms, offset, options, authorize).await
     }
 
     /// Pin the source before resolving membership. Share the selection, clock,

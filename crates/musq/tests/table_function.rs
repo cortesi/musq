@@ -14,7 +14,8 @@ mod tests {
     use musq::{
         Error, JournalMode, Musq, PrivateLookup, QuerySurface, ReadOnlySandbox, Result,
         SandboxBindings, SandboxCancellation, SandboxError, SandboxQueryOptions, SandboxWorkLimits,
-        TableContext, TableCursor, TableFunction, TableSignature,
+        SearchCorpus, SearchFragments, SearchTokenizer, TableContext, TableCursor, TableFunction,
+        TableSignature,
         TableType::{Blob, Integer, Text},
         Value, WorkResource,
         encode::Encode,
@@ -176,6 +177,163 @@ mod tests {
 
     fn surface(sample: &Sample) -> QuerySurface {
         QuerySurface::new().with_table_function(sample.clone())
+    }
+
+    #[tokio::test]
+    async fn search_fragments_requires_selected_complete_ranges() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("test.db");
+        let _pool = fixture(&path).await?;
+        let sample = Sample::default();
+        let view = QuerySurface::new()
+            .with_temp_view("CREATE TEMP VIEW owners AS SELECT 'a' AS id, 'k' AS k, 0 AS lo, 6 AS hi, 8 AS missing")
+            .with_allowed_view("owners");
+        let combined = QuerySurface::union([&view, &surface(&sample)]);
+        let db = ReadOnlySandbox::from_surface(&path, false, combined);
+        let opts = SandboxQueryOptions::new();
+        let corpus = SearchCorpus {
+            relation: "owners",
+            references: &["id"],
+            fields: &[],
+            tokenizer: SearchTokenizer::Unicode61,
+        };
+        let field = SearchFragments {
+            function: "sample_bytes",
+            arguments: &["id", "k", "lo", "hi"],
+            length: "hi",
+            offset: "start_byte",
+            value: "bytes",
+        };
+        for bad in [
+            SearchFragments {
+                function: "other",
+                ..field
+            },
+            SearchFragments {
+                offset: "owner",
+                ..field
+            },
+            SearchFragments {
+                length: "missing",
+                ..field
+            },
+            SearchFragments {
+                value: "bytes) --",
+                ..field
+            },
+        ] {
+            assert!(
+                db.search(corpus.with_fragments(bad), "abcdef", 0, &opts, |_| Ok(()))
+                    .await
+                    .is_err()
+            );
+        }
+        let page = db
+            .search(corpus.with_fragments(field), "abcdef", 0, &opts, |_| Ok(()))
+            .await?;
+        assert_eq!(page.total, 1);
+        assert_eq!(page.hits.rows[0][2].text()?, "[abcdef]");
+        Ok(())
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct Pieces(&'static [(i64, &'static [u8])]);
+
+    impl TableFunction for Pieces {
+        fn signature(&self) -> TableSignature {
+            TableSignature {
+                name: "pieces",
+                inputs: &[("id", Integer)],
+                columns: &[("pos", Integer), ("data", Blob)],
+                lookups: &[],
+            }
+        }
+
+        fn open(
+            &self,
+            _: &mut TableContext<'_>,
+            _: &[Value],
+            _: u32,
+        ) -> Result<Box<dyn TableCursor>> {
+            Ok(Box::new(*self))
+        }
+    }
+
+    impl TableCursor for Pieces {
+        fn next(&mut self, _: &mut TableContext<'_>) -> Result<Option<Vec<Value>>> {
+            let Some(((pos, data), rest)) = self.0.split_first() else {
+                return Ok(None);
+            };
+            self.0 = rest;
+            Ok(Some(vec![
+                pos.encode().map_err(|_| denied())?,
+                data.encode().map_err(|_| denied())?,
+            ]))
+        }
+    }
+
+    async fn search_pieces(path: &Path, pieces: Pieces) -> Result<musq::SearchPage> {
+        let view = QuerySurface::new()
+            .with_temp_view("CREATE TEMP VIEW docs AS SELECT 1 AS id, 5 AS size")
+            .with_allowed_view("docs")
+            .with_table_function(pieces);
+        let db = ReadOnlySandbox::from_surface(path, false, view);
+        let corpus = SearchCorpus {
+            relation: "docs",
+            references: &["id"],
+            fields: &[],
+            tokenizer: SearchTokenizer::Unicode61,
+        }
+        .with_fragments(SearchFragments {
+            function: "pieces",
+            arguments: &["id"],
+            length: "size",
+            offset: "pos",
+            value: "data",
+        });
+        db.search(corpus, "café", 0, &SandboxQueryOptions::new(), |_| Ok(()))
+            .await
+    }
+
+    #[tokio::test]
+    async fn search_fragments_decodes_utf8_after_ordering() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("test.db");
+        let _pool = fixture(&path).await?;
+        let page = search_pieces(&path, Pieces(&[(4, b"\xa9"), (0, b"caf\xc3")])).await?;
+        assert_eq!(page.total, 1);
+        assert_eq!(page.hits.rows[0][2].text()?, "[café]");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn search_fragments_refuses_invalid_utf8() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("test.db");
+        let _pool = fixture(&path).await?;
+        let result = search_pieces(&path, Pieces(&[(0, b"caf\xc3"), (4, b"x")])).await;
+        assert!(result.is_err(), "{result:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn search_fragments_requires_exact_coverage_even_when_lengths_sum_correctly()
+    -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("test.db");
+        let _pool = fixture(&path).await?;
+        for (case, pieces) in [
+            ("gap", Pieces(&[(0, b"ca"), (3, b"fee")])),
+            ("overlap", Pieces(&[(0, b"ca"), (1, b"fee")])),
+            ("duplicate", Pieces(&[(0, b"ca"), (0, b"fee")])),
+            ("empty", Pieces(&[(0, b"cafee"), (5, b"")])),
+            ("nonzero start", Pieces(&[(1, b"cafee")])),
+            ("negative start", Pieces(&[(-1, b"cafee")])),
+        ] {
+            let result = search_pieces(&path, pieces).await;
+            assert!(result.is_err(), "{case}: {result:?}");
+        }
+        Ok(())
     }
 
     #[tokio::test]

@@ -3247,9 +3247,9 @@ impl ReadOnlySandbox {
     /// selection before indexing, counting, ranking and release. Use the
     /// cancellation signal to interrupt a long stage. No index or cursor
     /// survives this call.
-    pub async fn search(
+    pub async fn search<'a>(
         &self,
-        corpus: &SearchCorpus<'_>,
+        corpus: impl Into<SearchSource<'a>>,
         terms: &str,
         offset: u64,
         options: &SandboxQueryOptions,
@@ -4002,6 +4002,28 @@ pub struct SearchCorpus<'a> {
     pub tokenizer: SearchTokenizer,
 }
 
+impl<'a> SearchCorpus<'a> {
+    /// Include a complete fragmented field. The other fields may be empty.
+    #[must_use]
+    pub fn with_fragments(self, fragments: SearchFragments<'a>) -> SearchSource<'a>;
+}
+
+/// Append one UTF-8 field from an authorized table function. Its rows
+/// must cover the declared number of bytes exactly once, from offset zero.
+#[derive(Clone, Copy, Debug)]
+pub struct SearchFragments<'a> {
+    /// Selected table function.
+    pub function: &'a str,
+    /// Columns in the selected relation, in argument order.
+    pub arguments: &'a [&'a str],
+    /// Integer column of the selected relation with the expected byte count.
+    pub length: &'a str,
+    /// Integer result column giving a fragment's starting byte offset.
+    pub offset: &'a str,
+    /// Blob result column containing a nonempty fragment.
+    pub value: &'a str,
+}
+
 /// One page over the complete authorized corpus.
 #[derive(Debug)]
 pub struct SearchPage {
@@ -4011,6 +4033,12 @@ pub struct SearchPage {
     /// Lower scores rank first. The reference tuple breaks ties.
     pub hits: SandboxQueryResult,
 }
+
+/// A selected projection with an optional field assembled before ranking.
+#[derive(Clone, Copy, Debug)]
+pub struct SearchSource<'a> {/* private fields */}
+
+impl<'a> From<&SearchCorpus<'a>> for SearchSource<'a> {}
 
 /// Host-selected FTS5 tokenizer. Both choices use Unicode case folding.
 #[derive(Clone, Copy, Debug)]

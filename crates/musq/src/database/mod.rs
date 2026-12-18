@@ -25,8 +25,8 @@ pub use self::{
     registry::DatabaseRegistry,
     sandbox::{
         ReadOnlySandbox, ReadSession, SandboxColumnInfo, SandboxQueryOptions, SandboxQueryResult,
-        SandboxTableInfo, SandboxTableSchema, SearchCorpus, SearchPage, SearchTokenizer, Selection,
-        fleet_query, validate_single_statement,
+        SandboxTableInfo, SandboxTableSchema, SearchCorpus, SearchFragments, SearchPage,
+        SearchSource, SearchTokenizer, Selection, fleet_query, validate_single_statement,
     },
     storage::{StorageReport, TreeKind, TreeStorage},
     surface::{
