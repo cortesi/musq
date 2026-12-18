@@ -1437,6 +1437,21 @@ pub enum DbStatusKind {
     TempBufferSpill,
 }
 
+/// Objects to compare with trusted declarations.
+#[derive(Clone, Copy, Debug)]
+pub enum DdlScope<'a> {
+    /// Check the complete main schema, including host metadata.
+    Database,
+    /// Check a registered module, its views and all attached indexes and
+    /// triggers.
+    Module {
+        /// Exact registry identifier.
+        id: &'a str,
+        /// Namespace from the host's module declaration.
+        table_prefix: &'a str,
+    },
+}
+
 /// Errors encountered while decoding values.
 #[derive(Debug, Display, std::error::Error)]
 pub enum DecodeError {
@@ -3059,6 +3074,28 @@ pub struct SandboxTableSchema {
     pub columns: Vec<SandboxColumnInfo>,
     /// `CREATE VIEW ...` SQL recorded in `temp.sqlite_schema`.
     pub sql: String,
+}
+
+/// Physical inventory of one main database snapshot.
+///
+/// The inventory is private. Stored SQL and module records are untrusted data.
+/// A successful comparison does not grant access to any table.
+pub struct SchemaCatalog {/* private fields */}
+
+impl SchemaCatalog {
+    /// Pin the main database and inspect it before installing temporary views.
+    ///
+    /// Start a deferred transaction on a dedicated hardened read connection.
+    /// Configure SQLite limits and keep trusted virtual table modules available
+    /// before this call. Keep the transaction open through the dependent reads.
+    pub async fn read(tx: &mut Transaction<&mut Connection>) -> crate::Result<Self>;
+
+    /// Compare the selected schema with a script from the trusted host.
+    ///
+    /// Execute the script only in a fresh private memory database. Never supply
+    /// SQL read from the file. The host chooses the expected version. Changes
+    /// to comments and whitespace between tokens are permitted.
+    pub async fn verify_ddl(&self, scope: DdlScope<'_>, trusted_ddl: &str) -> crate::Result<()>;
 }
 
 /// A token with its original spelling and byte offset.
