@@ -4,15 +4,14 @@
 #[cfg(test)]
 mod tests {
     use std::{
-        collections::BTreeMap,
         sync::{Mutex, OnceLock},
         time::Duration,
     };
 
     use musq::{
         Connection, Database, DatabaseOptions, Error, Module, ModuleError, ModuleMount,
-        ModuleRecord, Musq, QuerySurface, ReadOnlySandbox, Result, SandboxQueryOptions,
-        Transaction, TransactionBehavior, query, query_scalar,
+        ModuleRecord, Musq, QuerySurface, ReadOnlySandbox, Result, SandboxBindings,
+        SandboxQueryOptions, Transaction, TransactionBehavior, query, query_scalar,
     };
     use tempfile::tempdir;
     use tokio::{sync::oneshot, task::JoinHandle, time::timeout};
@@ -1186,7 +1185,7 @@ mod tests {
         let result = sandbox
             .query(
                 "SELECT t.name, l.label FROM v_c_tags t JOIN v_d_links l ON l.tag_id = t.id",
-                &BTreeMap::new(),
+                &SandboxBindings::None,
                 &SandboxQueryOptions::new(),
             )
             .await?;
@@ -1506,7 +1505,7 @@ mod tests {
         let result = sandbox
             .query(
                 "SELECT (SELECT COUNT(*) FROM v_c_tags) + (SELECT COUNT(*) FROM v_d_links)",
-                &BTreeMap::new(),
+                &SandboxBindings::None,
                 &SandboxQueryOptions::new(),
             )
             .await?;

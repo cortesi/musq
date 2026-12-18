@@ -1,7 +1,7 @@
 use either::Either;
 
 use crate::{
-    QueryResult, Result, Row,
+    QueryResult, Result, Row, SandboxBindings,
     logger::QueryLogger,
     sqlite::{
         Arguments,
@@ -9,6 +9,14 @@ use crate::{
         statement::{CompoundStatement, StatementHandle},
     },
 };
+
+/// Keep ordinary argument resolution out of sandbox execution.
+pub enum Bindings {
+    /// Ordinary queries can supply arguments for multiple statements.
+    Driver(Option<Arguments>),
+    /// The sandbox authorizes one statement, with exactly these inputs.
+    Sandbox(SandboxBindings),
+}
 
 /// Iterator over results from executing a compound SQLite statement.
 pub struct ExecuteIter<'a> {
@@ -19,7 +27,7 @@ pub struct ExecuteIter<'a> {
     /// Query logger when statement or slow-statement logging is enabled.
     logger: Option<QueryLogger<'a>>,
     /// Bound arguments, if any.
-    args: Option<Arguments>,
+    args: Bindings,
 
     /// Number of arguments bound so far across statements in the compound
     /// query.
@@ -33,7 +41,7 @@ pub struct ExecuteIter<'a> {
 pub fn iter<'a>(
     conn: &'a mut ConnectionState,
     query: &'a str,
-    args: Option<Arguments>,
+    args: Bindings,
 ) -> Result<ExecuteIter<'a>> {
     // fetch the cached statement or allocate a new one
     let statement = conn.statements.get(query)?;
@@ -54,18 +62,12 @@ pub fn iter<'a>(
 }
 
 /// Bind arguments to the provided statement handle.
-fn bind(
-    statement: &StatementHandle,
-    arguments: &Option<Arguments>,
-    offset: usize,
-) -> Result<usize> {
-    let mut n = 0;
-
-    if let Some(arguments) = arguments {
-        n = arguments.bind(statement, offset)?;
+fn bind(statement: &StatementHandle, arguments: &Bindings, offset: usize) -> Result<usize> {
+    match arguments {
+        Bindings::Driver(Some(args)) => args.bind(statement, offset),
+        Bindings::Driver(None) => Ok(0),
+        Bindings::Sandbox(args) => args.bind(statement),
     }
-
-    Ok(n)
 }
 
 impl Iterator for ExecuteIter<'_> {

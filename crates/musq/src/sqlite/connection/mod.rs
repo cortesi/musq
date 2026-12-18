@@ -22,7 +22,8 @@ pub use worker::InterruptHandle;
 use worker::Prepared;
 
 use crate::{
-    ActionCode, AuthResult, FunctionFlags, QueryResult, Result, Row, UpdateEvent, Value,
+    ActionCode, AuthResult, FunctionFlags, QueryResult, Result, Row, SandboxBindings, UpdateEvent,
+    Value,
     error::Error,
     executor::Execute,
     logger::LogSettings,
@@ -528,6 +529,25 @@ impl Connection {
         let sql = query.sql().into();
         drop(query);
 
+        self.fetch_bound(sql, execute::Bindings::Driver(arguments))
+    }
+
+    /// Bind only to slots on the authorized SQLite statement.
+    pub(crate) fn fetch_sandbox(
+        &self,
+        sql: &str,
+        inputs: &SandboxBindings,
+    ) -> impl futures_core::Stream<Item = Result<Row>> + Unpin {
+        self.fetch_bound(sql.into(), execute::Bindings::Sandbox(inputs.clone()))
+            .try_filter_map(|item| future::ready(Ok(item.right())))
+    }
+
+    /// Stream results from the worker with the caller's binding policy.
+    fn fetch_bound(
+        &self,
+        sql: String,
+        arguments: execute::Bindings,
+    ) -> BoxStream<'_, Result<Either<QueryResult, Row>>> {
         Box::pin(
             self.worker
                 .execute(sql, arguments, self.row_channel_size)
@@ -550,11 +570,7 @@ impl Connection {
         drop(query);
 
         Box::pin(async move {
-            let stream = self
-                .worker
-                .execute(sql, arguments, self.row_channel_size)
-                .map_ok(flume::Receiver::into_stream)
-                .try_flatten_stream();
+            let stream = self.fetch_bound(sql, execute::Bindings::Driver(arguments));
 
             futures_util::pin_mut!(stream);
 

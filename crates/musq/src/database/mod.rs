@@ -15,7 +15,7 @@ use std::{
 use indexmap::IndexMap;
 
 #[cfg(feature = "json")]
-pub use self::sandbox::{json_params_to_values, value_to_json};
+pub use self::sandbox::{json_bindings, value_to_json};
 use self::writer::{Commit, LazyWriter};
 pub use self::{
     module::{Module, ModuleMount, ModuleRecord},

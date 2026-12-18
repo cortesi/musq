@@ -1,7 +1,8 @@
 //! Composable read-only SQL sandbox and multi-file `fleet_query`.
 
+#[cfg(feature = "json")]
+use std::collections::BTreeMap;
 use std::{
-    collections::BTreeMap,
     iter,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
@@ -14,8 +15,9 @@ use serde_json::{Number as JsonNumber, Value as JsonValue};
 
 use super::{Database, ensure_no_live_wal, surface::QuerySurface};
 use crate::{
-    ActionCode, AuthResult, Connection, Error, Musq, Result, SandboxDenial, SandboxError,
-    SqliteLimit, Text, Value, error::PrimaryErrCode, query, query_as, quote_identifier,
+    ActionCode, AuthResult, BindingError, Connection, Error, Musq, Result, SandboxBindings,
+    SandboxDenial, SandboxError, SqlTokenKind, SqliteLimit, Text, Value, bindings::Style,
+    error::PrimaryErrCode, query, query_as, quote_identifier, sql_tokens,
 };
 
 /// Default maximum rows returned by [`ReadOnlySandbox::query`] and
@@ -374,10 +376,13 @@ impl ReadOnlySandbox {
     }
 
     /// Execute one bounded read-only SQL statement inside the sandbox.
+    ///
+    /// Match [`SandboxBindings`] against the slots of the authorized statement.
+    /// A mismatch returns [`SandboxError::Binding`] before SQLite steps it.
     pub async fn query(
         &self,
         sql: &str,
-        params: &BTreeMap<String, Value>,
+        params: &SandboxBindings,
         options: &SandboxQueryOptions,
     ) -> Result<SandboxQueryResult> {
         // The deadline of the query starts here, and the open of its
@@ -432,6 +437,8 @@ impl ReadOnlySandbox {
 /// merge rows with a leading `source_file` column while enforcing global row
 /// and byte caps.
 ///
+/// At least one file is required to authorize the query and check its
+/// bindings, even when the row limit is zero.
 /// The rows follow the order of `paths`. The result is a prefix: when a cap
 /// cuts the rows of a file, the merge stops there, and later files add no
 /// rows.
@@ -439,23 +446,18 @@ pub async fn fleet_query<P: AsRef<Path>>(
     paths: &[P],
     surface: &QuerySurface,
     sql: &str,
-    params: &BTreeMap<String, Value>,
+    params: &SandboxBindings,
     options: &SandboxQueryOptions,
 ) -> Result<SandboxQueryResult> {
-    validate_single_statement(sql)?;
     if paths.is_empty() {
-        return Ok(SandboxQueryResult {
-            columns: Vec::new(),
-            rows: Vec::new(),
-            truncated: false,
-        });
+        return Err(rejected("a fleet query requires at least one file"));
     }
 
     let mut merged_columns: Option<Vec<String>> = None;
     let mut merged = CappedRows::new(options);
 
     for path_ref in paths {
-        if merged.full() {
+        if merged_columns.is_some() && merged.full() {
             break;
         }
         let remaining_rows = options.max_rows.saturating_sub(merged.rows.len());
@@ -508,347 +510,119 @@ pub async fn fleet_query<P: AsRef<Path>>(
 
 /// Validate that `sql` contains exactly one non-empty SQL statement (allowing
 /// whitespace, line/block comments, and at most one trailing semicolon).
+/// Reject mixed parameter styles and malformed names. The sandbox also checks
+/// the actual statement count and slot metadata after SQLite preparation.
 pub fn validate_single_statement(sql: &str) -> Result<()> {
-    let bytes = sql.as_bytes();
-    let len = bytes.len();
-    let mut pos = 0;
     let mut saw_token = false;
-    let mut saw_semicolon = false;
-
-    while pos < len {
-        let ch = bytes[pos];
-        if ch.is_ascii_whitespace() {
-            pos += 1;
-            continue;
-        }
-        if let Some(next_pos) = skip_comment(bytes, pos)? {
-            pos = next_pos;
-            continue;
-        }
-        if saw_semicolon {
+    let mut ended = false;
+    let mut style = None;
+    for token in sql_tokens(sql) {
+        let token = token?;
+        if ended {
             return Err(rejected("multi-statement SQL is not allowed"));
         }
-        if ch == b';' {
+        if token.text == ";" {
             if !saw_token {
                 return Err(rejected("empty SQL statement"));
             }
-            saw_semicolon = true;
-            pos += 1;
-            continue;
+            ended = true;
+        }
+        if token.kind == SqlTokenKind::Parameter {
+            let next = Style::of(token.text)?;
+            if style.replace(next).is_some_and(|prev| prev != next) {
+                return Err(SandboxError::Binding(BindingError::Mixed).into());
+            }
         }
         saw_token = true;
-        pos = advance_sql_token(bytes, pos);
     }
-
     if !saw_token {
         return Err(rejected("empty SQL statement"));
     }
     Ok(())
 }
 
-/// Skip a SQL line (`--`) or block (`/* ... */`) comment starting at `pos`.
-fn skip_comment(bytes: &[u8], pos: usize) -> Result<Option<usize>> {
-    let len = bytes.len();
-    if bytes[pos] == b'-' && pos + 1 < len && bytes[pos + 1] == b'-' {
-        let mut cursor = pos + 2;
-        while cursor < len && bytes[cursor] != b'\n' {
-            cursor += 1;
-        }
-        return Ok(Some(cursor));
-    }
-    if bytes[pos] == b'/' && pos + 1 < len && bytes[pos + 1] == b'*' {
-        let mut cursor = pos + 2;
-        while cursor + 1 < len {
-            if bytes[cursor] == b'*' && bytes[cursor + 1] == b'/' {
-                return Ok(Some(cursor + 2));
-            }
-            cursor += 1;
-        }
-        return Err(rejected("unterminated block comment in SQL"));
-    }
-    Ok(None)
-}
-
-/// Advance past one quoted string/identifier or single SQL byte starting at
-/// `pos`.
-fn advance_sql_token(bytes: &[u8], pos: usize) -> usize {
-    let len = bytes.len();
-    let ch = bytes[pos];
-    if matches!(ch, b'\'' | b'"' | b'`') {
-        let mut cursor = pos + 1;
-        while cursor < len {
-            if bytes[cursor] == ch {
-                if cursor + 1 < len && bytes[cursor + 1] == ch {
-                    cursor += 2;
-                } else {
-                    return cursor + 1;
-                }
-            } else {
-                cursor += 1;
-            }
-        }
-        return len;
-    }
-    if ch == b'[' {
-        let mut cursor = pos + 1;
-        while cursor < len {
-            if bytes[cursor] == b']' {
-                return cursor + 1;
-            }
-            cursor += 1;
-        }
-        return len;
-    }
-    pos + 1
-}
-
-/// Common Table Expression (`WITH`) definition extracted from a SQL statement.
+/// One name in a WITH clause. Only a top-level name shadows all unqualified
+/// reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CteDef {
-    /// Unquoted CTE identifier name as resolved by SQLite.
+    /// SQLite identifier, without its delimiters.
     name: String,
-    /// `true` when defined at parenthesis depth 0 (in scope for the entire
-    /// statement, shadowing any unqualified `main` table of the same name).
+    /// Whether the definition is outside any parentheses.
     top_level: bool,
 }
 
-/// Minimal SQL token used to scan `WITH` clauses and CTE names.
-enum SqlToken {
-    /// Unquoted identifier or keyword.
-    Word(String),
-    /// Quoted identifier (`"..."`, `` `...` ``, or `[...]`), unescaped.
-    QuotedIdent(String),
-    /// Opening parenthesis `(`.
-    LParen,
-    /// Closing parenthesis `)`.
-    RParen,
-    /// Comma `,`.
-    Comma,
-    /// String literal or punctuation other than `(`, `)`, `,`.
-    Other,
+/// Position in a possible WITH clause at one parenthesis depth.
+#[derive(Default)]
+enum WithClause {
+    /// No clause at this depth.
+    #[default]
+    Outside,
+    /// Expect RECURSIVE or the first name.
+    AfterWith,
+    /// Expect a name after RECURSIVE or a comma.
+    Name,
+    /// Expect a column list or AS for this name.
+    AfterName(String),
+    /// Expect a materialization hint or a parenthesized query.
+    AfterAs,
+    /// A comma continues this clause.
+    AfterBody,
 }
 
-/// Extract all Common Table Expression definitions declared by `WITH` clauses
-/// anywhere in `sql` (including nested subqueries).
-fn extract_cte_defs(sql: &str) -> Result<Vec<CteDef>> {
-    let tokens = tokenize_cte_sql(sql)?;
+/// A flat scan handles nested clauses without recursion. SQLite also accepts
+/// single-quoted names in the identifier position of a WITH clause.
+///
+/// Check the variable limit here. SQLite rejects an oversized index during
+/// preparation, before it can supply the slot metadata.
+fn inspect_statement(sql: &str, max_variable: u32) -> Result<Vec<CteDef>> {
+    use WithClause::{AfterAs, AfterBody, AfterName, AfterWith, Name, Outside};
     let mut defs = Vec::new();
-    parse_cte_defs(&tokens, 0, &mut defs);
+    let mut parents = Vec::new();
+    let mut clause = Outside;
+    for token in sql_tokens(sql) {
+        let token = token?;
+        if token.kind == SqlTokenKind::Parameter
+            && let Some(index) = token.text.strip_prefix('?')
+            && !index.is_empty()
+            && !index.parse::<u32>().is_ok_and(|n| n <= max_variable)
+        {
+            return Err(SandboxError::Binding(BindingError::InvalidPosition(
+                token.text.to_owned(),
+            ))
+            .into());
+        }
+        let is = |keyword: &str| {
+            token.kind == SqlTokenKind::Word && token.text.eq_ignore_ascii_case(keyword)
+        };
+        clause = match (clause, token.text) {
+            (parent, "(") => {
+                parents.push(match parent {
+                    AfterAs => AfterBody,
+                    AfterName(_) => parent,
+                    _ => Outside,
+                });
+                Outside
+            }
+            (_, ")") => parents.pop().unwrap_or_default(),
+            (AfterBody, ",") => Name,
+            (AfterWith, _) if is("recursive") => Name,
+            (Name | AfterWith, _) => token
+                .identifier()
+                .or_else(|| sql_tokens::unquote(token.text))
+                .map_or(Outside, |word| AfterName(word.into_owned())),
+            (AfterName(name), _) if is("as") => {
+                defs.push(CteDef {
+                    name,
+                    top_level: parents.is_empty(),
+                });
+                AfterAs
+            }
+            (AfterAs, _) if is("not") || is("materialized") => AfterAs,
+            _ if is("with") => AfterWith,
+            _ => Outside,
+        };
+    }
     Ok(defs)
-}
-
-/// Tokenize `sql` into coarse tokens for `WITH` clause scanning while ignoring
-/// comments and string literals.
-fn tokenize_cte_sql(sql: &str) -> Result<Vec<SqlToken>> {
-    let bytes = sql.as_bytes();
-    let len = bytes.len();
-    let mut pos = 0;
-    let mut tokens = Vec::new();
-
-    while pos < len {
-        let ch = bytes[pos];
-        if ch.is_ascii_whitespace() {
-            pos += 1;
-            continue;
-        }
-        if let Some(next_pos) = skip_comment(bytes, pos)? {
-            pos = next_pos;
-            continue;
-        }
-        if ch == b'\'' {
-            pos = advance_sql_token(bytes, pos);
-            tokens.push(SqlToken::Other);
-            continue;
-        }
-        if matches!(ch, b'"' | b'`') {
-            let (ident, next_pos) = read_quoted_ident(sql, pos, ch);
-            tokens.push(SqlToken::QuotedIdent(ident));
-            pos = next_pos;
-            continue;
-        }
-        if ch == b'[' {
-            let (ident, next_pos) = read_bracketed_ident(sql, pos);
-            tokens.push(SqlToken::QuotedIdent(ident));
-            pos = next_pos;
-            continue;
-        }
-        if ch.is_ascii_alphabetic() || ch == b'_' {
-            let start = pos;
-            pos += 1;
-            while pos < len
-                && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_' || bytes[pos] == b'$')
-            {
-                pos += 1;
-            }
-            tokens.push(SqlToken::Word(sql[start..pos].to_owned()));
-            continue;
-        }
-        tokens.push(match ch {
-            b'(' => SqlToken::LParen,
-            b')' => SqlToken::RParen,
-            b',' => SqlToken::Comma,
-            _ => SqlToken::Other,
-        });
-        pos += 1;
-    }
-
-    Ok(tokens)
-}
-
-/// Read a double-quoted or backtick-quoted SQL identifier starting at `pos`,
-/// unescaping doubled quote characters.
-fn read_quoted_ident(sql: &str, pos: usize, quote: u8) -> (String, usize) {
-    let bytes = sql.as_bytes();
-    let len = bytes.len();
-    let mut cursor = pos + 1;
-    let mut out = String::new();
-    while cursor < len {
-        if bytes[cursor] == quote {
-            if cursor + 1 < len && bytes[cursor + 1] == quote {
-                out.push(quote as char);
-                cursor += 2;
-            } else {
-                return (out, cursor + 1);
-            }
-        } else {
-            let ch = sql[cursor..].chars().next().unwrap_or_default();
-            out.push(ch);
-            cursor += ch.len_utf8();
-        }
-    }
-    (out, len)
-}
-
-/// Read a bracketed `[...]` SQL identifier starting at `pos`.
-fn read_bracketed_ident(sql: &str, pos: usize) -> (String, usize) {
-    let bytes = sql.as_bytes();
-    let len = bytes.len();
-    let mut cursor = pos + 1;
-    while cursor < len {
-        if bytes[cursor] == b']' {
-            return (sql[pos + 1..cursor].to_owned(), cursor + 1);
-        }
-        cursor += 1;
-    }
-    (sql[pos + 1..len].to_owned(), len)
-}
-
-/// Scan `tokens` starting at parenthesis nesting `base_depth` and append every
-/// `WITH`-declared [`CteDef`] into `out`.
-fn parse_cte_defs(tokens: &[SqlToken], base_depth: usize, out: &mut Vec<CteDef>) {
-    let mut idx = 0;
-    let mut depth = base_depth;
-    while idx < tokens.len() {
-        match &tokens[idx] {
-            SqlToken::LParen => {
-                depth += 1;
-                idx += 1;
-            }
-            SqlToken::RParen => {
-                depth = depth.saturating_sub(1);
-                idx += 1;
-            }
-            SqlToken::Word(word) if word.eq_ignore_ascii_case("WITH") => {
-                idx = parse_with_clause(tokens, idx + 1, depth, out);
-            }
-            _ => {
-                idx += 1;
-            }
-        }
-    }
-}
-
-/// Return `true` when `token` is the word `keyword`, ignoring ASCII case.
-fn is_keyword(token: Option<&SqlToken>, keyword: &str) -> bool {
-    matches!(token, Some(SqlToken::Word(word)) if word.eq_ignore_ascii_case(keyword))
-}
-
-/// Parse one `WITH [RECURSIVE] cte_1 AS (...), cte_2 AS (...)` clause starting
-/// immediately after the `WITH` token, returning the index after the clause.
-fn parse_with_clause(
-    tokens: &[SqlToken],
-    mut idx: usize,
-    depth: usize,
-    out: &mut Vec<CteDef>,
-) -> usize {
-    if is_keyword(tokens.get(idx), "RECURSIVE") {
-        idx += 1;
-    }
-
-    while let Some(name) = token_ident(tokens.get(idx)) {
-        idx += 1;
-
-        // Skip optional `(col1, col2, ...)` column list.
-        if matches!(tokens.get(idx), Some(SqlToken::LParen)) {
-            idx = skip_balanced_parens(tokens, idx);
-        }
-
-        if !is_keyword(tokens.get(idx), "AS") {
-            break;
-        }
-        idx += 1;
-
-        out.push(CteDef {
-            name: name.to_owned(),
-            top_level: depth == 0,
-        });
-
-        // Skip optional `[NOT] MATERIALIZED` modifier.
-        if is_keyword(tokens.get(idx), "NOT") {
-            idx += 1;
-        }
-        if is_keyword(tokens.get(idx), "MATERIALIZED") {
-            idx += 1;
-        }
-
-        if !matches!(tokens.get(idx), Some(SqlToken::LParen)) {
-            break;
-        }
-        let body_start = idx + 1;
-        let body_end = skip_balanced_parens(tokens, idx);
-        if body_end > body_start {
-            let inner_end = body_end.saturating_sub(1);
-            parse_cte_defs(&tokens[body_start..inner_end], depth + 1, out);
-        }
-        idx = body_end;
-
-        if matches!(tokens.get(idx), Some(SqlToken::Comma)) {
-            idx += 1;
-        } else {
-            break;
-        }
-    }
-
-    idx
-}
-
-/// Return the identifier text of a `Word` or `QuotedIdent` token.
-fn token_ident(token: Option<&SqlToken>) -> Option<&str> {
-    match token {
-        Some(SqlToken::Word(name) | SqlToken::QuotedIdent(name)) => Some(name.as_str()),
-        _ => None,
-    }
-}
-
-/// Advance from an opening `LParen` at `start` to the token immediately after
-/// its matching `RParen` (or `tokens.len()` if unbalanced).
-fn skip_balanced_parens(tokens: &[SqlToken], start: usize) -> usize {
-    let mut idx = start;
-    let mut nested = 0_usize;
-    while idx < tokens.len() {
-        match tokens[idx] {
-            SqlToken::LParen => nested += 1,
-            SqlToken::RParen => {
-                nested = nested.saturating_sub(1);
-                if nested == 0 {
-                    return idx + 1;
-                }
-            }
-            _ => {}
-        }
-        idx += 1;
-    }
-    tokens.len()
 }
 
 /// The pass of a sandbox query that an [`AuthorizerPolicy`] decides for.
@@ -1627,7 +1401,7 @@ async fn execute_on_sandbox_conn(
     mut conn: Connection,
     surface: &QuerySurface,
     sql: &str,
-    params: &BTreeMap<String, Value>,
+    params: &SandboxBindings,
     options: &SandboxQueryOptions,
     deadline: QueryDeadline,
 ) -> Result<SandboxQueryResult> {
@@ -1692,7 +1466,7 @@ async fn query_in_two_passes(
     conn: &mut Connection,
     surface: &QuerySurface,
     sql: &str,
-    params: &BTreeMap<String, Value>,
+    params: &SandboxBindings,
     options: &SandboxQueryOptions,
     deadline: QueryDeadline,
 ) -> Result<SandboxQueryResult> {
@@ -1725,13 +1499,8 @@ async fn query_in_two_passes(
         .await?
         .map_err(|err| map_sandbox_error(err, &last_denial, deadline))?;
 
-    let mut stmt = query(sql);
-    for (name, val) in params {
-        stmt = stmt.try_bind_named(name, val.clone())?;
-    }
-
     clear_denial(&last_denial);
-    let mut stream = stmt.fetch(&*conn);
+    let mut stream = conn.fetch_sandbox(sql, params);
     let mut capped = CappedRows::new(options);
 
     while let Some(row) = stream
@@ -1774,7 +1543,8 @@ async fn check_statement(
     deadline: QueryDeadline,
 ) -> Result<(SandboxSchemaNames, Vec<CteDef>)> {
     let schema = open_query_surface(conn, surface, sql, deadline).await?;
-    let cte_defs = extract_cte_defs(sql)?;
+    let max_variable = conn.limit(SqliteLimit::VariableNumber).await?;
+    let cte_defs = inspect_statement(sql, max_variable)?;
     reject_colliding_cte_names(&cte_defs, &surface.allowed_views, &schema.temp_views)?;
     conn.set_limit(SqliteLimit::Attached, 0).await?;
     let policy = |pass| {
@@ -2133,10 +1903,8 @@ pub fn value_to_json(value: &Value) -> JsonValue {
 /// [`Value`] bindings for [`ReadOnlySandbox::query`] or [`fleet_query`].
 #[cfg(feature = "json")]
 #[cfg_attr(docsrs, doc(cfg(feature = "json")))]
-pub fn json_params_to_values(
-    params: &BTreeMap<String, JsonValue>,
-) -> Result<BTreeMap<String, Value>> {
-    let mut out = BTreeMap::new();
+pub fn json_bindings(params: &BTreeMap<String, JsonValue>) -> Result<SandboxBindings> {
+    let mut out = Vec::with_capacity(params.len());
     for (name, val) in params {
         let converted = match val {
             JsonValue::Null => Value::Null { type_info: None },
@@ -2171,9 +1939,9 @@ pub fn json_params_to_values(
                 ))));
             }
         };
-        out.insert(name.clone(), converted);
+        out.push((name.clone(), converted));
     }
-    Ok(out)
+    SandboxBindings::named(out)
 }
 
 /// Encode bytes as lowercase hexadecimal.
@@ -2191,7 +1959,6 @@ fn encode_hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use std::{
-        collections::BTreeMap,
         sync::{
             Arc, Mutex,
             atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -2205,14 +1972,14 @@ mod tests {
     use super::{
         AuthorizerPolicy, CteDef, DEFAULT_SANDBOX_TIMEOUT, Pass, QueryDeadline, QuerySurface,
         ReadOnlySandbox, SandboxQueryOptions, SandboxQueryResult, ViewShape, check_names,
-        check_stub_shapes, execute_on_sandbox_conn, extract_cte_defs, format_timeout_seconds,
+        check_stub_shapes, execute_on_sandbox_conn, format_timeout_seconds, inspect_statement,
         introspect_allowed_tables, open_query_surface, query_in_two_passes,
         replace_views_with_stubs, restore_views, split_named_views, stubs_can_resolve,
         temp_view_texts, try_names_pass, validate_single_statement, view_shapes,
     };
     use crate::{
-        ActionCode, AuthResult, Connection, Error, FunctionFlags, JournalMode, Musq, SandboxError,
-        SqliteError, Value, error::PrimaryErrCode, query,
+        ActionCode, AuthResult, Connection, Error, FunctionFlags, JournalMode, Musq,
+        SandboxBindings, SandboxError, SqliteError, Value, error::PrimaryErrCode, query,
     };
 
     #[test]
@@ -2255,7 +2022,7 @@ mod tests {
             conn,
             &surface,
             "SELECT id, name AS label, lower(name) AS lower_name FROM v_items WHERE id < 0",
-            &BTreeMap::new(),
+            &SandboxBindings::None,
             &SandboxQueryOptions::new(),
         )
         .await?;
@@ -2277,7 +2044,7 @@ mod tests {
         conn: Connection,
         surface: &QuerySurface,
         sql: &str,
-        params: &BTreeMap<String, Value>,
+        params: &SandboxBindings,
         options: &SandboxQueryOptions,
     ) -> crate::Result<SandboxQueryResult> {
         let deadline = QueryDeadline::start(options.timeout);
@@ -2473,7 +2240,7 @@ mod tests {
                 conn,
                 &surface,
                 "SELECT one FROM v_one",
-                &BTreeMap::new(),
+                &SandboxBindings::None,
                 &SandboxQueryOptions::new(),
             )
             .await?;
@@ -2517,7 +2284,7 @@ mod tests {
                 conn,
                 &surface(count_only),
                 "SELECT id FROM v_items",
-                &BTreeMap::new(),
+                &SandboxBindings::None,
                 &SandboxQueryOptions::new(),
             )
             .await;
@@ -2555,7 +2322,7 @@ mod tests {
                 &mut conn,
                 &surface,
                 sql,
-                &BTreeMap::new(),
+                &SandboxBindings::None,
                 &options,
                 QueryDeadline::start(options.timeout),
             )
@@ -2635,7 +2402,7 @@ mod tests {
             }
         };
         // The scan of the text for CTE names is no part of the guard here.
-        let cte_defs = extract_cte_defs(sql).unwrap_or_default();
+        let cte_defs = inspect_statement(sql, u32::MAX).unwrap_or_default();
         let last_denial = Arc::new(Mutex::new(None));
         let policy = AuthorizerPolicy::from_surface_for_query(
             &surface,
@@ -2835,7 +2602,7 @@ mod tests {
             &surface,
             r#"SELECT q.id, i.name, d.name FROM "v ""q""" AS q
                JOIN v_items AS i ON i.id = q.id JOIN "v ""deep""" AS d ON d.id = q.id"#,
-            &BTreeMap::new(),
+            &SandboxBindings::None,
             &SandboxQueryOptions::new(),
         )
         .await?;
@@ -2929,7 +2696,7 @@ mod tests {
             conn,
             &surface,
             r#"SELECT id FROM "v""q""#,
-            &BTreeMap::new(),
+            &SandboxBindings::None,
             &SandboxQueryOptions::new(),
         )
         .await?;
@@ -2969,7 +2736,7 @@ mod tests {
             conn,
             &QuerySurface::new().with_allowed_view("v_items"),
             "SELECT id FROM v_items",
-            &BTreeMap::new(),
+            &SandboxBindings::None,
             &SandboxQueryOptions::new().timeout(Duration::ZERO),
         )
         .await;
@@ -3025,7 +2792,7 @@ mod tests {
             &mut conn,
             &surface,
             "SELECT id FROM v_items",
-            &BTreeMap::new(),
+            &SandboxBindings::None,
             &options,
             QueryDeadline::start(options.timeout),
         )
@@ -3069,7 +2836,7 @@ mod tests {
         let refused = sandbox
             .query(
                 "SELECT payload FROM secrets",
-                &BTreeMap::new(),
+                &SandboxBindings::None,
                 &SandboxQueryOptions::new(),
             )
             .await;
@@ -3122,7 +2889,7 @@ mod tests {
                 conn,
                 &waiting_surface(&calls, slow, timeout),
                 "SELECT wait() FROM v_items",
-                &BTreeMap::new(),
+                &SandboxBindings::None,
                 &SandboxQueryOptions::new()
                     .timeout(timeout)
                     .max_rows(max_rows),
@@ -3165,7 +2932,7 @@ mod tests {
             conn,
             &surface,
             "SELECT id FROM v_items",
-            &BTreeMap::new(),
+            &SandboxBindings::None,
             &SandboxQueryOptions::new().timeout(timeout),
         )
         .await;
@@ -3224,7 +2991,7 @@ mod tests {
                 conn,
                 &cancelling(in_hook),
                 sql,
-                &BTreeMap::new(),
+                &SandboxBindings::None,
                 &SandboxQueryOptions::new(),
             )
             .await;
@@ -3288,7 +3055,7 @@ mod tests {
                 conn,
                 &surface,
                 sql,
-                &BTreeMap::new(),
+                &SandboxBindings::None,
                 &SandboxQueryOptions::new(),
             )
             .await;
@@ -3347,7 +3114,7 @@ mod tests {
                 conn,
                 &surface_with_probe(&ran, corrupt),
                 "SELECT ran() FROM v_gone",
-                &BTreeMap::new(),
+                &SandboxBindings::None,
                 &SandboxQueryOptions::new(),
             )
             .await;
@@ -3359,11 +3126,12 @@ mod tests {
 
     #[test]
     fn cte_extractor_parses_top_level_nested_quoted_and_materialized_ctes() -> anyhow::Result<()> {
-        let simple = extract_cte_defs(
+        let simple = inspect_statement(
             "WITH RECURSIVE c1(a, b) AS MATERIALIZED (SELECT 1, 2), \
              \"c\"\"2\" AS NOT MATERIALIZED (SELECT a FROM c1), \
              [c3] AS (WITH inner_cte AS (SELECT 1) SELECT * FROM inner_cte) \
              SELECT * FROM [c3] WHERE 'WITH fake AS (SELECT 1)' != ''",
+            u32::MAX,
         )?;
         assert_eq!(
             simple,
@@ -3387,8 +3155,9 @@ mod tests {
             ]
         );
 
-        let explained = extract_cte_defs(
+        let explained = inspect_statement(
             "EXPLAIN QUERY PLAN /* comment */ WITH `bt` AS (SELECT 1) SELECT * FROM `bt`",
+            u32::MAX,
         )?;
         assert_eq!(
             explained,

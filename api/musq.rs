@@ -15,6 +15,7 @@
 //! [`SqliteRuntimeInfo`].
 
 use std::{
+    borrow::Cow,
     cmp::Ordering,
     collections::BTreeMap,
     fmt::{Debug, Display},
@@ -777,6 +778,41 @@ pub struct BackupReport {
     pub pages: i32,
     /// Pages still to copy after the last step. Zero when the copy finished.
     pub remaining: i32,
+}
+
+/// A mismatch between SQL parameters and the supplied sandbox inputs.
+/// Diagnostics contain names and positions only.
+#[derive(Clone, Debug, Display, Eq, PartialEq, std::error::Error)]
+#[non_exhaustive]
+pub enum BindingError {
+    /// The statement and the map must name exactly the same keys.
+    #[error("missing keys {missing:?}, unexpected keys {unexpected:?}")]
+    Names {
+        /// Keys used by the statement but absent from the inputs.
+        missing: Vec<String>,
+        /// Keys supplied but unused by the statement.
+        unexpected: Vec<String>,
+    },
+    /// Two distinct slots or inputs normalize to the same key.
+    #[error("duplicate parameter name {0:?}")]
+    DuplicateName(String),
+    /// A name is empty, numeric, or has an unsupported prefix.
+    #[error("invalid parameter name {0:?}")]
+    InvalidName(String),
+    /// Positional parameters must use every slot exactly once in the input.
+    #[error("expected {expected} positional inputs, received {supplied}")]
+    Count {
+        /// Slot count reported by SQLite.
+        expected: usize,
+        /// Number of values provided by the caller.
+        supplied: usize,
+    },
+    /// A position is invalid or leaves a gap.
+    #[error("invalid or non-contiguous position {0:?}")]
+    InvalidPosition(String),
+    /// Anonymous, numbered and named styles cannot be mixed.
+    #[error("incompatible parameter styles")]
+    Mixed,
 }
 
 /// A collection of typed query fragments joined as one `WHERE` clause.
@@ -2760,10 +2796,13 @@ impl ReadOnlySandbox {
     pub fn path(&self) -> &Path;
 
     /// Execute one bounded read-only SQL statement inside the sandbox.
+    ///
+    /// Match [`SandboxBindings`] against the slots of the authorized statement.
+    /// A mismatch returns [`SandboxError::Binding`] before SQLite steps it.
     pub async fn query(
         &self,
         sql: &str,
-        params: &BTreeMap<String, Value>,
+        params: &SandboxBindings,
         options: &SandboxQueryOptions,
     ) -> crate::Result<SandboxQueryResult>;
 
@@ -2818,6 +2857,27 @@ impl Row {
 }
 
 impl<'r> FromRow<'r> for Row {}
+
+/// Inputs for a single sandbox statement. A missing input is distinct from
+/// a supplied [`Value::Null`]. Unused inputs are errors.
+#[derive(Clone, Debug, Default)]
+pub enum SandboxBindings {
+    /// No host parameters.
+    #[default]
+    None,
+    /// One value per slot. Use either anonymous question marks or contiguous
+    /// numbered slots starting at `?1`. A numbered slot may occur repeatedly.
+    Positional(Vec<Value>),
+    /// A map of names with one optional SQLite prefix (`:`, `@`, or `$`).
+    /// Use [`Self::named`] to detect duplicate keys before building a map.
+    Named(BTreeMap<String, Value>),
+}
+
+impl SandboxBindings {
+    /// Normalize keys and reject duplicate names, including prefix aliases.
+    /// An empty input yields [`Self::None`].
+    pub fn named(entries: impl IntoIterator<Item = (String, Value)>) -> crate::Result<Self>;
+}
 
 /// Metadata for one projected column of an allowlisted [`ReadOnlySandbox`]
 /// view.
@@ -2877,6 +2937,9 @@ pub enum SandboxError {
     /// Query exceeded a SQLite runtime limit.
     #[error("sandbox query exceeded limit: {0}")]
     LimitExceeded(String),
+    /// The supplied bindings do not match the statement.
+    #[error("invalid sandbox bindings: {0}")]
+    Binding(BindingError),
     /// Query parameter could not be bound.
     #[error("invalid sandbox query parameter: {0}")]
     InvalidParameter(String),
@@ -2996,6 +3059,38 @@ pub struct SandboxTableSchema {
     pub columns: Vec<SandboxColumnInfo>,
     /// `CREATE VIEW ...` SQL recorded in `temp.sqlite_schema`.
     pub sql: String,
+}
+
+/// A token with its original spelling and byte offset.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SqlToken<'a> {
+    /// The token as written, including any delimiters.
+    pub text: &'a str,
+    /// Byte offset of the first character in the input SQL.
+    pub start: usize,
+    /// The token class.
+    pub kind: SqlTokenKind,
+}
+
+impl<'a> SqlToken<'a> {
+    /// The unescaped name of a word or quoted identifier. A keyword is a word.
+    #[must_use]
+    pub fn identifier(&self) -> Option<Cow<'a, str>>;
+}
+
+/// The lexical class of a SQLite token.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SqlTokenKind {
+    /// An unquoted identifier or keyword.
+    Word,
+    /// An identifier in double quotes, backticks or brackets.
+    QuotedIdentifier,
+    /// A number, text literal or blob literal.
+    Literal,
+    /// A variable, including its prefix.
+    Parameter,
+    /// An operator or punctuation mark.
+    Symbol,
 }
 
 /// Data types supported by SQLite.
@@ -3528,6 +3623,8 @@ pub fn ensure_no_live_wal(path: &Path) -> crate::Result<()>;
 /// merge rows with a leading `source_file` column while enforcing global row
 /// and byte caps.
 ///
+/// At least one file is required to authorize the query and check its
+/// bindings, even when the row limit is zero.
 /// The rows follow the order of `paths`. The result is a prefix: when a cap
 /// cuts the rows of a file, the merge stops there, and later files add no
 /// rows.
@@ -3535,15 +3632,15 @@ pub async fn fleet_query<P: AsRef<Path>>(
     paths: &[P],
     surface: &QuerySurface,
     sql: &str,
-    params: &BTreeMap<String, Value>,
+    params: &SandboxBindings,
     options: &SandboxQueryOptions,
 ) -> crate::Result<SandboxQueryResult>;
 
 /// Convert named JSON SQL parameters (`null`, `bool`, number, or string) into
 /// [`Value`] bindings for [`ReadOnlySandbox::query`] or [`fleet_query`].
-pub fn json_params_to_values(
+pub fn json_bindings(
     params: &BTreeMap<String, serde_json::Value>,
-) -> crate::Result<BTreeMap<String, Value>>;
+) -> crate::Result<SandboxBindings>;
 
 /// Make a SQL query.
 pub fn query(sql: &str) -> Query;
@@ -3582,8 +3679,15 @@ pub fn query_with(sql: &str, arguments: Arguments) -> Query;
 /// Quote an identifier for use in a SQL statement.
 pub fn quote_identifier(ident: &str) -> String;
 
+/// Read SQLite tokens, skipping whitespace and comments. An unterminated
+/// quote, comment or variable suffix ends the iterator with a rejection.
+/// This does not validate syntax or resolve object names.
+pub fn sql_tokens(sql: &str) -> impl Iterator<Item = crate::Result<SqlToken<'_>>>;
+
 /// Validate that `sql` contains exactly one non-empty SQL statement (allowing
 /// whitespace, line/block comments, and at most one trailing semicolon).
+/// Reject mixed parameter styles and malformed names. The sandbox also checks
+/// the actual statement count and slot metadata after SQLite preparation.
 pub fn validate_single_statement(sql: &str) -> crate::Result<()>;
 
 /// Convert a [`Value`] to a [`serde_json::Value`] (blobs rendered as lowercase
@@ -3749,7 +3853,8 @@ pub mod error {
     //! Types for working with errors produced by Musq.
 
     pub use crate::{
-        DecodeError, EncodeError, Error, ModuleError, Result, SandboxDenial, SandboxError,
+        BindingError, DecodeError, EncodeError, Error, ModuleError, Result, SandboxDenial,
+        SandboxError,
     };
 
     /// Extended Sqlite error codes.

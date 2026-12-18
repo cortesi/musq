@@ -210,6 +210,41 @@ impl SandboxDenial {
     }
 }
 
+/// A mismatch between SQL parameters and the supplied sandbox inputs.
+/// Diagnostics contain names and positions only.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum BindingError {
+    /// The statement and the map must name exactly the same keys.
+    #[error("missing keys {missing:?}, unexpected keys {unexpected:?}")]
+    Names {
+        /// Keys used by the statement but absent from the inputs.
+        missing: Vec<String>,
+        /// Keys supplied but unused by the statement.
+        unexpected: Vec<String>,
+    },
+    /// Two distinct slots or inputs normalize to the same key.
+    #[error("duplicate parameter name {0:?}")]
+    DuplicateName(String),
+    /// A name is empty, numeric, or has an unsupported prefix.
+    #[error("invalid parameter name {0:?}")]
+    InvalidName(String),
+    /// Positional parameters must use every slot exactly once in the input.
+    #[error("expected {expected} positional inputs, received {supplied}")]
+    Count {
+        /// Slot count reported by SQLite.
+        expected: usize,
+        /// Number of values provided by the caller.
+        supplied: usize,
+    },
+    /// A position is invalid or leaves a gap.
+    #[error("invalid or non-contiguous position {0:?}")]
+    InvalidPosition(String),
+    /// Anonymous, numbered and named styles cannot be mixed.
+    #[error("incompatible parameter styles")]
+    Mixed,
+}
+
 /// Errors produced by [`crate::ReadOnlySandbox`] and [`crate::fleet_query`].
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -231,6 +266,10 @@ pub enum SandboxError {
     /// Query exceeded a SQLite runtime limit.
     #[error("sandbox query exceeded limit: {0}")]
     LimitExceeded(String),
+
+    /// The supplied bindings do not match the statement.
+    #[error("invalid sandbox bindings: {0}")]
+    Binding(BindingError),
 
     /// Query parameter could not be bound.
     #[error("invalid sandbox query parameter: {0}")]

@@ -28,6 +28,8 @@ pub mod __private {
     pub use serde_json;
 }
 
+/// Exact sandbox parameter matching.
+mod bindings;
 /// Typed condition collection.
 mod conditions;
 /// High-level database host, module registry, and read-only sandbox.
@@ -60,6 +62,8 @@ mod query_builder;
 mod query_result;
 /// Row representation.
 mod row;
+/// SQLite token boundaries.
+mod sql_tokens;
 /// Prepared statement cache.
 mod statement_cache;
 /// Transaction handling.
@@ -72,11 +76,12 @@ pub mod types;
 
 #[cfg(feature = "json")]
 #[cfg_attr(docsrs, doc(cfg(feature = "json")))]
-pub use crate::database::{json_params_to_values, value_to_json};
+pub use crate::database::{json_bindings, value_to_json};
 #[cfg(feature = "vec")]
 #[cfg_attr(docsrs, doc(cfg(feature = "vec")))]
 pub use crate::types::vec::{VecBit, VecF32, VecInt8};
 pub use crate::{
+    bindings::SandboxBindings,
     conditions::Conditions,
     database::{
         Database, DatabaseOptions, DatabaseRegistry, Module, ModuleMount, ModuleRecord,
@@ -85,7 +90,10 @@ pub use crate::{
         fleet_query, validate_single_statement,
     },
     encode::Null,
-    error::{DecodeError, EncodeError, Error, ModuleError, Result, SandboxDenial, SandboxError},
+    error::{
+        BindingError, DecodeError, EncodeError, Error, ModuleError, Result, SandboxDenial,
+        SandboxError,
+    },
     executor::Execute,
     expr::Expr,
     from_row::{AllNull, FromRow},
@@ -98,6 +106,7 @@ pub use crate::{
     query_builder::QueryBuilder,
     query_result::QueryResult,
     row::Row,
+    sql_tokens::{SqlToken, SqlTokenKind, sql_tokens},
     sqlite::{
         ActionCode, Arguments, AuthResult, BackupReport, Connection, DbStatus, DbStatusKind,
         DeserializeMode, ForeignKeyViolation, FunctionFlags, IntegrityReport, InterruptHandle,

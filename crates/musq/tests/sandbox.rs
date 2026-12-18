@@ -8,15 +8,16 @@ mod tests {
         collections::{BTreeMap, HashMap},
         fs,
         path::Path,
+        result::Result as StdResult,
         sync::Arc,
         time::Duration,
     };
 
     use musq::{
-        ActionCode, Connection, Database, DatabaseOptions, Error, FunctionFlags, Module, Musq,
-        QuerySurface, ReadOnlySandbox, Result, SandboxColumnInfo, SandboxError,
-        SandboxQueryOptions, SandboxTableInfo, Text, Transaction, Value, ensure_no_live_wal,
-        fleet_query, query, query_as,
+        ActionCode, BindingError, Connection, Database, DatabaseOptions, Error, FunctionFlags,
+        Module, Musq, QuerySurface, ReadOnlySandbox, Result, SandboxBindings, SandboxColumnInfo,
+        SandboxError, SandboxQueryOptions, SandboxTableInfo, Text, Transaction, Value,
+        ensure_no_live_wal, fleet_query, query, query_as,
     };
     use tempfile::tempdir;
 
@@ -176,6 +177,188 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn misspelled_binding_does_not_reuse_another_value() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let db = seed_db(&dir.path().join("names.db"), "bindings").await?;
+        let sandbox = ReadOnlySandbox::new(&db);
+        let params = BTreeMap::from([
+            (
+                "trcae".to_owned(),
+                Value::Text {
+                    value: "secret-one".into(),
+                    type_info: None,
+                },
+            ),
+            (
+                "source".to_owned(),
+                Value::Text {
+                    value: "secret-two".into(),
+                    type_info: None,
+                },
+            ),
+        ]);
+        let error = sandbox
+            .query(
+                "SELECT :trace, :source",
+                &SandboxBindings::Named(params),
+                &SandboxQueryOptions::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, Error::Sandbox(SandboxError::Binding(BindingError::Names { missing, unexpected })) if missing == &["trace"] && unexpected == &["trcae"])
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains("trace") && message.contains("trcae"),
+            "{error}"
+        );
+        assert!(!message.contains("secret-"));
+        db.close().await?;
+        Ok(())
+    }
+
+    fn integer(value: i64) -> Value {
+        Value::Integer {
+            value,
+            type_info: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn strict_bindings_use_the_slots_of_the_authorized_statement() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let db = seed_db(&dir.path().join("slots.db"), "slots").await?;
+        let sandbox = ReadOnlySandbox::new(&db);
+        let opts = SandboxQueryOptions::new();
+        let named = SandboxBindings::named([
+            ("@z".into(), integer(1)),
+            ("a".into(), integer(2)),
+            ("third".into(), Value::Null { type_info: None }),
+        ])?;
+        let rows = sandbox
+            .query(
+                "SELECT :z AS \"?1\", @a AS [?:z], :z AS `$x`, $third, '?:outside' /* ?1 */; -- @x",
+                &named,
+                &opts,
+            )
+            .await?
+            .rows;
+        let row = &rows[0];
+        assert_eq!(
+            [row[0].int64()?, row[1].int64()?, row[2].int64()?],
+            [1, 2, 1]
+        );
+        assert!(matches!(row[3], Value::Null { .. }));
+        assert_eq!(row[4].text()?, "?:outside");
+
+        let positional = SandboxBindings::Positional((1..=10).map(integer).collect());
+        let rows = sandbox
+            .query(
+                "SELECT ?10,?9,?8,?7,?6,?5,?4,?3,?2,?1,?10",
+                &positional,
+                &opts,
+            )
+            .await?
+            .rows;
+        let values: Vec<_> = rows[0]
+            .iter()
+            .map(Value::int64)
+            .collect::<StdResult<_, _>>()?;
+        assert_eq!(values, [10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 10]);
+        let rows = sandbox
+            .query(
+                "SELECT ?, ?",
+                &SandboxBindings::Positional(vec![integer(7), integer(5)]),
+                &opts,
+            )
+            .await?
+            .rows;
+        assert_eq!([rows[0][0].int64()?, rows[0][1].int64()?], [7, 5]);
+        db.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn strict_bindings_reject_mixed_styles_gaps_and_unused_inputs() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let db = seed_db(&dir.path().join("bad.db"), "bad").await?;
+        let sandbox = ReadOnlySandbox::new(&db);
+        let opts = SandboxQueryOptions::new();
+        let one = SandboxBindings::Positional(vec![integer(1)]);
+        let two = SandboxBindings::Positional(vec![integer(1), integer(2)]);
+        let named = SandboxBindings::named([("a".into(), integer(1))])?;
+        let aliases = [("a".to_owned(), integer(1)), (":a".to_owned(), integer(2))];
+        assert!(SandboxBindings::named(aliases.clone()).is_err());
+        let duplicate = SandboxBindings::Named(BTreeMap::from(aliases));
+        for (sql, args) in [
+            ("SELECT :a, ?1", &named),
+            ("SELECT ?, ?1", &one),
+            ("SELECT ?1, ?", &two),
+            ("SELECT ?2", &two),
+            ("SELECT ?1, ?3", &two),
+            ("SELECT ?0", &one),
+            ("SELECT ?9999999", &one),
+            ("SELECT :a, @a", &named),
+            ("SELECT :a", &duplicate),
+            ("SELECT :a", &one),
+            ("SELECT ?", &named),
+            ("SELECT :a", &SandboxBindings::None),
+            ("SELECT ?", &SandboxBindings::None),
+            ("SELECT ?", &two),
+            ("SELECT 1", &named),
+            ("SELECT 1", &one),
+        ] {
+            let result = sandbox.query(sql, args, &opts).await;
+            assert!(
+                matches!(result, Err(Error::Sandbox(SandboxError::Binding(_)))),
+                "{sql}: {result:?}"
+            );
+        }
+        for sql in ["SELECT $1", "SELECT :1", "SELECT @1"] {
+            for args in [&SandboxBindings::None, &one, &named] {
+                assert!(matches!(
+                    sandbox.query(sql, args, &opts).await,
+                    Err(Error::Sandbox(SandboxError::Binding(
+                        BindingError::InvalidName(_)
+                    )))
+                ));
+            }
+        }
+        db.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fleet_bindings_use_the_same_checks_even_with_a_zero_row_limit() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("part.db");
+        let db = seed_db(&path, "fleet").await?;
+        let surface = db.query_surface();
+        db.close().await?;
+        let args = SandboxBindings::Positional(vec![integer(31)]);
+        let opts = SandboxQueryOptions::new();
+        let result = fleet_query(&[&path], &surface, "SELECT ?1, ?1", &args, &opts).await?;
+        assert_eq!(result.rows[0][2].int64()?, 31);
+        for opts in [opts.clone(), opts.max_rows(0)] {
+            let result = fleet_query(&[&path], &surface, "SELECT 1", &args, &opts).await;
+            assert!(matches!(
+                result,
+                Err(Error::Sandbox(SandboxError::Binding(BindingError::Count {
+                    expected: 0,
+                    supplied: 1
+                })))
+            ));
+            assert!(
+                fleet_query::<&Path>(&[], &surface, "SELECT ?", &args, &opts)
+                    .await
+                    .is_err()
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn co_mounted_views_custom_functions_and_params() -> anyhow::Result<()> {
         let dir = tempdir()?;
         let db_path = dir.path().join("sandbox.db");
@@ -198,7 +381,7 @@ mod tests {
                  JOIN v_b_tags b ON b.item_id = a.id
                  WHERE a.id >= :min_id
                  ORDER BY a.id ASC",
-                &params,
+                &SandboxBindings::Named(params),
                 &SandboxQueryOptions::new(),
             )
             .await?;
@@ -215,7 +398,7 @@ mod tests {
         let count_res = sandbox
             .query(
                 "SELECT count(*) AS n FROM v_a_items",
-                &BTreeMap::new(),
+                &SandboxBindings::None,
                 &SandboxQueryOptions::new(),
             )
             .await?;
@@ -232,7 +415,7 @@ mod tests {
         let db_path = dir.path().join("blocked.db");
         let db = seed_db(&db_path, "blk").await?;
         let sandbox = ReadOnlySandbox::new(&db);
-        let empty = BTreeMap::new();
+        let empty = SandboxBindings::None;
         let opts = SandboxQueryOptions::new();
 
         let authorizer_denied_queries = [
@@ -302,7 +485,7 @@ mod tests {
         let db_path = dir.path().join("caps.db");
         let db = seed_db(&db_path, "cap").await?;
         let sandbox = ReadOnlySandbox::new(&db);
-        let empty = BTreeMap::new();
+        let empty = SandboxBindings::None;
 
         // Row cap truncation.
         let row_capped = sandbox
@@ -379,7 +562,7 @@ mod tests {
         db1.close().await?;
         db2.close().await?;
 
-        let empty = BTreeMap::new();
+        let empty = SandboxBindings::None;
         let all = fleet_query(
             &[&p1, &arch2],
             &surface,
@@ -448,7 +631,7 @@ mod tests {
             &[&long, &short],
             &surface,
             "SELECT id FROM v_a_items ORDER BY id",
-            &BTreeMap::new(),
+            &SandboxBindings::None,
             &SandboxQueryOptions::new().max_bytes(max_bytes),
         )
         .await?;
@@ -462,7 +645,7 @@ mod tests {
     #[cfg(feature = "json")]
     #[tokio::test]
     async fn json_param_and_row_helpers_round_trip() -> anyhow::Result<()> {
-        use musq::{json_params_to_values, value_to_json};
+        use musq::{json_bindings, value_to_json};
         use serde_json::json;
 
         let dir = tempdir()?;
@@ -471,7 +654,7 @@ mod tests {
 
         let mut json_params = BTreeMap::new();
         json_params.insert("id".to_owned(), json!(2));
-        let values = json_params_to_values(&json_params)?;
+        let values = json_bindings(&json_params)?;
 
         let sandbox = ReadOnlySandbox::new(&db);
         let res = sandbox
@@ -495,7 +678,7 @@ mod tests {
         let mut bad = BTreeMap::new();
         bad.insert("arr".to_owned(), json!([1, 2]));
         assert!(matches!(
-            json_params_to_values(&bad).unwrap_err(),
+            json_bindings(&bad).unwrap_err(),
             Error::Sandbox(SandboxError::InvalidParameter(_))
         ));
 
@@ -526,7 +709,7 @@ mod tests {
             .with_temp_view("CREATE TEMP VIEW v_evil AS SELECT 'public' AS ok;")
             .with_allowed_view("v_evil");
         let table_sandbox = ReadOnlySandbox::from_surface(db.path(), false, table_surface);
-        let empty = BTreeMap::new();
+        let empty = SandboxBindings::None;
         let opts = SandboxQueryOptions::new();
 
         let err = table_sandbox
@@ -576,7 +759,7 @@ mod tests {
         let db2 = seed_db(&p2, "e2").await?;
 
         let sandbox = ReadOnlySandbox::new(&db1);
-        let empty = BTreeMap::new();
+        let empty = SandboxBindings::None;
         let res = sandbox
             .query(
                 "SELECT id, name AS item_label FROM v_a_items WHERE id = 9999",
@@ -634,7 +817,7 @@ mod tests {
         surface.retain_views(|name| !name.starts_with("v_wf_"));
 
         let sandbox = ReadOnlySandbox::from_surface(db.path(), false, surface);
-        let empty = BTreeMap::new();
+        let empty = SandboxBindings::None;
         let opts = SandboxQueryOptions::new();
 
         // Retained views still work.
@@ -739,7 +922,7 @@ mod tests {
                     percent_rank() OVER w = 1, cume_dist() OVER w = 1,
                     json_array(id), json_quote('a')
              FROM v_docs WINDOW w AS (ORDER BY id) ORDER BY id",
-            &BTreeMap::new(),
+            &SandboxBindings::None,
             &SandboxQueryOptions::new(),
         ).await?;
         let row = &result.rows[1];
@@ -771,7 +954,7 @@ mod tests {
     async fn expanded_scalar_and_aggregate_functions_work() -> anyhow::Result<()> {
         let dir = tempdir()?;
         let (db, sandbox) = seed_docs_sandbox(&dir.path().join("funcs.db")).await?;
-        let empty = BTreeMap::new();
+        let empty = SandboxBindings::None;
         let opts = SandboxQueryOptions::new();
 
         // `->`, `->>`, `iif`, `printf`, `format`, `strftime`, `date`,
@@ -831,7 +1014,7 @@ mod tests {
     async fn json_each_and_json_tree_table_functions_work() -> anyhow::Result<()> {
         let dir = tempdir()?;
         let (db, sandbox) = seed_docs_sandbox(&dir.path().join("json_vtab.db")).await?;
-        let empty = BTreeMap::new();
+        let empty = SandboxBindings::None;
         let opts = SandboxQueryOptions::new();
 
         // `json_each` lateral join over view column.
@@ -887,7 +1070,7 @@ mod tests {
         let db_path = dir.path().join("denied_funcs.db");
         let db = seed_db(&db_path, "df").await?;
         let sandbox = ReadOnlySandbox::new(&db);
-        let empty = BTreeMap::new();
+        let empty = SandboxBindings::None;
         let opts = SandboxQueryOptions::new();
 
         for sql in [
@@ -1103,7 +1286,7 @@ mod tests {
         let dir = tempdir()?;
         let db = seed_db(&dir.path().join("cte_ok.db"), "cte").await?;
         let sandbox = nested_view_cte_sandbox(db.path());
-        let empty = BTreeMap::new();
+        let empty = SandboxBindings::None;
         let opts = SandboxQueryOptions::new();
 
         // Simple CTE over TEMP view.
@@ -1186,7 +1369,7 @@ mod tests {
             )
             .with_allowed_view("v_part");
         let sandbox = ReadOnlySandbox::from_surface(db.path(), false, surface);
-        let empty = BTreeMap::new();
+        let empty = SandboxBindings::None;
         let opts = SandboxQueryOptions::new();
 
         // The count of the rows of the view stays possible, also beside a
@@ -1233,7 +1416,7 @@ mod tests {
         let dir = tempdir()?;
         let db = seed_db(&dir.path().join("cte_nested.db"), "cte").await?;
         let sandbox = nested_view_cte_sandbox(db.path());
-        let empty = BTreeMap::new();
+        let empty = SandboxBindings::None;
         let opts = SandboxQueryOptions::new();
 
         // Nested TEMP view chain (`v_outer -> v_inner -> main.a_items` +
@@ -1315,7 +1498,7 @@ mod tests {
         let mut surface = QuerySurface::union([&db.query_surface(), &wf_surface]);
         surface.retain_views(|name| !name.starts_with("v_wf_"));
         let sandbox = ReadOnlySandbox::from_surface(db.path(), false, surface);
-        let empty = BTreeMap::new();
+        let empty = SandboxBindings::None;
         let opts = SandboxQueryOptions::new();
 
         let forbidden_cte_queries = [
@@ -1403,15 +1586,25 @@ mod tests {
             "SELECT $a('); SELECT payload FROM a_secrets --'",
             "SELECT 1 WHERE $a(() IS NULL; SELECT 2",
         ]);
-        let named = BTreeMap::from([
+        let named = SandboxBindings::Named(BTreeMap::from([
             ("a(')".to_owned(), Value::Null { type_info: None }),
             ("a(()".to_owned(), Value::Null { type_info: None }),
-        ]);
+        ]));
         let mut leaks = Vec::new();
         for sql in spellings {
             // SQLite takes some of the spellings as another statement, which
             // can run. None can give a row of the private table.
-            let outcome = sandbox.query(sql, &named, &opts).await;
+            let outcome = sandbox
+                .query(
+                    sql,
+                    if sql.contains("$a") {
+                        &named
+                    } else {
+                        &SandboxBindings::None
+                    },
+                    &opts,
+                )
+                .await;
             if format!("{outcome:?}").contains("decoded-") {
                 leaks.push(format!("`{}` gave {outcome:?}", sql.escape_debug()));
             }
@@ -1434,10 +1627,10 @@ mod tests {
         let db = seed_db(&dir.path().join("hidden.db"), "decoded").await?;
         let sandbox = ReadOnlySandbox::new(&db);
         let opts = SandboxQueryOptions::new();
-        let named = BTreeMap::from([
+        let named = SandboxBindings::Named(BTreeMap::from([
             ("a(')".to_owned(), Value::Null { type_info: None }),
             ("a(()".to_owned(), Value::Null { type_info: None }),
-        ]);
+        ]));
         for sql in [
             "SELECT $a('); SELECT 2 --'",
             "SELECT 1 WHERE $a(() IS NULL; SELECT 2",
@@ -1485,7 +1678,7 @@ mod tests {
             "SELECT count(*) FROM main.a_nameless",
             "SELECT id FROM v_a_items",
         ] {
-            let outcome = sandbox.query(sql, &BTreeMap::new(), &opts).await;
+            let outcome = sandbox.query(sql, &SandboxBindings::None, &opts).await;
             assert!(
                 matches!(
                     &outcome,
@@ -1526,7 +1719,7 @@ mod tests {
             })
         });
         let sandbox = ReadOnlySandbox::from_surface(db.path(), false, surface);
-        let empty = BTreeMap::new();
+        let empty = SandboxBindings::None;
         let opts = SandboxQueryOptions::new();
 
         let statements = [
@@ -1655,16 +1848,18 @@ mod tests {
             "SELECT EXISTS (SELECT 1 FROM v_part WHERE id = 1), NOT EXISTS (SELECT 1 FROM v_part WHERE id = 9)",
             "SELECT id FROM v_a_items WHERE id > $a ORDER BY id; -- one statement",
         ];
-        let named = BTreeMap::from([(
-            "a".to_owned(),
-            Value::Integer {
-                value: 2,
-                type_info: None,
-            },
-        )]);
+        let named = SandboxBindings::named([("a".to_owned(), integer(2))])?;
         for sql in statements {
             let sandboxed = sandbox
-                .query(sql, &named, &SandboxQueryOptions::new())
+                .query(
+                    sql,
+                    if sql.contains("$a") {
+                        &named
+                    } else {
+                        &SandboxBindings::None
+                    },
+                    &SandboxQueryOptions::new(),
+                )
                 .await
                 .map_err(|err| anyhow::anyhow!("`{sql}` in the sandbox: {err}"))?;
             let mut direct = query(sql);
@@ -1704,7 +1899,7 @@ mod tests {
         let db_path = dir.path().join("structured_denial.db");
         let db = seed_db(&db_path, "sd").await?;
         let sandbox = ReadOnlySandbox::new(&db);
-        let empty = BTreeMap::new();
+        let empty = SandboxBindings::None;
         let opts = SandboxQueryOptions::new();
 
         let err = sandbox
@@ -1793,7 +1988,7 @@ mod tests {
         let dir = tempdir()?;
         let db_path = dir.path().join("immutable.db");
         let db = seed_db(&db_path, "imm").await?;
-        let empty = BTreeMap::new();
+        let empty = SandboxBindings::None;
         let opts = SandboxQueryOptions::new();
 
         ensure_no_live_wal(&db_path).expect_err("live WAL sidecars refused");

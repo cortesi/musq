@@ -23,7 +23,6 @@ use crate::{
     QueryResult, Row, UpdateEvent,
     error::{Error, PrimaryErrCode, Result},
     sqlite::{
-        Arguments,
         connection::{
             BackupReport, ConnectionState, DbStatus, DbStatusKind, DeserializeMode, SqliteLimit,
             WalCheckpoint, WalCheckpointMode, establish::EstablishParams, execute,
@@ -228,8 +227,8 @@ enum Command {
     Execute {
         /// SQL text to execute.
         query: Box<str>,
-        /// Optional arguments to bind.
-        arguments: Option<Arguments>,
+        /// Argument resolution and inputs.
+        arguments: execute::Bindings,
         /// Result channel.
         tx: flume::Sender<Result<Either<QueryResult, Row>>>,
     },
@@ -596,7 +595,7 @@ impl WorkerSession {
     fn execute(
         &mut self,
         query: &str,
-        arguments: Option<Arguments>,
+        arguments: execute::Bindings,
         tx: &flume::Sender<Result<Either<QueryResult, Row>>>,
     ) {
         let _timeout = arm_timeout(self.timeout.as_deref());
@@ -859,7 +858,7 @@ impl Drop for WorkerSession {
 fn stream_rows(
     conn: &mut ConnectionState,
     query: &str,
-    arguments: Option<Arguments>,
+    arguments: execute::Bindings,
     tx: &flume::Sender<Result<Either<QueryResult, Row>>>,
 ) -> bool {
     let iter = match execute::iter(conn, query, arguments) {
@@ -932,7 +931,7 @@ impl ConnectionWorker {
     pub(crate) async fn execute(
         &self,
         query: String,
-        args: Option<Arguments>,
+        args: execute::Bindings,
         chan_size: usize,
     ) -> Result<flume::Receiver<Result<Either<QueryResult, Row>>>> {
         let (tx, rx) = flume::bounded(chan_size);
