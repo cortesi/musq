@@ -42,6 +42,8 @@ mod tests {
             .user_version(7);
         let db = Database::open(&db_path, opts.clone()).await?;
 
+        let id = db.instance_id();
+        assert_eq!(id, db.clone().instance_id());
         assert!(!db.is_read_only());
         assert!(!db.is_immutable());
         assert!(db.path().is_absolute());
@@ -84,6 +86,7 @@ mod tests {
 
         // Reopening with matching header succeeds.
         let reopened = Database::open(&db_path, opts).await?;
+        assert_ne!(id, reopened.instance_id());
         reopened.close().await?;
 
         // Reopening with mismatched application_id fails with
@@ -102,6 +105,7 @@ mod tests {
         // Read-only default open ignores host application_id/user_version.
         let ro = Database::open_read_only(&db_path, false).await?;
         assert!(ro.is_read_only());
+        assert_ne!(id, ro.instance_id());
         assert!(!ro.is_immutable());
         let write_err = ro.write(async |_tx| Ok::<_, Error>(())).await.unwrap_err();
         assert!(matches!(write_err, Error::ReadOnly));

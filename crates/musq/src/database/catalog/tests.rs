@@ -2,7 +2,7 @@ use super::{
     table::{ColumnKind, Kind, Origin, Value},
     *,
 };
-use crate::{JournalMode, database::CREATE_MODULES_TABLE_SQL};
+use crate::{JournalMode, SqliteLimit, database::CREATE_MODULES_TABLE_SQL};
 
 const DDL: &str = "
 CREATE TABLE a_parent(
@@ -25,7 +25,8 @@ const MODULE: DdlScope<'_> = DdlScope::Module {
 };
 
 async fn read(ddl: &str) -> Result<SchemaCatalog> {
-    let mut conn = Connection::connect_with(&Musq::new().trusted_schema(false)).await?;
+    let mut conn =
+        Connection::connect_with(&Musq::new().sandbox_limits(SandboxLimits::default())).await?;
     query(ddl).execute(&conn).await?;
     let mut tx = conn.begin_with(TransactionBehavior::Deferred).await?;
     SchemaCatalog::read(&mut tx).await
@@ -166,7 +167,7 @@ async fn only_documentation_can_differ() -> Result<()> {
 
 #[tokio::test]
 async fn refuses_unknown_modules_and_oversized_declarations() -> Result<()> {
-    let unknown = read(
+    let unknown = malformed(
         "CREATE VIRTUAL TABLE docs USING fts5(x);
         PRAGMA writable_schema = ON;
         UPDATE sqlite_schema SET sql = replace(sql,'fts5','unknown') WHERE name='docs';
@@ -180,7 +181,10 @@ async fn refuses_unknown_modules_and_oversized_declarations() -> Result<()> {
     let template = "CREATE TABLE t0 (x/**/)";
     let exact = template.replace(
         "/**/",
-        &format!("/*{}*/", "a".repeat(DECLARATION_BYTES - template.len())),
+        &format!(
+            "/*{}*/",
+            "a".repeat(DECLARATION_BYTES - template.len() - "table".len() - 2 * "t0".len())
+        ),
     );
     read(&exact).await?;
     assert!(matches!(
@@ -192,8 +196,13 @@ async fn refuses_unknown_modules_and_oversized_declarations() -> Result<()> {
         .collect::<Vec<_>>()
         .join(";");
     read(&total).await?;
+    let mut conn =
+        Connection::connect_with(&Musq::new().sandbox_limits(SandboxLimits::default())).await?;
+    query(&total).execute(&conn).await?;
+    query("CREATE TABLE extra(x)").execute(&conn).await?;
+    let mut tx = conn.begin_with(TransactionBehavior::Deferred).await?;
     assert!(matches!(
-        read(&format!("{total}; CREATE TABLE extra(x)")).await,
+        SchemaCatalog::read(&mut tx).await,
         Err(Error::Sandbox(SandboxError::LimitExceeded(_)))
     ));
     Ok(())
@@ -208,8 +217,12 @@ async fn deferred_transaction_pins_the_schema_until_rollback() -> anyhow::Result
         .open(dir.path().join("catalog.db"))
         .await?;
     let writer = pool.acquire().await?;
-    let mut reader = pool.acquire().await?;
-    let mut tx = reader.begin_with(TransactionBehavior::Deferred).await?;
+    let mut reader = SchemaCatalog::open_reader(
+        dir.path().join("catalog.db"),
+        SandboxLimits::ordinary_file(),
+    )
+    .await?;
+    let mut tx = reader.begin().await?;
     let first = SchemaCatalog::read(&mut tx).await?;
     assert!(first.tables.is_empty());
     query("CREATE TABLE late(x)").execute(&*writer).await?;
@@ -240,7 +253,8 @@ async fn cold_fts_inventory_with_an_unresolved_stored_view() -> anyhow::Result<(
     .execute(&writer)
     .await?;
     writer.close().await?;
-    let mut reader = Connection::connect_with(&options.read_only(true)).await?;
+    let mut reader =
+        SchemaCatalog::open_reader(&options.filename, SandboxLimits::default()).await?;
     let mut tx = reader.begin_with(TransactionBehavior::Deferred).await?;
     let catalog = SchemaCatalog::read(&mut tx).await?;
     assert_eq!(catalog.tables["docs_data"].kind, Kind::Shadow);
@@ -266,8 +280,14 @@ async fn read_only_trigger_inventory_includes_keys_without_schema_rows() -> anyh
         )?;
     }
     query(&ddl).execute(&writer).await?;
-    let mut reader = Connection::connect_with(&options.read_only(true)).await?;
-    reader.set_limit(crate::SqliteLimit::Schema, 8).await?;
+    let mut reader = SchemaCatalog::open_reader(
+        &options.filename,
+        SandboxLimits {
+            schema_objects: 8,
+            ..SandboxLimits::default()
+        },
+    )
+    .await?;
     let mut tx = reader.begin_with(TransactionBehavior::Deferred).await?;
     let catalog = SchemaCatalog::read(&mut tx).await?;
     catalog.verify_ddl(DdlScope::Database, &ddl).await?;
@@ -288,5 +308,95 @@ async fn read_only_trigger_inventory_includes_keys_without_schema_rows() -> anyh
         SchemaCatalog::read(&mut tx).await,
         Err(Error::Sandbox(SandboxError::LimitExceeded(_)))
     ));
+    Ok(())
+}
+
+/// Install malformed metadata with a separate writer. Never enable writable
+/// schema on the hardened reader.
+async fn malformed(script: &str) -> Result<SchemaCatalog> {
+    let dir = tempfile::tempdir()?;
+    let options = Musq::new().filename(dir.path().join("malformed.db"));
+    let writer = Connection::connect_with(&options.clone().create_if_missing(true)).await?;
+    query(script).execute(&writer).await?;
+    writer.close().await?;
+    let mut reader = Connection::connect_with(
+        &options
+            .read_only(true)
+            .sandbox_limits(SandboxLimits::default()),
+    )
+    .await?;
+    let mut tx = reader.begin_with(TransactionBehavior::Deferred).await?;
+    SchemaCatalog::read(&mut tx).await
+}
+
+#[tokio::test]
+async fn limits_include_non_sql_fields_and_orphan_autoindexes_are_refused() {
+    let big_name = malformed(
+        "CREATE TABLE t(x UNIQUE);
+         PRAGMA writable_schema = ON;
+         UPDATE sqlite_schema SET tbl_name=hex(zeroblob(40000)) WHERE type='index';",
+    )
+    .await;
+    assert!(matches!(
+        big_name,
+        Err(Error::Sandbox(SandboxError::LimitExceeded(_)))
+    ));
+    let orphan = malformed(
+        "CREATE TABLE t(x UNIQUE);
+         PRAGMA writable_schema = ON;
+         UPDATE sqlite_schema SET tbl_name='other' WHERE type='index';",
+    )
+    .await;
+    assert!(matches!(
+        orphan,
+        Err(Error::Sandbox(SandboxError::Rejected(_)))
+    ));
+}
+
+#[tokio::test]
+async fn refuses_wrong_object_kind_before_connecting_virtual_tables() {
+    let script = "CREATE VIRTUAL TABLE shapes USING rtree(id, lo, hi);
+         PRAGMA writable_schema = ON;
+         UPDATE sqlite_schema SET type='view' WHERE name='shapes';";
+    // The bundled SQLite rejects inconsistent view metadata during open.
+    assert!(malformed(script).await.is_err());
+    // It skips trigger rows entirely on read-only files. The inventory must
+    // still check the declaration before inspecting any virtual table.
+    let wrong_kind = malformed(&script.replace("'view'", "'trigger'")).await;
+    assert!(
+        matches!(wrong_kind, Err(Error::Sandbox(SandboxError::Rejected(message))) if message=="inconsistent schema declaration")
+    );
+}
+
+#[tokio::test]
+async fn requires_hardened_setup_and_unchanged_trust() -> Result<()> {
+    let mut plain = Connection::connect_with(&Musq::new()).await?;
+    let mut tx = plain.begin_with(TransactionBehavior::Deferred).await?;
+    assert!(SchemaCatalog::read(&mut tx).await.is_err());
+    let mut hardened =
+        Connection::connect_with(&Musq::new().sandbox_limits(SandboxLimits::default())).await?;
+    query("PRAGMA trusted_schema=ON").execute(&hardened).await?;
+    let mut tx = hardened.begin_with(TransactionBehavior::Deferred).await?;
+    assert!(SchemaCatalog::read(&mut tx).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn verifies_with_source_trigger_step_limit() -> Result<()> {
+    let limits = SandboxLimits {
+        trigger_steps: 9,
+        ..SandboxLimits::default()
+    };
+    let mut scratch = Connection::connect_with(&Musq::new().sandbox_limits(limits)).await?;
+    let ddl = format!(
+        "CREATE TABLE t(x); CREATE TRIGGER log AFTER INSERT ON t BEGIN {} END;",
+        "SELECT 1;".repeat(9)
+    );
+    query(&ddl).execute(&scratch).await?;
+    let mut tx = scratch.begin_with(TransactionBehavior::Deferred).await?;
+    let catalog = SchemaCatalog::read(&mut tx).await?;
+    catalog.verify_ddl(DdlScope::Database, &ddl).await?;
+    tx.set_limit(SqliteLimit::Attached, 1).await?;
+    assert!(SchemaCatalog::read(&mut tx).await.is_err());
     Ok(())
 }

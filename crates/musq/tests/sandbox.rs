@@ -1131,6 +1131,9 @@ mod tests {
             "SELECT chosen_id() FROM joined AS permitted",
             "WITH permitted AS (SELECT chosen_id()) SELECT * FROM permitted",
             "WITH sliced AS (SELECT chosen_id()) SELECT * FROM sliced",
+            // A caller CTE cannot borrow its namesake's access to the base
+            // table.
+            "WITH sliced AS (SELECT count(*) FROM main.a_items) SELECT * FROM sliced",
         ] {
             let result = sandbox.query(sql, &SandboxBindings::None, &opts).await;
             assert!(

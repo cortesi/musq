@@ -8,7 +8,10 @@ use std::{
     ops::AsyncFnOnce,
     path::{Path, PathBuf},
     result,
-    sync::{Arc, PoisonError, RwLock},
+    sync::{
+        Arc, PoisonError, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -25,6 +28,7 @@ pub use self::{
         ReadOnlySandbox, SandboxColumnInfo, SandboxQueryOptions, SandboxQueryResult,
         SandboxTableInfo, SandboxTableSchema, Selection, fleet_query, validate_single_statement,
     },
+    storage::{StorageReport, TreeKind, TreeStorage},
     surface::{
         QuerySurface, QuerySurfaceBuilder, SandboxPrepareHook, Scope, TableBuilder, ViewMetadata,
     },
@@ -43,6 +47,8 @@ mod module;
 mod registry;
 /// Composable read-only SQL sandbox and multi-file fleet queries.
 mod sandbox;
+/// Host-only physical space accounting.
+mod storage;
 /// Declarative read-only SQL query surfaces.
 mod surface;
 /// Dedicated single-threaded FIFO writer runtime.
@@ -188,9 +194,30 @@ impl DatabaseOptions {
     }
 }
 
+/// Process-local identity of a live database handle.
+///
+/// Use this as a cache key only. It does not identify a file across opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DatabaseId(u64);
+
+impl DatabaseId {
+    /// Allocate a fresh identity without depending on a recyclable address.
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self(
+            NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+                next.checked_add(1)
+            })
+            .expect("database instance IDs cannot be exhausted in one process"),
+        )
+    }
+}
+
 /// Shared inner state for a [`Database`] host.
 #[derive(Debug)]
 struct DatabaseInner {
+    /// Stable across clones of this handle.
+    id: DatabaseId,
     /// Canonical filesystem path of the database file.
     path: PathBuf,
     /// Shared connection pool for concurrent reads.
@@ -257,6 +284,7 @@ impl Database {
 
         let writer = LazyWriter::new(musq.filename(&canonical), options.writer_thread_name);
         Ok(Self(Arc::new(DatabaseInner {
+            id: DatabaseId::new(),
             path: canonical,
             pool,
             writer: Some(writer),
@@ -306,12 +334,20 @@ impl Database {
         }
 
         Ok(Self(Arc::new(DatabaseInner {
+            id: DatabaseId::new(),
             path: canonical,
             pool,
             writer: None,
             surfaces: RwLock::new(IndexMap::new()),
             immutable,
         })))
+    }
+
+    /// Return the identity shared by all clones. A new open gets a new
+    /// identity.
+    #[must_use]
+    pub fn instance_id(&self) -> DatabaseId {
+        self.0.id
     }
 
     /// Return the shared read [`Pool`].

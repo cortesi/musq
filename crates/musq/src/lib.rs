@@ -85,11 +85,11 @@ pub use crate::{
     bindings::SandboxBindings,
     conditions::Conditions,
     database::{
-        Database, DatabaseOptions, DatabaseRegistry, DdlScope, Module, ModuleMount, ModuleRecord,
-        QuerySurface, QuerySurfaceBuilder, ReadOnlySandbox, SandboxColumnInfo, SandboxPrepareHook,
-        SandboxQueryOptions, SandboxQueryResult, SandboxTableInfo, SandboxTableSchema,
-        SchemaCatalog, Scope, Selection, TableBuilder, ViewMetadata, ensure_no_live_wal,
-        fleet_query, validate_single_statement,
+        Database, DatabaseId, DatabaseOptions, DatabaseRegistry, DdlScope, Module, ModuleMount,
+        ModuleRecord, QuerySurface, QuerySurfaceBuilder, ReadOnlySandbox, SandboxColumnInfo,
+        SandboxPrepareHook, SandboxQueryOptions, SandboxQueryResult, SandboxTableInfo,
+        SandboxTableSchema, SchemaCatalog, Scope, Selection, StorageReport, TableBuilder, TreeKind,
+        TreeStorage, ViewMetadata, ensure_no_live_wal, fleet_query, validate_single_statement,
     },
     encode::Null,
     error::{
