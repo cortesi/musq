@@ -22,7 +22,8 @@ use tokio::sync::{Mutex as TokioMutex, oneshot};
 use crate::{
     Arguments, QueryResult, Row, SandboxBindings, StatementStats, UpdateEvent,
     bounded::{CappedRows, ReadMode},
-    error::{Error, PrimaryErrCode, Result},
+    error::{Error, Result},
+    logger::{LogSettings, QueryLogger},
     sqlite::{
         connection::{
             BackupReport, ConnectionState, DbStatus, DbStatusKind, DeserializeMode, SqliteLimit,
@@ -436,7 +437,7 @@ struct WorkerSession {
     /// Skip the next drop-triggered rollback after a lost commit or rollback
     /// ack.
     ignore_next_start_rollback: bool,
-    /// Set when an interrupt rolled back an explicit transaction.
+    /// Set when SQLite has rolled back an explicit transaction.
     transaction_aborted: bool,
     /// Raw userdata pointer for the active `sqlite3_set_authorizer` callback.
     authorizer: Option<*mut c_void>,
@@ -652,14 +653,7 @@ impl WorkerSession {
     fn prepare(&mut self, query: &str, tx: oneshot::Sender<Result<Prepared>>) {
         let _timeout = arm_timeout(self.timeout.as_deref());
         let res = prepare(&mut self.conn, query);
-        if let Err(ref e) = res {
-            reconcile_interrupt(
-                &mut self.conn,
-                &self.shared,
-                e,
-                &mut self.transaction_aborted,
-            );
-        }
+        reconcile_transaction_depth(&mut self.conn, &self.shared, &mut self.transaction_aborted);
         tx.send(res).ok();
     }
 
@@ -671,6 +665,12 @@ impl WorkerSession {
         rows: &mut CappedRows,
     ) -> Result<()> {
         let _timeout = arm_timeout(self.timeout.as_deref());
+        let mut logger = self
+            .conn
+            .log_settings
+            .filter(LogSettings::is_enabled)
+            .map(|settings| QueryLogger::new(query, settings));
+        let prev_rows = rows.row_count();
         let statement = self.conn.statements.get(query)?;
         let result = statement
             .prepare_next(&self.conn.handle, true)
@@ -681,7 +681,12 @@ impl WorkerSession {
                 // Private FTS queries also use bounded reads without a policy.
                 let _access = self.authorizer.is_some().then(AuthorizedRead::enter);
                 let result = rows.read(&mut current, inputs);
-                self.conn.stats += current.handle.take_stats();
+                let stats = current.handle.take_stats();
+                self.conn.stats += stats;
+                if let Some(logger) = &mut logger {
+                    logger.inc_rows_returned_by(rows.row_count().saturating_sub(prev_rows));
+                    logger.add_stats(stats);
+                }
                 rows.add_stats(self.conn.stats);
                 result
             });
@@ -690,14 +695,7 @@ impl WorkerSession {
             // Reset preserves the plan mode, including on an early exit.
             self.conn.statements.clear();
         }
-        if let Err(ref error) = result {
-            reconcile_interrupt(
-                &mut self.conn,
-                &self.shared,
-                error,
-                &mut self.transaction_aborted,
-            );
-        }
+        reconcile_transaction_depth(&mut self.conn, &self.shared, &mut self.transaction_aborted);
         result
     }
 
@@ -709,9 +707,8 @@ impl WorkerSession {
         tx: &flume::Sender<Result<Either<QueryResult, Row>>>,
     ) {
         let _timeout = arm_timeout(self.timeout.as_deref());
-        if stream_rows(&mut self.conn, query, arguments, tx) {
-            reconcile_after_interrupt(&mut self.conn, &self.shared, &mut self.transaction_aborted);
-        }
+        stream_rows(&mut self.conn, query, arguments, tx);
+        reconcile_transaction_depth(&mut self.conn, &self.shared, &mut self.transaction_aborted);
     }
 
     /// Begin a transaction or savepoint. Returns `true` if the worker should
@@ -727,14 +724,7 @@ impl WorkerSession {
         let res = self.conn.handle.exec(begin_sql(depth, behavior)).map(|_| {
             set_transaction_depth(&mut self.conn, &self.shared, depth + 1);
         });
-        if let Err(ref e) = res {
-            reconcile_interrupt(
-                &mut self.conn,
-                &self.shared,
-                e,
-                &mut self.transaction_aborted,
-            );
-        }
+        reconcile_transaction_depth(&mut self.conn, &self.shared, &mut self.transaction_aborted);
         let res_ok = res.is_ok();
 
         if tx.blocking_send(res).is_err() && res_ok {
@@ -766,11 +756,10 @@ impl WorkerSession {
         } else {
             Ok(())
         };
-        if let Err(ref e) = res {
-            reconcile_interrupt(
+        if res.is_err() {
+            reconcile_transaction_depth(
                 &mut self.conn,
                 &self.shared,
-                e,
                 &mut self.transaction_aborted,
             );
         } else {
@@ -806,11 +795,10 @@ impl WorkerSession {
         } else {
             Ok(())
         };
-        if let Err(ref e) = res {
-            reconcile_interrupt(
+        if res.is_err() {
+            reconcile_transaction_depth(
                 &mut self.conn,
                 &self.shared,
-                e,
                 &mut self.transaction_aborted,
             );
         } else {
@@ -961,31 +949,28 @@ impl Drop for WorkerSession {
     }
 }
 
-/// Stream query results. Returns `true` when SQLite reported
-/// `SQLITE_INTERRUPT`.
+/// Stream query results until the first error or until the receiver closes.
 fn stream_rows(
     conn: &mut ConnectionState,
     query: &str,
     arguments: Option<Arguments>,
     tx: &flume::Sender<Result<Either<QueryResult, Row>>>,
-) -> bool {
+) {
     let iter = match execute::iter(conn, query, arguments) {
         Ok(iter) => iter,
-        Err(e) => {
-            let interrupted = is_interrupt(&e);
-            tx.send(Err(e)).ok();
-            return interrupted;
+        Err(error) => {
+            tx.send(Err(error)).ok();
+            return;
         }
     };
-    let mut interrupted = false;
-    for res in iter {
-        let this_interrupt = res.as_ref().err().is_some_and(is_interrupt);
-        interrupted |= this_interrupt;
-        if tx.send(res).is_err() || this_interrupt {
+    for result in iter {
+        // Another step after an error can restart a write after SQLite has
+        // rolled back.
+        let failed = result.is_err();
+        if tx.send(result).is_err() || failed {
             break;
         }
     }
-    interrupted
 }
 
 impl ConnectionWorker {
@@ -1360,38 +1345,15 @@ fn set_transaction_depth(conn: &mut ConnectionState, shared: &WorkerSharedState,
     shared.transaction_depth.store(depth, Ordering::Release);
 }
 
-/// Return whether `err` is `SQLITE_INTERRUPT`.
-fn is_interrupt(err: &Error) -> bool {
-    matches!(
-        err.as_sqlite().map(|error| error.primary),
-        Some(PrimaryErrCode::Interrupt)
-    )
-}
-
-/// Reconcile Musq transaction depth after SQLite interrupts a statement.
-fn reconcile_interrupt(
-    conn: &mut ConnectionState,
-    shared: &WorkerSharedState,
-    err: &Error,
-    transaction_aborted: &mut bool,
-) {
-    if is_interrupt(err) {
-        reconcile_after_interrupt(conn, shared, transaction_aborted);
-    }
-}
-
-/// After `SQLITE_INTERRUPT`, reset the depth when SQLite has rolled back.
-fn reconcile_after_interrupt(
+/// Restore the tracked depth when SQLite rolls back the whole transaction.
+fn reconcile_transaction_depth(
     conn: &mut ConnectionState,
     shared: &WorkerSharedState,
     transaction_aborted: &mut bool,
 ) {
-    // SAFETY: the worker owns a live connection handle.
-    let autocommit = unsafe { ffi::get_autocommit(conn.handle.as_ptr()) };
-    if autocommit {
-        if conn.transaction_depth > 0 {
-            *transaction_aborted = true;
-        }
+    // SAFETY: The worker owns the live connection handle.
+    if conn.transaction_depth > 0 && unsafe { ffi::get_autocommit(conn.handle.as_ptr()) } {
+        *transaction_aborted = true;
         set_transaction_depth(conn, shared, 0);
     }
 }

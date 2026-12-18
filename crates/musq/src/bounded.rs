@@ -297,6 +297,11 @@ impl CappedRows {
         self.result.stats += stats;
     }
 
+    /// Return the number of rows accumulated so far.
+    pub(crate) fn row_count(&self) -> u64 {
+        self.result.rows.len() as u64
+    }
+
     /// Stop a fleet at its first omitted row.
     pub(crate) fn incomplete(&self) -> bool {
         self.result.completion != QueryCompletion::Complete

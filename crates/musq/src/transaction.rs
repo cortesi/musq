@@ -99,20 +99,28 @@ where
 
     /// Commits this transaction or savepoint.
     pub async fn commit(mut self) -> Result<()> {
-        self.connection.deref().worker.commit().await?;
-        self.open = false;
-        Ok(())
+        let res = self.connection.deref().worker.commit().await;
+        if res.is_ok() || matches!(res, Err(Error::TransactionAborted)) {
+            self.open = false;
+        }
+        res
     }
 
     /// Aborts this transaction or savepoint.
     pub async fn rollback(mut self) -> Result<()> {
-        self.connection.deref().worker.rollback().await?;
-        self.open = false;
-        Ok(())
+        let res = self.connection.deref().worker.rollback().await;
+        if res.is_ok() || matches!(res, Err(Error::TransactionAborted)) {
+            self.open = false;
+        }
+        res
     }
 
     /// Run `callback` in this transaction. Commit if it returns `Ok`, and roll
     /// back if it returns `Err`.
+    ///
+    /// When SQLite has already rolled back the transaction before `rollback`
+    /// runs, preserve the callback error instead of replacing it with
+    /// [`Error::TransactionAborted`].
     pub(crate) async fn run<F, R, E>(mut self, callback: F) -> result::Result<R, E>
     where
         F: AsyncFnOnce(&mut Self) -> result::Result<R, E>,
@@ -123,10 +131,10 @@ where
                 self.commit().await?;
                 Ok(ret)
             }
-            Err(err) => {
-                self.rollback().await?;
-                Err(err)
-            }
+            Err(err) => match self.rollback().await {
+                Ok(()) | Err(Error::TransactionAborted) => Err(err),
+                Err(rollback_err) => Err(rollback_err.into()),
+            },
         }
     }
 }

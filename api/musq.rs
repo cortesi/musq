@@ -1750,11 +1750,11 @@ pub enum Error {
     /// A background worker has crashed.
     #[error("attempted to communicate with a crashed background worker")]
     WorkerCrashed,
-    /// An interrupted write rolled the explicit transaction back.
+    /// SQLite rolled back the explicit transaction.
     ///
     /// The next `commit` or `rollback` on this connection returns this error
     /// instead of running SQL at depth zero. Later statements run normally.
-    #[error("the transaction was aborted by an interrupt")]
+    #[error("SQLite rolled back the transaction")]
     TransactionAborted,
     /// Attempted a write, mount, or migration on a read-only database host.
     #[error("cannot write to a read-only database")]
@@ -2233,6 +2233,12 @@ impl Musq {
     /// The default locking mode is NORMAL.
     #[must_use]
     pub fn locking_mode(self, mode: LockingMode) -> Self;
+
+    /// Log SQL statements whose `SQLITE_STMTSTATUS_FULLSCAN_STEP` counter
+    /// reaches `steps` at the slow-statement log level. Pass `None` to disable
+    /// full-scan promotion.
+    #[must_use]
+    pub fn log_slow_fullscans(self, steps: Option<u64>) -> Self;
 
     /// Log SQL statements slower than the provided duration.
     #[must_use]

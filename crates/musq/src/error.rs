@@ -474,11 +474,11 @@ pub enum Error {
     #[error("attempted to communicate with a crashed background worker")]
     WorkerCrashed,
 
-    /// An interrupted write rolled the explicit transaction back.
+    /// SQLite rolled back the explicit transaction.
     ///
     /// The next `commit` or `rollback` on this connection returns this error
     /// instead of running SQL at depth zero. Later statements run normally.
-    #[error("the transaction was aborted by an interrupt")]
+    #[error("SQLite rolled back the transaction")]
     TransactionAborted,
 
     /// Attempted a write, mount, or migration on a read-only database host.

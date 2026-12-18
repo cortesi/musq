@@ -113,6 +113,9 @@ impl Iterator for ExecuteIter<'_> {
 
                 let stats = statement.handle.take_stats();
                 *self.totals += stats;
+                if let Some(logger) = &mut self.logger {
+                    logger.add_stats(stats);
+                }
                 let done = QueryResult {
                     stats,
                     changes,
@@ -133,7 +136,11 @@ impl Drop for ExecuteIter<'_> {
         if !self.goto_next
             && let Some(active) = self.statement.current()
         {
-            *self.totals += active.handle.take_stats();
+            let stats = active.handle.take_stats();
+            *self.totals += stats;
+            if let Some(logger) = &mut self.logger {
+                logger.add_stats(stats);
+            }
         }
         self.statement.reset().ok();
     }

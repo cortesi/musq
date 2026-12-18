@@ -642,6 +642,15 @@ impl Musq {
         self
     }
 
+    #[must_use]
+    /// Log SQL statements whose `SQLITE_STMTSTATUS_FULLSCAN_STEP` counter
+    /// reaches `steps` at the slow-statement log level. Pass `None` to disable
+    /// full-scan promotion.
+    pub fn log_slow_fullscans(mut self, steps: Option<u64>) -> Self {
+        self.log_settings.log_slow_fullscans(steps);
+        self
+    }
+
     /// Collect all `PRAGMA` commands into a single string
     pub(crate) fn pragma_string(&self) -> String {
         let mut string = String::new();
