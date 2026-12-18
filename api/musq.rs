@@ -1204,6 +1204,10 @@ impl Database {
     /// is in place but may not survive a crash. Retain the source data.
     pub async fn export_archive(&self, dest_path: impl AsRef<Path>) -> crate::Result<()>;
 
+    /// Return whether this database already retains a guard.
+    #[must_use]
+    pub fn has_lifetime_guard(&self) -> bool;
+
     /// Return the identity shared by all clones. A new open gets a new
     /// identity.
     #[must_use]
@@ -1367,6 +1371,10 @@ impl Database {
     #[must_use]
     pub fn registered_surface_ids(&self) -> Vec<String>;
 
+    /// Install the first guard for this database, including its existing
+    /// workers. Return `false` if another guard already occupies the slot.
+    pub fn retain_lifetime_guard(&self, guard: Arc<dyn Send + Sync>) -> bool;
+
     /// Verify that module `M` is installed in `_musq_modules` with matching
     /// `TABLE_PREFIX` and an installed `schema_version` in
     /// `M::MIN_READ_VERSION..=M::SCHEMA_VERSION`.
@@ -1447,6 +1455,7 @@ pub struct DatabaseOptions {
     pub require_recursive_triggers: bool,
     /// Thread name for the lazy single-threaded FIFO writer runtime.
     pub writer_thread_name: String,
+    /* private fields */
 }
 
 impl DatabaseOptions {
@@ -1465,6 +1474,11 @@ impl DatabaseOptions {
     /// Set `PRAGMA cache_size` (negative values specify KiB).
     #[must_use]
     pub const fn cache_size_kib(self, cache_size_kib: i32) -> Self;
+
+    /// Keep `guard` alive while these options or any database, pool, or worker
+    /// opened with them lives. A live registry entry keeps its first guard.
+    #[must_use]
+    pub fn lifetime_guard(self, guard: Arc<dyn Send + Sync>) -> Self;
 
     /// Set the maximum number of pooled read connections.
     #[must_use]
@@ -2196,6 +2210,11 @@ impl Musq {
     /// for in-memory databases.
     #[must_use]
     pub fn journal_mode(self, mode: JournalMode) -> Self;
+
+    /// Keep `guard` alive through the last configuration clone and SQLite
+    /// worker.
+    #[must_use]
+    pub fn lifetime_guard(self, guard: Arc<dyn Send + Sync>) -> Self;
 
     /// Sets the [locking mode](https://www.sqlite.org/pragma.html#pragma_locking_mode) for the database connection.
     ///

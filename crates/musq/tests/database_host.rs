@@ -9,16 +9,140 @@ mod tests {
         future::Ready,
         io::ErrorKind,
         path::{Path, PathBuf},
+        sync::{Arc, Barrier},
         time::Duration,
     };
 
     use musq::{
         Connection, Database, DatabaseOptions, DatabaseRegistry, Error, FunctionFlags, Module,
-        ModuleError, Musq, Transaction, TransactionBehavior, Value, ensure_no_live_wal, query,
-        query_scalar,
+        ModuleError, Musq, QuerySurface, ReadOnlySandbox, Transaction, TransactionBehavior, Value,
+        ensure_no_live_wal, query, query_scalar,
     };
     use tempfile::tempdir;
-    use tokio::{sync::oneshot, time::timeout};
+    use tokio::{
+        sync::{Notify, oneshot},
+        time::timeout,
+    };
+
+    #[tokio::test]
+    async fn lifetime_guard_follows_live_registry_pool_and_connection() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().canonicalize()?.join("live.db");
+        let registry = DatabaseRegistry::new();
+        let db = registry
+            .open_writable(&path, DatabaseOptions::new().require_recursive_triggers())
+            .await?;
+        let pool = db.pool().clone();
+        let connection = pool.acquire().await?;
+        let (guard, mut released) = oneshot::channel::<()>();
+        let clone = registry
+            .open_writable(
+                &path,
+                DatabaseOptions::new().lifetime_guard(Arc::new(guard)),
+            )
+            .await?;
+        assert!(db.has_lifetime_guard());
+        assert!(!clone.retain_lifetime_guard(Arc::new(())));
+        drop(db);
+        drop(clone);
+        assert_eq!(
+            released.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        );
+        drop(pool);
+        query("SELECT 1").execute(&*connection).await?;
+        assert_eq!(
+            released.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        );
+        drop(connection);
+        assert!(released.await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lifetime_guard_survives_cancelled_writer_waiter() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let (guard, mut released) = oneshot::channel::<()>();
+        let db = Database::open(
+            dir.path().join("writer.db"),
+            DatabaseOptions::new().lifetime_guard(Arc::new(guard)),
+        )
+        .await?;
+        let (started, ready) = oneshot::channel();
+        let (resume, wait) = oneshot::channel();
+        let (done, finished) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            db.write(async move |tx| {
+                started.send(()).unwrap();
+                wait.await.unwrap();
+                query("CREATE TABLE items (id INTEGER)")
+                    .execute(&**tx)
+                    .await?;
+                done.send(()).unwrap();
+                Ok::<_, Error>(())
+            })
+            .await
+        });
+        ready.await?;
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(
+            released.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        );
+        resume.send(()).unwrap();
+        finished.await?;
+        assert!(released.await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lifetime_guard_follows_sandbox_after_database_close() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let db = Database::open(dir.path().join("sandbox.db"), DatabaseOptions::new()).await?;
+        db.register_query_surface("test", QuerySurface::new());
+        let sandbox = ReadOnlySandbox::new(&db, &["test"])?;
+        db.close().await?;
+        let (guard, mut released) = oneshot::channel::<()>();
+        assert!(db.retain_lifetime_guard(Arc::new(guard)));
+        drop(db);
+        assert_eq!(
+            released.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        );
+        drop(sandbox);
+        assert!(released.await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lifetime_guard_survives_cancelled_sqlite_waiter() -> anyhow::Result<()> {
+        let (guard, mut released) = oneshot::channel::<()>();
+        let started = Arc::new(Notify::new());
+        let resume = Arc::new(Barrier::new(2));
+        let signal = started.clone();
+        let wait = resume.clone();
+        let conn = Connection::connect_with(&Musq::new().lifetime_guard(Arc::new(guard))).await?;
+        conn.register_function("block_worker", 0, FunctionFlags::default(), move |_| {
+            signal.notify_one();
+            wait.wait();
+            Ok(Value::Integer {
+                value: 1,
+                type_info: None,
+            })
+        })
+        .await?;
+        let task = tokio::spawn(async move { query("SELECT block_worker()").execute(&conn).await });
+        started.notified().await;
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        let before_resume = released.try_recv();
+        resume.wait();
+        assert_eq!(before_resume, Err(oneshot::error::TryRecvError::Empty));
+        assert!(released.await.is_err());
+        Ok(())
+    }
 
     /// Compute a SQLite sidecar path (`-wal` or `-shm`).
     fn sidecar(path: &Path, suffix: &str) -> PathBuf {

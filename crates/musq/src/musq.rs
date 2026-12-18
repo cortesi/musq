@@ -1,9 +1,9 @@
 use std::{
     cmp::Ordering,
-    fmt::Write,
+    fmt::{self, Debug, Formatter, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicUsize, Ordering as AtomicOrdering},
     },
     time::Duration,
@@ -90,9 +90,24 @@ enum_mode! {
     }
 }
 
+/// Keep an owner resource alive without exposing its contents in diagnostics.
+#[derive(Clone)]
+pub struct LifetimeGuard(pub(crate) Arc<dyn Send + Sync>);
+
+impl Debug for LifetimeGuard {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str("LifetimeGuard")
+    }
+}
+
+/// The host can install a guard after pools and workers have started.
+pub type GuardSlot = Arc<OnceLock<LifetimeGuard>>;
+
 /// Create a Musq connection
 #[derive(Clone, Debug)]
 pub struct Musq {
+    /// Shared with all connections and workers of this configuration.
+    pub(crate) guard: GuardSlot,
     /// Database filename or URI.
     pub(crate) filename: PathBuf,
     /// Whether to open the database read-only.
@@ -162,6 +177,14 @@ impl Default for Musq {
 }
 
 impl Musq {
+    /// Keep `guard` alive through the last configuration clone and SQLite
+    /// worker.
+    #[must_use]
+    pub fn lifetime_guard(mut self, guard: Arc<dyn Send + Sync>) -> Self {
+        self.guard = Arc::new(OnceLock::from(LifetimeGuard(guard)));
+        self
+    }
+
     /// Construct `Self` with default options.
     ///
     /// Defaults:
@@ -221,6 +244,7 @@ impl Musq {
         pragmas.insert("analysis_limit".into(), None);
 
         Self {
+            guard: GuardSlot::default(),
             filename: ":memory:".into(),
             read_only: false,
             create_if_missing: false,

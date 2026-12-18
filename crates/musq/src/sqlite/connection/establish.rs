@@ -16,6 +16,7 @@ use libsqlite3_sys::{
 
 use crate::{
     Error, Musq, Result, SandboxLimits,
+    musq::GuardSlot,
     sqlite::{
         connection::{ConnectionState, LogSettings, StatementCache, handle::ConnectionHandle},
         ffi,
@@ -29,6 +30,8 @@ static THREAD_ID: AtomicU64 = AtomicU64::new(0);
 
 /// Derived parameters for establishing a SQLite connection.
 pub struct EstablishParams {
+    /// The worker owns these parameters until after it drops its SQLite handle.
+    _guard: GuardSlot,
     /// Database filename as a C-compatible string.
     filename: CString,
     /// SQLite open flags.
@@ -138,6 +141,7 @@ impl EstablishParams {
         let parser_depth_limit = validate_parser_depth_limit(options.parser_depth_limit)?;
 
         Ok(Self {
+            _guard: options.guard.clone(),
             filename,
             open_flags: flags,
             busy_timeout: options.busy_timeout,

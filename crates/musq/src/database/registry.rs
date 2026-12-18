@@ -94,7 +94,7 @@ impl DatabaseRegistry {
         options: DatabaseOptions,
     ) -> Result<Database> {
         let mut guard = self.databases.lock().await;
-        if let Some(db) = live_entry(&mut guard, canonical) {
+        if let Some(db) = live_entry(&mut guard, canonical, &options) {
             return Ok(db);
         }
 
@@ -112,7 +112,7 @@ impl DatabaseRegistry {
         options: DatabaseOptions,
     ) -> Result<Database> {
         let mut guard = self.databases.lock().await;
-        if let Some(db) = live_entry(&mut guard, canonical) {
+        if let Some(db) = live_entry(&mut guard, canonical, &options) {
             return Ok(db);
         }
 
@@ -134,7 +134,7 @@ impl DatabaseRegistry {
         options: DatabaseOptions,
     ) -> Result<Database> {
         let mut guard = self.databases.lock().await;
-        if let Some(db) = live_entry(&mut guard, canonical) {
+        if let Some(db) = live_entry(&mut guard, canonical, &options) {
             db.verify_module::<M>().await?;
             return Ok(db);
         }
@@ -185,7 +185,11 @@ fn register(guard: &mut HashMap<PathBuf, RegisteredDb>, canonical: &Path, db: &D
 
 /// Prune dropped handles and return a live [`Database`] for `canonical` when
 /// its on-disk identity still matches and its pool is open.
-fn live_entry(guard: &mut HashMap<PathBuf, RegisteredDb>, canonical: &Path) -> Option<Database> {
+fn live_entry(
+    guard: &mut HashMap<PathBuf, RegisteredDb>,
+    canonical: &Path,
+    options: &DatabaseOptions,
+) -> Option<Database> {
     guard.retain(|_, entry| entry.db.strong_count() > 0);
     if let Some(entry) = guard.get(canonical)
         && let Some(inner) = entry.db.upgrade()
@@ -193,6 +197,9 @@ fn live_entry(guard: &mut HashMap<PathBuf, RegisteredDb>, canonical: &Path) -> O
         let db = Database(inner);
         let same_file = entry.identity.is_some() && entry.identity == file_identity(canonical);
         if same_file && !db.pool().is_closed() {
+            if let Some(guard) = &options.guard {
+                db.retain_lifetime_guard(guard.0.clone());
+            }
             return Some(db);
         }
     }

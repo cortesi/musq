@@ -7,7 +7,8 @@ use std::{
 };
 
 use super::{
-    Database, SchemaCatalog, catalog::CatalogSource, ensure_no_live_wal, surface::QuerySurface,
+    Database, GuardSlot, SchemaCatalog, catalog::CatalogSource, ensure_no_live_wal,
+    surface::QuerySurface,
 };
 #[cfg(test)]
 use crate::work::format_timeout_seconds;
@@ -421,6 +422,8 @@ pub struct SandboxTableSchema {
 /// automatic index warnings can contain SQL text or private object names.
 #[derive(Debug, Clone)]
 pub struct ReadOnlySandbox {
+    /// Keep the source reservation while the sandbox can open new connections.
+    guard: GuardSlot,
     /// Target database file path.
     path: PathBuf,
     /// Open SQLite connection with `immutable=1`.
@@ -468,11 +471,10 @@ impl ReadOnlySandbox {
 
     /// Select exactly the given registered modules of `db`.
     pub fn new(db: &Database, modules: &[&str]) -> Result<Self> {
-        Ok(Self::from_surface(
-            db.path(),
-            db.is_immutable(),
-            db.query_surface(modules)?,
-        ))
+        let mut sandbox =
+            Self::from_surface(db.path(), db.is_immutable(), db.query_surface(modules)?);
+        sandbox.guard = db.0.guard.clone();
+        Ok(sandbox)
     }
 
     /// Discover the ordinary user tables of an independently authorized file.
@@ -515,6 +517,7 @@ impl ReadOnlySandbox {
     #[must_use]
     pub fn from_surface(path: impl Into<PathBuf>, immutable: bool, surface: QuerySurface) -> Self {
         Self {
+            guard: GuardSlot::default(),
             path: path.into(),
             limits: SandboxLimits::default(),
             immutable,
@@ -602,7 +605,7 @@ impl ReadOnlySandbox {
         if self.immutable {
             ensure_no_live_wal(&self.path)?;
         }
-        let musq_opts = Musq::new()
+        let mut musq_opts = Musq::new()
             .filename(&self.path)
             .read_only(true)
             .immutable(self.immutable)
@@ -613,6 +616,7 @@ impl ReadOnlySandbox {
             .pragma("cache_size", &options.cache_size_kib.to_string())
             .pragma("mmap_size", "0");
 
+        musq_opts.guard = self.guard.clone();
         Connection::connect_with(&musq_opts)
             .await
             .map_err(|err| redact_sqlite(err, SandboxStage::Open, None))

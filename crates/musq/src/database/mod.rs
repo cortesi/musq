@@ -36,6 +36,7 @@ pub use self::{
 use crate::{
     AutoVacuum, Connection, Error, JournalMode, Musq, Pool, Result, Synchronous, Transaction,
     TransactionBehavior,
+    musq::{GuardSlot, LifetimeGuard},
     query::{QueryExecutor, query, query_scalar},
 };
 
@@ -79,6 +80,8 @@ const CREATE_MODULES_TABLE_SQL: &str = "CREATE TABLE IF NOT EXISTS _musq_modules
 /// Configuration for opening a [`Database`] host.
 #[derive(Debug, Clone)]
 pub struct DatabaseOptions {
+    /// Resource to retain for each open with these options.
+    guard: Option<LifetimeGuard>,
     /// SQLite busy timeout (default: 60 seconds).
     pub busy_timeout: Duration,
     /// SQLite `PRAGMA cache_size` value (negative = KiB; default: `-8192`).
@@ -122,6 +125,7 @@ impl DatabaseOptions {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            guard: None,
             busy_timeout: DEFAULT_BUSY_TIMEOUT,
             cache_size_kib: DEFAULT_CACHE_SIZE_KIB,
             mmap_size_bytes: 0,
@@ -132,6 +136,23 @@ impl DatabaseOptions {
             stamp_header_if_fresh: false,
             require_recursive_triggers: false,
             writer_thread_name: DEFAULT_WRITER_THREAD_NAME.to_owned(),
+        }
+    }
+
+    /// Keep `guard` alive while these options or any database, pool, or worker
+    /// opened with them lives. A live registry entry keeps its first guard.
+    #[must_use]
+    pub fn lifetime_guard(mut self, guard: Arc<dyn Send + Sync>) -> Self {
+        self.guard = Some(LifetimeGuard(guard));
+        self
+    }
+
+    /// Apply the guard to a separate open, including a bootstrap or probe.
+    fn configuration(&self) -> Musq {
+        let musq = Musq::new();
+        match &self.guard {
+            Some(guard) => musq.lifetime_guard(guard.0.clone()),
+            None => musq,
         }
     }
 
@@ -230,6 +251,9 @@ impl DatabaseId {
 /// Shared inner state for a [`Database`] host.
 #[derive(Debug)]
 struct DatabaseInner {
+    /// The pool and writer share this slot even when they use different
+    /// settings.
+    guard: GuardSlot,
     /// Stable across clones of this handle.
     id: DatabaseId,
     /// Canonical filesystem path of the database file.
@@ -254,12 +278,24 @@ struct DatabaseInner {
 pub struct Database(Arc<DatabaseInner>);
 
 impl Database {
+    /// Install the first guard for this database, including its existing
+    /// workers. Return `false` if another guard already occupies the slot.
+    pub fn retain_lifetime_guard(&self, guard: Arc<dyn Send + Sync>) -> bool {
+        self.0.guard.set(LifetimeGuard(guard)).is_ok()
+    }
+
+    /// Return whether this database already retains a guard.
+    #[must_use]
+    pub fn has_lifetime_guard(&self) -> bool {
+        self.0.guard.get().is_some()
+    }
+
     /// Open or create a writable database at `path` with canonical WAL
     /// bootstrap and `_musq_modules` registry initialization.
     pub async fn open(path: impl AsRef<Path>, options: DatabaseOptions) -> Result<Self> {
         let path = path.as_ref();
         ensure_parent_dir(path)?;
-        bootstrap_new_wal_file(path, options.busy_timeout).await?;
+        bootstrap_new_wal_file(path, &options).await?;
 
         let musq = build_writable_musq(&options);
         let pool = musq.clone().open(path).await?;
@@ -296,13 +332,15 @@ impl Database {
             return Err(err);
         }
 
+        let guard = musq.guard.clone();
         let pool = if options.require_recursive_triggers {
             // Keep writes on the guarded writer connection.
             pool.close().await;
-            let read_musq = host_musq(&options)
+            let mut read_musq = host_musq(&options)
                 .read_only(true)
                 .foreign_keys(true)
                 .pragma("recursive_triggers", "ON");
+            read_musq.guard = guard.clone();
             read_musq.open(&canonical).await?
         } else {
             pool
@@ -313,6 +351,7 @@ impl Database {
             options.require_recursive_triggers,
         );
         Ok(Self(Arc::new(DatabaseInner {
+            guard,
             id: DatabaseId::new(),
             path: canonical,
             pool,
@@ -354,6 +393,7 @@ impl Database {
 
         let musq = host_musq(&options).read_only(true).immutable(immutable);
 
+        let guard = musq.guard.clone();
         let pool = musq.open(path).await?;
         let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
 
@@ -363,6 +403,7 @@ impl Database {
         }
 
         Ok(Self(Arc::new(DatabaseInner {
+            guard,
             id: DatabaseId::new(),
             path: canonical,
             pool,
@@ -732,7 +773,8 @@ fn build_writable_musq(options: &DatabaseOptions) -> Musq {
 /// Return the settings that each host, writable or read-only, takes from
 /// `options`: timeouts, pool size, and cache tuning.
 fn host_musq(options: &DatabaseOptions) -> Musq {
-    Musq::new()
+    options
+        .configuration()
         .busy_timeout(options.busy_timeout)
         .max_connections(options.max_connections)
         .acquire_timeout(options.acquire_timeout)
@@ -754,15 +796,16 @@ fn ensure_parent_dir(path: &Path) -> Result<()> {
 /// Apply `page_size = 4096`, `auto_vacuum = INCREMENTAL`, and
 /// `journal_mode = WAL` to a brand-new database file before its first page is
 /// written.
-async fn bootstrap_new_wal_file(path: &Path, busy_timeout: Duration) -> Result<()> {
+async fn bootstrap_new_wal_file(path: &Path, options: &DatabaseOptions) -> Result<()> {
     let existed = fs::metadata(path).is_ok_and(|meta| meta.len() > 0);
     if existed {
         return Ok(());
     }
 
-    let bootstrap = Musq::new()
+    let bootstrap = options
+        .configuration()
         .create_if_missing(true)
-        .busy_timeout(busy_timeout)
+        .busy_timeout(options.busy_timeout)
         .page_size(4096)
         .auto_vacuum(AutoVacuum::Incremental)
         .max_connections(1)
@@ -915,7 +958,8 @@ fn ensure_existing_nonempty_file(path: &Path) -> Result<()> {
 /// Open a one-connection read-only pool on `path`, to probe the file without
 /// writing to it.
 async fn open_probe(path: &Path, options: &DatabaseOptions) -> Result<Pool> {
-    Musq::new()
+    options
+        .configuration()
         .read_only(true)
         .busy_timeout(options.busy_timeout)
         .max_connections(1)
