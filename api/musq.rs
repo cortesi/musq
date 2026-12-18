@@ -1207,14 +1207,17 @@ impl Database {
     #[must_use]
     pub fn pool(&self) -> &Pool;
 
-    /// Return the combined [`QuerySurface`] union of every mounted or
-    /// registered module on this host handle.
-    #[must_use]
-    pub fn query_surface(&self) -> QuerySurface;
+    /// Select registered modules in the given order. A missing or repeated
+    /// identifier fails the whole selection.
+    pub fn query_surface(&self, modules: &[&str]) -> crate::Result<QuerySurface>;
 
     /// Register or replace a [`QuerySurface`] associated with `module_id` on
     /// this host handle (for example after read-only module discovery).
     pub fn register_query_surface(&self, module_id: impl Into<String>, surface: QuerySurface);
+
+    /// List registered module IDs without granting access to their surfaces.
+    #[must_use]
+    pub fn registered_surface_ids(&self) -> Vec<String>;
 
     /// Verify that module `M` is installed in `_musq_modules` with matching
     /// `TABLE_PREFIX` and an installed `schema_version` in
@@ -2637,9 +2640,13 @@ pub struct QuerySurface {
     pub prepare_hooks: Vec<SandboxPrepareHook>,
     /// Optional view and column descriptions keyed by lowercased view name.
     pub view_metadata: BTreeMap<String, ViewMetadata>,
+    /* private fields */
 }
 
 impl QuerySurface {
+    /// Declare one module's relations or project ordinary tables.
+    pub fn builder() -> QuerySurfaceBuilder;
+
     /// Return the host-supplied description for `column` of `view`, if present.
     #[must_use]
     pub fn column_description(&self, view: &str, column: &str) -> Option<&str>;
@@ -2695,6 +2702,10 @@ impl QuerySurface {
     /// `allowed_views`.
     pub fn retain_views(&mut self, predicate: impl FnMut(&str) -> bool);
 
+    /// Restrict this selection to the given names. The original stays
+    /// unchanged. Omit this call to select every public relation.
+    pub fn select(&self, names: &[&str]) -> crate::Result<Self>;
+
     /// Return the host-supplied description for `view`, if present.
     #[must_use]
     pub fn view_description(&self, view: &str) -> Option<&str>;
@@ -2730,6 +2741,14 @@ impl QuerySurface {
             + Sync
             + for<'a> Fn(&'a mut Connection, &'a str) -> BoxFuture<'a, crate::Result<()>>;
 
+    /// Compute this surface on the pinned connection. Declare the eligible
+    /// public names and metadata on `self`. The resolver supplies the complete
+    /// definitions for that snapshot. Its result cannot widen the selection.
+    #[must_use]
+    pub fn with_resolver<F>(self, resolver: F) -> Self
+    where
+        F: 'static + Send + Sync + for<'a> Fn(&'a Connection) -> BoxFuture<'a, crate::Result<Self>>;
+
     /// Register a stateless scalar SQL function on every sandbox connection
     /// and add its `name` to `allowed_functions`.
     #[must_use]
@@ -2746,6 +2765,78 @@ impl QuerySurface {
     /// Add a `CREATE TEMP VIEW ...` DDL script.
     #[must_use]
     pub fn with_temp_view(self, ddl: impl Into<String>) -> Self;
+}
+
+/// Declare the public and private relations of one owner. Compose owners with
+/// [`QuerySurface::union`]. Opening the selection checks its actual SQLite
+/// reads.
+#[derive(Default)]
+#[must_use]
+pub struct QuerySurfaceBuilder {/* private fields */}
+
+impl QuerySurfaceBuilder {
+    /// Validate local names. SQLite checks the selected database and all
+    /// cross-module dependencies when the sandbox opens the surface.
+    pub fn build(self) -> crate::Result<QuerySurface>;
+
+    /// Require the given module, table prefix and schema version.
+    pub fn module(self, id: impl Into<String>, prefix: impl Into<String>, version: u32) -> Self;
+
+    /// Register a scalar function callable only by this owner's views.
+    pub fn private_function(
+        self,
+        name: impl Into<String>,
+        arity: i32,
+        flags: FunctionFlags,
+        function: impl 'static + Fn(&[Value]) -> crate::Result<Value> + Send + Sync,
+    ) -> Self;
+
+    /// Grant other modules access to these private helpers through
+    /// [`Self::uses`].
+    pub fn provides(self, names: impl IntoIterator<Item = impl Into<String>>) -> Self;
+
+    /// Register a scalar function callable by the reader.
+    pub fn public_function(
+        self,
+        name: impl Into<String>,
+        arity: i32,
+        flags: FunctionFlags,
+        function: impl 'static + Fn(&[Value]) -> crate::Result<Value> + Send + Sync,
+    ) -> Self;
+
+    /// Register one public function that needs connection-local state.
+    pub fn public_function_hook<F>(self, name: impl Into<String>, hook: F) -> Self
+    where
+        F: 'static
+            + Send
+            + Sync
+            + for<'a> Fn(&'a mut Connection, &'a str) -> BoxFuture<'a, crate::Result<()>>;
+
+    /// Bind a non-NULL value as a private zero-argument function in trusted
+    /// SQL.
+    pub fn scope(self, name: impl Into<String>, value: Value) -> Self;
+
+    /// Restrict one or more previously declared projections before joins and
+    /// aggregation.
+    pub fn scope_tables(
+        self,
+        names: impl IntoIterator<Item = impl Into<String>>,
+        scope: Scope,
+    ) -> Self;
+
+    /// Begin a same-name projection of an ordinary table.
+    pub fn table(self, name: impl Into<String>) -> TableBuilder;
+
+    /// Declare reads of another module's public views or granted helpers.
+    pub fn uses(self, names: impl IntoIterator<Item = impl Into<String>>) -> Self;
+
+    /// Add a trusted script of TEMP view definitions. Names outside `exports`
+    /// stay private. Additional scripts can reference these views.
+    pub fn views(
+        self,
+        ddl: impl Into<String>,
+        exports: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self;
 }
 
 /// Hardened read-only SQL sandbox over a composed [`QuerySurface`].
@@ -2786,10 +2877,8 @@ impl ReadOnlySandbox {
     #[must_use]
     pub const fn limits(self, limits: SandboxLimits) -> Self;
 
-    /// Create a [`ReadOnlySandbox`] for `db`, unioning the [`QuerySurface`] of
-    /// every mounted or registered module on `db`.
-    #[must_use]
-    pub fn new(db: &Database) -> Self;
+    /// Select exactly the given registered modules of `db`.
+    pub fn new(db: &Database, modules: &[&str]) -> crate::Result<Self>;
 
     /// Return the target database path.
     #[must_use]
@@ -2812,6 +2901,10 @@ impl ReadOnlySandbox {
     /// or `PRAGMA` to sandboxed SQL. Returns [`SandboxError::Rejected`] when
     /// `name` is not allowlisted on this sandbox or does not exist in `temp`.
     pub async fn schema(&self, name: &str) -> crate::Result<SandboxTableSchema>;
+
+    /// Resolve the selection with the same checks as a query. The descriptor
+    /// identifies permissions, not the database instance or its content.
+    pub async fn selection(&self) -> crate::Result<Selection>;
 
     /// Return the active [`QuerySurface`].
     #[must_use]
@@ -2993,8 +3086,8 @@ impl SandboxLimits {
 }
 
 /// Async pre-authorizer connection hook executed on a fresh read-only sandbox
-/// connection before `TEMP` views, limits, and the SQLite authorizer are
-/// installed.
+/// connection after connection limits and before `TEMP` views, per-statement
+/// limits and the SQLite authorizer are installed.
 ///
 /// The hook receives the mutable [`Connection`] (opened read-only with full
 /// access to base tables before the authorizer is attached) and the SQL text
@@ -3105,7 +3198,8 @@ pub struct SandboxTableSchema {
     pub description: Option<String>,
     /// Projected columns in result order.
     pub columns: Vec<SandboxColumnInfo>,
-    /// `CREATE VIEW ...` SQL recorded in `temp.sqlite_schema`.
+    /// Public table shape. The implementation and its dependencies stay
+    /// private.
     pub sql: String,
 }
 
@@ -3129,6 +3223,37 @@ impl SchemaCatalog {
     /// SQL read from the file. The host chooses the expected version. Changes
     /// to comments and whitespace between tokens are permitted.
     pub async fn verify_ddl(&self, scope: DdlScope<'_>, trusted_ddl: &str) -> crate::Result<()>;
+}
+
+/// A row restriction on a trusted table projection.
+pub struct Scope(_);
+
+impl Scope {
+    /// Require equality to a non-NULL value, held on the connection.
+    #[must_use]
+    pub fn equal(column: impl Into<String>, value: Value) -> Self;
+
+    /// Use a trusted SQL expression. Refer to the table as `source`. Register
+    /// values with [`QuerySurfaceBuilder::scope`]. Never interpolate user
+    /// input.
+    #[must_use]
+    pub fn predicate(expression: impl Into<String>) -> Self;
+}
+
+/// Host-only identity of a resolved selection. Compare privately across opens.
+/// Scope values never enter SQL, discovery results or debug output.
+#[derive(Clone, Default, Eq, PartialEq)]
+pub struct Selection {/* private fields */}
+
+impl Selection {
+    /// Physical tables read by the selected relations, for trusted host checks.
+    /// Never publish this list through an untrusted SQL or metadata interface.
+    #[must_use]
+    pub fn base_tables(&self) -> &[String];
+
+    /// Public functions available on this connection after selection.
+    #[must_use]
+    pub fn public_functions(&self) -> &[String];
 }
 
 /// A token with its original spelling and byte offset.
@@ -3303,6 +3428,19 @@ pub enum Synchronous {
     Full,
     /// Extra synchronous mode.
     Extra,
+}
+
+/// Choose the columns of one same-name table projection.
+#[must_use]
+pub struct TableBuilder {/* private fields */}
+
+impl TableBuilder {
+    /// Expose every ordinary and generated column.
+    pub fn all_columns(self) -> QuerySurfaceBuilder;
+
+    /// Expose the named columns in the given order.
+    pub fn columns(self, names: impl IntoIterator<Item = impl Into<String>>)
+    -> QuerySurfaceBuilder;
 }
 
 /// UTF-8 text stored in a [`Value`].

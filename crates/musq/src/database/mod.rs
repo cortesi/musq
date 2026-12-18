@@ -23,9 +23,11 @@ pub use self::{
     registry::DatabaseRegistry,
     sandbox::{
         ReadOnlySandbox, SandboxColumnInfo, SandboxQueryOptions, SandboxQueryResult,
-        SandboxTableInfo, SandboxTableSchema, fleet_query, validate_single_statement,
+        SandboxTableInfo, SandboxTableSchema, Selection, fleet_query, validate_single_statement,
     },
-    surface::{QuerySurface, SandboxPrepareHook, ViewMetadata},
+    surface::{
+        QuerySurface, QuerySurfaceBuilder, SandboxPrepareHook, Scope, TableBuilder, ViewMetadata,
+    },
 };
 use crate::{
     AutoVacuum, Connection, Error, JournalMode, Musq, Pool, Result, Synchronous, Transaction,
@@ -519,16 +521,41 @@ impl Database {
         }
     }
 
-    /// Return the combined [`QuerySurface`] union of every mounted or
-    /// registered module on this host handle.
+    /// List registered module IDs without granting access to their surfaces.
     #[must_use]
-    pub fn query_surface(&self) -> QuerySurface {
+    pub fn registered_surface_ids(&self) -> Vec<String> {
+        self.0
+            .surfaces
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    /// Select registered modules in the given order. A missing or repeated
+    /// identifier fails the whole selection.
+    pub fn query_surface(&self, modules: &[&str]) -> Result<QuerySurface> {
+        if modules.is_empty() {
+            return Err(surface::invalid("empty module selection"));
+        }
         let guard = self
             .0
             .surfaces
             .read()
             .unwrap_or_else(PoisonError::into_inner);
-        QuerySurface::union(guard.values())
+        let mut selected = Vec::with_capacity(modules.len());
+        for (i, id) in modules.iter().enumerate() {
+            if modules[..i].contains(id) {
+                return Err(surface::invalid("repeated module selection"));
+            }
+            selected.push(
+                guard
+                    .get(*id)
+                    .ok_or_else(|| surface::invalid("unknown module selection"))?,
+            );
+        }
+        Ok(QuerySurface::union(selected))
     }
 
     /// Export a standalone, compacted SQLite archive to `dest_path`.

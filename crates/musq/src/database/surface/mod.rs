@@ -8,11 +8,23 @@ use std::{
 
 use futures_core::future::BoxFuture;
 
-use crate::{Connection, FunctionFlags, Result, Value};
+use crate::{Connection, FunctionFlags, Result, SchemaCatalog, Value};
+
+/// Trusted definitions grouped by module.
+mod builder;
+pub(super) use builder::{Declaration, invalid, unique};
+pub use builder::{QuerySurfaceBuilder, Scope, TableBuilder};
+
+/// Produce the complete surface for one pinned snapshot.
+type Resolver = Arc<
+    dyn for<'a> Fn(&'a Connection, &'a SchemaCatalog) -> BoxFuture<'a, Result<QuerySurface>>
+        + Send
+        + Sync,
+>;
 
 /// Async pre-authorizer connection hook executed on a fresh read-only sandbox
-/// connection before `TEMP` views, limits, and the SQLite authorizer are
-/// installed.
+/// connection after connection limits and before `TEMP` views, per-statement
+/// limits and the SQLite authorizer are installed.
 ///
 /// The hook receives the mutable [`Connection`] (opened read-only with full
 /// access to base tables before the authorizer is attached) and the SQL text
@@ -34,6 +46,12 @@ pub struct ViewMetadata {
 /// [`crate::ReadOnlySandbox`].
 #[derive(Clone, Default)]
 pub struct QuerySurface {
+    /// Immutable groups of trusted declarations.
+    pub(super) declarations: Vec<Arc<Declaration>>,
+    /// Inventory of the active snapshot, absent on an unresolved declaration.
+    pub(super) catalog: Option<Arc<SchemaCatalog>>,
+    /// A single resolver owns the snapshot selection.
+    resolvers: Vec<Resolver>,
     /// `CREATE TEMP VIEW ...` DDL scripts executed before authorizer
     /// installation.
     pub temp_views: Vec<String>,
@@ -68,11 +86,95 @@ impl QuerySurface {
         Self::default()
     }
 
+    /// Declare one module's relations or project ordinary tables.
+    pub fn builder() -> QuerySurfaceBuilder {
+        QuerySurfaceBuilder::default()
+    }
+
+    /// Compute this surface on the pinned connection. Declare the eligible
+    /// public names and metadata on `self`. The resolver supplies the complete
+    /// definitions for that snapshot. Its result cannot widen the selection.
+    #[must_use]
+    pub fn with_resolver<F>(self, resolver: F) -> Self
+    where
+        F: for<'a> Fn(&'a Connection) -> BoxFuture<'a, Result<Self>> + Send + Sync + 'static,
+    {
+        self.with_catalog_resolver(move |conn, _| resolver(conn))
+    }
+
+    /// Use the same pinned inventory for file discovery and ownership checks.
+    pub(super) fn with_catalog_resolver<F>(mut self, resolver: F) -> Self
+    where
+        F: for<'a> Fn(&'a Connection, &'a SchemaCatalog) -> BoxFuture<'a, Result<Self>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.resolvers.push(Arc::new(resolver));
+        self
+    }
+
+    /// Restrict this selection to the given names. The original stays
+    /// unchanged. Omit this call to select every public relation.
+    pub fn select(&self, names: &[&str]) -> Result<Self> {
+        let mut selected = Vec::with_capacity(names.len());
+        for name in names {
+            let Some(known) = self
+                .allowed_views
+                .iter()
+                .find(|v| v.eq_ignore_ascii_case(name))
+            else {
+                return Err(invalid("unknown or private relation in selection"));
+            };
+            selected.push(known.clone());
+        }
+        if selected.is_empty() || !unique(&selected) {
+            return Err(invalid("empty or duplicate selection"));
+        }
+        let mut result = self.clone();
+        result.retain_views(|name| selected.iter().any(|v| v == name));
+        result.allowed_views = selected;
+        Ok(result)
+    }
+
+    /// Resolve membership before any hook runs. A resolver cannot delegate.
+    pub(super) async fn resolve(&self, conn: &Connection) -> Result<Self> {
+        if self.declarations.is_empty() && self.resolvers.is_empty() {
+            return Ok(self.clone());
+        }
+        if conn.is_autocommit().await? {
+            crate::query("BEGIN").execute(conn).await?;
+        }
+        let catalog = SchemaCatalog::read_pinned(conn).await?;
+        let mut surface = match self.resolvers.as_slice() {
+            [] => self.clone(),
+            [resolver] => {
+                let complete = resolver(conn, &catalog).await?;
+                if !complete.resolvers.is_empty() {
+                    return Err(invalid("recursive surface resolver"));
+                }
+                let names: Vec<_> = self.allowed_views.iter().map(String::as_str).collect();
+                let mut selected = if names.is_empty() && complete.allowed_views.is_empty() {
+                    complete
+                } else {
+                    complete.select(&names)?
+                };
+                selected.view_metadata.extend(self.view_metadata.clone());
+                selected
+            }
+            _ => return Err(invalid("conflicting surface resolvers")),
+        };
+        surface.catalog = Some(Arc::new(catalog));
+        Ok(surface)
+    }
+
     /// Return `true` when this surface declares no views, tables, functions,
     /// hooks, or view metadata.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.temp_views.is_empty()
+        self.declarations.is_empty()
+            && self.resolvers.is_empty()
+            && self.temp_views.is_empty()
             && self.allowed_views.is_empty()
             && self.allowed_functions.is_empty()
             && self.prepare_hooks.is_empty()
@@ -251,6 +353,8 @@ impl QuerySurface {
     /// Merge `other` into `self`, deduplicating allowlist entries and combining
     /// view metadata.
     pub fn merge(&mut self, other: &Self) {
+        self.declarations.extend(other.declarations.iter().cloned());
+        self.resolvers.extend(other.resolvers.iter().cloned());
         self.temp_views.extend(other.temp_views.iter().cloned());
         for view in &other.allowed_views {
             push_unique_ascii_ci(&mut self.allowed_views, view.clone());

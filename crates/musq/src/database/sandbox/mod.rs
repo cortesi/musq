@@ -20,6 +20,10 @@ use crate::{
     bindings::Style, error::PrimaryErrCode, limits, query, query_as, quote_identifier, sql_tokens,
 };
 
+/// Checked declaration installation and recording authorizer.
+mod declarations;
+pub use declarations::Selection;
+
 /// Default maximum rows returned by [`ReadOnlySandbox::query`] and
 /// [`fleet_query`].
 pub const DEFAULT_SANDBOX_MAX_ROWS: usize = 1_000;
@@ -42,6 +46,8 @@ const BUILTIN_ALLOWED_FUNCTIONS: &[&str] = &[
     "avg",
     "char",
     "coalesce",
+    "concat",
+    "concat_ws",
     "count",
     "cume_dist",
     "date",
@@ -58,6 +64,7 @@ const BUILTIN_ALLOWED_FUNCTIONS: &[&str] = &[
     "json",
     "json_array",
     "json_array_length",
+    "json_error_position",
     "json_extract",
     "json_group_array",
     "json_group_object",
@@ -88,21 +95,27 @@ const BUILTIN_ALLOWED_FUNCTIONS: &[&str] = &[
     "rtrim",
     "sign",
     "strftime",
+    "string_agg",
     "substr",
     "substring",
     "sum",
     "time",
+    "timediff",
     "total",
     "trim",
     "typeof",
     "unicode",
+    "unhex",
+    "unistr",
+    "unistr_quote",
     "unixepoch",
     "upper",
 ];
 
 /// Built-in allowlist of safe read-only SQLite table-valued functions
 /// (eponymous virtual tables).
-const BUILTIN_ALLOWED_TABLE_FUNCTIONS: &[&str] = &["json_each", "json_tree"];
+const BUILTIN_ALLOWED_TABLE_FUNCTIONS: &[&str] =
+    &["json_each", "json_tree", "jsonb_each", "jsonb_tree"];
 
 /// Bounds and runtime limits for [`ReadOnlySandbox::query`] and
 /// [`fleet_query`]. Each per-statement SQLite limit must be positive.
@@ -268,7 +281,8 @@ pub struct SandboxTableSchema {
     pub description: Option<String>,
     /// Projected columns in result order.
     pub columns: Vec<SandboxColumnInfo>,
-    /// `CREATE VIEW ...` SQL recorded in `temp.sqlite_schema`.
+    /// Public table shape. The implementation and its dependencies stay
+    /// private.
     pub sql: String,
 }
 
@@ -293,16 +307,13 @@ pub struct ReadOnlySandbox {
 }
 
 impl ReadOnlySandbox {
-    /// Create a [`ReadOnlySandbox`] for `db`, unioning the [`QuerySurface`] of
-    /// every mounted or registered module on `db`.
-    #[must_use]
-    pub fn new(db: &Database) -> Self {
-        Self {
-            path: db.path().to_path_buf(),
-            immutable: db.is_immutable(),
-            limits: SandboxLimits::default(),
-            surface: db.query_surface(),
-        }
+    /// Select exactly the given registered modules of `db`.
+    pub fn new(db: &Database, modules: &[&str]) -> Result<Self> {
+        Ok(Self::from_surface(
+            db.path(),
+            db.is_immutable(),
+            db.query_surface(modules)?,
+        ))
     }
 
     /// Create a [`ReadOnlySandbox`] for `path` using an explicit
@@ -325,6 +336,21 @@ impl ReadOnlySandbox {
         self
     }
 
+    /// Resolve the selection with the same checks as a query. The descriptor
+    /// identifies permissions, not the database instance or its content.
+    pub async fn selection(&self) -> Result<Selection> {
+        let options = SandboxQueryOptions::new();
+        let deadline = QueryDeadline::start(options.timeout);
+        let mut conn = self.open_conn(&options).await?;
+        let outcome = async {
+            let surface = self.surface.resolve(&conn).await?;
+            let schema = open_query_surface(&mut conn, &surface, "", deadline).await?;
+            Ok(schema.access.selection.clone())
+        }
+        .await;
+        conn.close().await?;
+        outcome
+    }
     /// Return the target database path.
     #[must_use]
     pub fn path(&self) -> &Path {
@@ -412,7 +438,8 @@ impl ReadOnlySandbox {
         }
 
         let mut conn = self.open_conn(&SandboxQueryOptions::new()).await?;
-        let outcome = introspect_allowed_tables(&mut conn, &self.surface).await;
+        let surface = self.surface.resolve(&conn).await?;
+        let outcome = introspect_allowed_tables(&mut conn, &surface).await;
         conn.close().await.ok();
         outcome
     }
@@ -435,7 +462,8 @@ impl ReadOnlySandbox {
         };
 
         let mut conn = self.open_conn(&SandboxQueryOptions::new()).await?;
-        let outcome = introspect_allowed_schema(&mut conn, &self.surface, allowed_name).await;
+        let surface = self.surface.resolve(&conn).await?;
+        let outcome = introspect_allowed_schema(&mut conn, &surface, allowed_name).await;
         conn.close().await.ok();
         outcome
     }
@@ -634,22 +662,20 @@ fn inspect_statement(sql: &str, max_variable: u32) -> Result<Vec<CteDef>> {
 }
 
 /// The pass of a sandbox query that an [`AuthorizerPolicy`] decides for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Pass {
     /// The names pass. Each `TEMP` view is a stub that reads no table, so no
     /// read that SQLite reports comes from the body of a view of the surface.
     /// The name of a view as the accessor of a read gives no right.
     Names,
-    /// The run pass, with the real views. A read whose accessor is an allowed
-    /// view is a read of that view.
-    Run,
+    /// Verified edges of the real views.
+    Run(Arc<declarations::Access>),
 }
 
 /// Authorizer allowlists derived from a [`QuerySurface`] and the active query's
 /// `WITH` clauses.
 struct AuthorizerPolicy {
-    /// The pass that this policy decides for.
-    pass: Pass,
+    /// Absent during the names pass.
+    access: Option<Arc<declarations::Access>>,
     /// Lowercased `TEMP` view names exposed to queries.
     allowed_views: Vec<String>,
     /// Lowercased SQL function names allowed in expressions.
@@ -660,9 +686,6 @@ struct AuthorizerPolicy {
     /// Lowercased CTE names safe to authorize for SQLite's unflattened-CTE
     /// empty-column probes (`db_name == None && arg2 == ""`).
     readable_cte_names: Vec<String>,
-    /// Lowercased `main` table names already authorized through an allowlisted
-    /// `TEMP` view during the active statement prepare.
-    view_authorized_tables: Mutex<Vec<String>>,
     /// First authorizer denial observed during the active statement prepare.
     denied: Arc<Mutex<Option<SandboxDenial>>>,
 }
@@ -697,36 +720,16 @@ impl AuthorizerPolicy {
             }
         }
         Self {
-            pass,
+            access: match pass {
+                Pass::Names => None,
+                Pass::Run(access) => Some(access),
+            },
             allowed_views,
             allowed_functions,
             cte_names,
             readable_cte_names,
-            view_authorized_tables: Mutex::new(Vec::new()),
             denied,
         }
-    }
-
-    /// Record a `main` table name that was explicitly authorized via an
-    /// allowlisted `TEMP` view during this prepare.
-    fn record_view_authorized_table(&self, table: &str) {
-        let mut guard = self
-            .view_authorized_tables
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if !contains_ascii_ci(&guard, table) {
-            guard.push(table.to_ascii_lowercase());
-        }
-    }
-
-    /// Return `true` if `table` was already authorized via an allowlisted
-    /// `TEMP` view during this prepare.
-    fn is_view_authorized_table(&self, table: &str) -> bool {
-        let guard = self
-            .view_authorized_tables
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        contains_ascii_ci(&guard, table)
     }
 
     /// Evaluate one SQLite authorizer callback invocation.
@@ -742,7 +745,13 @@ impl AuthorizerPolicy {
             ActionCode::Select | ActionCode::Recursive => AuthResult::Ok,
             ActionCode::Read => self.authorize_read(arg1, arg2, db_name, trigger_or_view),
             ActionCode::Function => {
-                if arg2.is_some_and(|func| contains_ascii_ci(&self.allowed_functions, func)) {
+                if arg2.is_some_and(|func| {
+                    contains_ascii_ci(&self.allowed_functions, func)
+                        || self
+                            .access
+                            .as_ref()
+                            .is_some_and(|access| access.function(func, trigger_or_view))
+                }) {
                     AuthResult::Ok
                 } else {
                     AuthResult::Deny
@@ -794,37 +803,19 @@ impl AuthorizerPolicy {
             && arg1.is_some_and(|name| contains_ascii_ci(&self.allowed_views, name));
         let reading_builtin_table_func =
             matches!(db_name, Some("main") | None) && arg1.is_some_and(is_builtin_table_function);
-        // The names pass gives no right to an accessor. There an accessor
-        // with the name of a view is a CTE of the statement, or a view that
-        // has no stub.
-        let via_allowed_view = self.pass == Pass::Run
-            && trigger_or_view.is_some_and(|view| contains_ascii_ci(&self.allowed_views, view));
-
-        if via_allowed_view
-            && db_name == Some("main")
-            && let Some(table) = arg1
-        {
-            self.record_view_authorized_table(table);
-        }
-
         let in_outer_or_cte_context =
             trigger_or_view.is_none_or(|ctx| contains_ascii_ci(&self.cte_names, ctx));
         let reading_cte = db_name.is_none()
             && arg2 == Some("")
             && in_outer_or_cte_context
             && arg1.is_some_and(|name| contains_ascii_ci(&self.readable_cte_names, name));
-        let flattened_view_or_count_probe = db_name == Some("main")
-            && arg2 == Some("")
-            && in_outer_or_cte_context
-            && self.pass == Pass::Run
-            && arg1.is_some_and(|table| self.is_view_authorized_table(table));
-
         if reading_allowed_temp_view
             || counting_allowed_view
             || reading_builtin_table_func
-            || via_allowed_view
+            || self.access.as_ref().is_some_and(|access| {
+                arg1.is_some_and(|table| access.read(db_name, table, arg2, trigger_or_view))
+            })
             || reading_cte
-            || flattened_view_or_count_probe
         {
             AuthResult::Ok
         } else {
@@ -840,8 +831,20 @@ fn allowed_function_names(surface: &QuerySurface) -> Vec<String> {
         .iter()
         .map(|name| (*name).to_owned())
         .collect();
-    if surface.allowed_functions.is_empty() {
-        return names;
+    for d in &surface.declarations {
+        if !d
+            .exports
+            .iter()
+            .any(|name| contains_ascii_ci(&surface.allowed_views, name))
+        {
+            continue;
+        }
+        names.extend(
+            d.functions
+                .iter()
+                .filter(|f| f.public)
+                .map(|f| f.name.to_ascii_lowercase()),
+        );
     }
     names.extend(
         surface
@@ -855,14 +858,14 @@ fn allowed_function_names(surface: &QuerySurface) -> Vec<String> {
 }
 
 /// Return `true` for a built-in allowlisted SQLite table-valued function.
-fn is_builtin_table_function(name: &str) -> bool {
+pub(super) fn is_builtin_table_function(name: &str) -> bool {
     BUILTIN_ALLOWED_TABLE_FUNCTIONS
         .iter()
         .any(|func| func.eq_ignore_ascii_case(name))
 }
 
 /// Return `true` for `_musq_modules` or any `sqlite_*` catalog table.
-fn is_forbidden_catalog_table(name: &str) -> bool {
+pub(super) fn is_forbidden_catalog_table(name: &str) -> bool {
     name.eq_ignore_ascii_case("_musq_modules")
         || name
             .as_bytes()
@@ -881,6 +884,8 @@ fn contains_ascii_ci(haystack: &[String], needle: &str) -> bool {
 /// Schema names inspected on a sandbox connection before attaching the
 /// authorizer.
 struct SandboxSchemaNames {
+    /// Permissions from verified direct and indirect reads.
+    access: Arc<declarations::Access>,
     /// Persistent `main` table names (used to distinguish nested CTEs from
     /// unqualified `main` table reads).
     main_tables: Vec<String>,
@@ -917,6 +922,7 @@ async fn run_prepare_hooks(
     sql_hint: &str,
     deadline: Option<QueryDeadline>,
 ) -> Result<()> {
+    declarations::functions(conn, surface, sql_hint).await?;
     for hook in &surface.prepare_hooks {
         deadline.map_or(Ok(()), QueryDeadline::check)?;
         hook(conn, sql_hint).await?;
@@ -969,7 +975,7 @@ async fn read_surface_names(
     conn: &Connection,
     surface: &QuerySurface,
 ) -> Result<SandboxSchemaNames> {
-    let main_tables = reject_colliding_main_objects(conn, &surface.allowed_views).await?;
+    let access = Arc::new(declarations::validate(conn, surface).await?);
     let temp_views: Vec<String> =
         query_as::<(String,)>("SELECT name FROM temp.sqlite_schema WHERE type = 'view'")
             .fetch_all(conn)
@@ -977,7 +983,9 @@ async fn read_surface_names(
             .into_iter()
             .map(|(name,)| name)
             .collect();
+    let main_tables = reject_colliding_main_objects(conn, &temp_views).await?;
     Ok(SandboxSchemaNames {
+        access,
         main_tables,
         temp_views,
     })
@@ -1025,15 +1033,15 @@ async fn introspect_view_schema(
     surface: &QuerySurface,
     view_name: &str,
 ) -> Result<Option<SandboxTableSchema>> {
-    let entry: Option<(String, String)> = query_as(
-        "SELECT name, sql FROM temp.sqlite_schema
+    let entry: Option<(String,)> = query_as(
+        "SELECT name FROM temp.sqlite_schema
          WHERE type = 'view' AND lower(name) = lower(?1)",
     )
     .bind(view_name)
     .fetch_optional(conn)
     .await?;
 
-    let Some((actual_name, sql)) = entry else {
+    let Some((actual_name,)) = entry else {
         return Ok(None);
     };
 
@@ -1043,7 +1051,14 @@ async fn introspect_view_schema(
     for row in col_rows {
         let col_name: String = row.get_value("name")?;
         let raw_type: Option<String> = row.get_value("type")?;
-        let data_type = raw_type.filter(|ty| !ty.trim().is_empty());
+        // Keep ordinary type names. Stored comments and expressions are
+        // private implementation text, even inside a declared type.
+        let data_type = raw_type.filter(|ty| {
+            !ty.trim().is_empty()
+                && ty.bytes().all(|c| {
+                    c.is_ascii_alphanumeric() || matches!(c, b' ' | b'_' | b'(' | b')' | b',')
+                })
+        });
         let description = surface
             .column_description(&actual_name, &col_name)
             .map(ToOwned::to_owned);
@@ -1054,6 +1069,21 @@ async fn introspect_view_schema(
         });
     }
 
+    let definitions: Vec<_> = columns
+        .iter()
+        .map(|column| {
+            let name = quote_identifier(&column.name);
+            match &column.data_type {
+                Some(ty) => format!("{name} {}", quote_identifier(ty)),
+                None => name,
+            }
+        })
+        .collect();
+    let sql = format!(
+        "CREATE TABLE {} ({});",
+        quote_identifier(&actual_name),
+        definitions.join(", ")
+    );
     Ok(Some(SandboxTableSchema {
         description: surface
             .view_description(&actual_name)
@@ -1483,6 +1513,8 @@ async fn query_in_two_passes(
     // The trusted steps change the `TEMP` schema with `query_only` off. From
     // their end `query_only` is on, also when one of them fails. The failure
     // of a step is the error, also when the restore fails after it.
+    let resolved = surface.resolve(conn).await?;
+    let surface = &resolved;
     let checked = check_statement(conn, surface, sql, &last_denial, options, deadline).await;
     let restored = restore_query_only(conn).await;
     let (schema, cte_defs) = checked?;
@@ -1499,7 +1531,7 @@ async fn query_in_two_passes(
         &cte_defs,
         &schema.main_tables,
         Arc::clone(&last_denial),
-        Pass::Run,
+        Pass::Run(schema.access),
     );
     let columns = compile_one_statement(conn, policy, sql, &last_denial, deadline)
         .await?
@@ -2589,16 +2621,12 @@ mod tests {
         options: &SandboxQueryOptions,
         deadline: QueryDeadline,
     ) -> anyhow::Result<(crate::Result<()>, bool)> {
-        let mut conn = Connection::connect_with(musq).await?;
+        let conn = Connection::connect_with(musq).await?;
         query(VERDICT_SCHEMA).execute(&conn).await?;
         let surface = QuerySurface::new().with_allowed_views(["v_items", "v_top"]);
-        let schema = open_query_surface(
-            &mut conn,
-            &surface,
-            sql,
-            QueryDeadline::start(DEFAULT_SANDBOX_TIMEOUT),
-        )
-        .await?;
+        // Isolate the names-pass retry from the inventory scan, which may
+        // itself time out on a zero-duration connection.
+        let main_tables = ["items".to_owned(), "secrets".to_owned(), "tally".to_owned()];
         let top =
             |texts: Vec<(String, String)>| texts.into_iter().find(|(name, _)| name == "v_top");
         let before = top(temp_view_texts(&conn).await?);
@@ -2607,7 +2635,7 @@ mod tests {
             AuthorizerPolicy::from_surface_for_query(
                 &surface,
                 &[],
-                &schema.main_tables,
+                &main_tables,
                 Arc::clone(&last_denial),
                 pass,
             )

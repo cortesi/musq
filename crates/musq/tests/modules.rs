@@ -1157,7 +1157,7 @@ mod tests {
         // Empty batch succeeds without mutating surfaces or `_musq_modules`.
         assert!(db.mount_all([]).await?.is_empty());
         assert!(db.mounted_modules().await?.is_empty());
-        assert!(db.query_surface().is_empty());
+        assert!(db.registered_surface_ids().is_empty());
 
         let records = db
             .mount_all([ModuleMount::new(ModC), ModuleMount::new(ModD)])
@@ -1166,7 +1166,11 @@ mod tests {
         assert_eq!(records[0].module_id, ModC::ID);
         assert_eq!(records[1].module_id, ModD::ID);
 
-        let surface = db.query_surface();
+        assert!(db.query_surface(&[]).is_err());
+        assert!(db.query_surface(&[ModC::ID, "missing"]).is_err());
+        assert!(db.query_surface(&[ModD::ID, ModD::ID]).is_err());
+        assert_eq!(db.query_surface(&[ModC::ID])?.allowed_views, ["v_c_tags"]);
+        let surface = db.query_surface(&[ModC::ID, ModD::ID])?;
         assert_eq!(surface.allowed_views, ["v_c_tags", "v_d_links"]);
 
         db.write(async |tx| {
@@ -1181,7 +1185,7 @@ mod tests {
         .await?;
 
         // Sandbox sees both post-commit QuerySurfaces immediately.
-        let sandbox = ReadOnlySandbox::new(&db);
+        let sandbox = ReadOnlySandbox::new(&db, &[ModC::ID, ModD::ID])?;
         let result = sandbox
             .query(
                 "SELECT t.name, l.label FROM v_c_tags t JOIN v_d_links l ON l.tag_id = t.id",
@@ -1232,7 +1236,7 @@ mod tests {
             "read pool must not see uncommitted ModA before transaction commits"
         );
         assert!(
-            db.query_surface().is_empty(),
+            db.registered_surface_ids().is_empty(),
             "ModA QuerySurface must not register before transaction commits"
         );
 
@@ -1241,7 +1245,7 @@ mod tests {
         assert_eq!(records.len(), 2);
         assert_eq!(db.mounted_modules().await?.len(), 2);
         assert_eq!(
-            db.query_surface().allowed_views,
+            db.query_surface(&[ModA::ID, ModPaused::ID])?.allowed_views,
             ["v_a_items", "v_p_events"]
         );
 
@@ -1262,7 +1266,7 @@ mod tests {
             Error::Module(ModuleError::InvalidPrefix { .. })
         ));
         assert!(db.mounted_modules().await?.is_empty());
-        assert!(db.query_surface().is_empty());
+        assert!(db.registered_surface_ids().is_empty());
 
         // Intra-batch prefix conflicts (exact, shorter, longer) roll back ModA.
         for conflicting in [
@@ -1285,7 +1289,7 @@ mod tests {
                     .await?;
             assert_eq!(a_exists, 0);
             assert!(db.mounted_modules().await?.is_empty());
-            assert!(db.query_surface().is_empty());
+            assert!(db.registered_surface_ids().is_empty());
         }
 
         // DDL syntax error on second module rolls back ModA and surfaces.
@@ -1301,7 +1305,7 @@ mod tests {
                 .await?;
         assert_eq!(leftover, 0);
         assert!(db.mounted_modules().await?.is_empty());
-        assert!(db.query_surface().is_empty());
+        assert!(db.registered_surface_ids().is_empty());
 
         // Schema ownership violations on second module roll back ModA.
         assert!(matches!(
@@ -1317,7 +1321,7 @@ mod tests {
             Error::Module(ModuleError::SchemaViolation { .. })
         ));
         assert!(db.mounted_modules().await?.is_empty());
-        assert!(db.query_surface().is_empty());
+        assert!(db.registered_surface_ids().is_empty());
 
         // Reversed dependency order rolls back cleanly.
         assert!(matches!(
@@ -1327,7 +1331,7 @@ mod tests {
             Error::Module(ModuleError::DependencyMissing { .. })
         ));
         assert!(db.mounted_modules().await?.is_empty());
-        assert!(db.query_surface().is_empty());
+        assert!(db.registered_surface_ids().is_empty());
 
         db.close().await?;
         Ok(())
@@ -1347,7 +1351,7 @@ mod tests {
 
         // Re-open fresh handle (no surfaces registered yet).
         let db = Database::open(&db_path, DatabaseOptions::new()).await?;
-        assert!(db.query_surface().is_empty());
+        assert!(db.registered_surface_ids().is_empty());
 
         // Downgrade on second module rejects without registering ModA's
         // surface.
@@ -1361,7 +1365,7 @@ mod tests {
                 ..
             })
         ));
-        assert!(db.query_surface().is_empty());
+        assert!(db.registered_surface_ids().is_empty());
         assert_eq!(db.verify_module::<ModBV2>().await?.schema_version, 2);
 
         // Unsupported migration on second module rejects without leaking
@@ -1376,12 +1380,12 @@ mod tests {
                 ..
             })
         ));
-        assert!(db.query_surface().is_empty());
+        assert!(db.registered_surface_ids().is_empty());
 
         // Mounting ModC succeeds and registers v_c_tags; a later failing batch
         // preserves ModC's surface and does not leak ModA's surface.
         db.mount(ModC).await?;
-        assert_eq!(db.query_surface().allowed_views, ["v_c_tags"]);
+        assert_eq!(db.query_surface(&[ModC::ID])?.allowed_views, ["v_c_tags"]);
 
         assert!(matches!(
             db.mount_all([ModuleMount::new(ModA), ModuleMount::new(ModBadDdl)])
@@ -1389,7 +1393,7 @@ mod tests {
                 .unwrap_err(),
             Error::Sqlite(_)
         ));
-        assert_eq!(db.query_surface().allowed_views, ["v_c_tags"]);
+        assert_eq!(db.query_surface(&[ModC::ID])?.allowed_views, ["v_c_tags"]);
         assert!(db.module_record(ModBadDdl::ID).await?.is_none());
 
         db.close().await?;
@@ -1454,7 +1458,11 @@ mod tests {
             .await?;
         assert_eq!(upgraded[1].schema_version, 2);
         assert_eq!(upgraded[2].module_id, ModC::ID);
-        assert_eq!(db.query_surface().allowed_views, ["v_a_items", "v_c_tags"]);
+        assert_eq!(
+            db.query_surface(&[ModA::ID, ModBV2::ID, ModC::ID])?
+                .allowed_views,
+            ["v_a_items", "v_c_tags"]
+        );
 
         db.close().await?;
         Ok(())
@@ -1474,19 +1482,22 @@ mod tests {
         // Re-open and mount [ModC, ModD]: preserves ModC's installed_at and
         // installs ModD atomically.
         let db = Database::open(&db_path, DatabaseOptions::new()).await?;
-        assert!(db.query_surface().is_empty());
+        assert!(db.registered_surface_ids().is_empty());
         let first_batch = db
             .mount_all([ModuleMount::new(ModC), ModuleMount::new(ModD)])
             .await?;
         assert_eq!(first_batch[0].installed_at, rec_c.installed_at);
-        assert_eq!(db.query_surface().allowed_views, ["v_c_tags", "v_d_links"]);
+        assert_eq!(
+            db.query_surface(&[ModC::ID, ModD::ID])?.allowed_views,
+            ["v_c_tags", "v_d_links"]
+        );
         db.close().await?;
 
         // Re-open again: both modules are already installed, so mount_all takes
         // the read-pool fast path without waiting on a held writer and restores
         // all QuerySurfaces.
         let db = Database::open(&db_path, DatabaseOptions::new()).await?;
-        assert!(db.query_surface().is_empty());
+        assert!(db.registered_surface_ids().is_empty());
 
         let (release, hold) = hold_writer(&db).await;
         let reopened = timeout(
@@ -1496,12 +1507,15 @@ mod tests {
         .await
         .expect("all-done mount_all waited for the writer")?;
         assert_eq!(reopened, first_batch);
-        assert_eq!(db.query_surface().allowed_views, ["v_c_tags", "v_d_links"]);
+        assert_eq!(
+            db.query_surface(&[ModC::ID, ModD::ID])?.allowed_views,
+            ["v_c_tags", "v_d_links"]
+        );
 
         release.send(()).ok();
         hold.await??;
 
-        let sandbox = ReadOnlySandbox::new(&db);
+        let sandbox = ReadOnlySandbox::new(&db, &[ModC::ID, ModD::ID])?;
         let result = sandbox
             .query(
                 "SELECT (SELECT COUNT(*) FROM v_c_tags) + (SELECT COUNT(*) FROM v_d_links)",

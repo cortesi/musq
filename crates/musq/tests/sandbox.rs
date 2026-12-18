@@ -224,7 +224,7 @@ mod tests {
     async fn misspelled_binding_does_not_reuse_another_value() -> anyhow::Result<()> {
         let dir = tempdir()?;
         let db = seed_db(&dir.path().join("names.db"), "bindings").await?;
-        let sandbox = ReadOnlySandbox::new(&db);
+        let sandbox = ReadOnlySandbox::new(&db, &[ModA::ID, ModB::ID])?;
         let params = BTreeMap::from([
             (
                 "trcae".to_owned(),
@@ -273,7 +273,7 @@ mod tests {
     async fn strict_bindings_use_the_slots_of_the_authorized_statement() -> anyhow::Result<()> {
         let dir = tempdir()?;
         let db = seed_db(&dir.path().join("slots.db"), "slots").await?;
-        let sandbox = ReadOnlySandbox::new(&db);
+        let sandbox = ReadOnlySandbox::new(&db, &[ModA::ID, ModB::ID])?;
         let opts = SandboxQueryOptions::new();
         let named = SandboxBindings::named([
             ("@z".into(), integer(1)),
@@ -327,7 +327,7 @@ mod tests {
     async fn strict_bindings_reject_mixed_styles_gaps_and_unused_inputs() -> anyhow::Result<()> {
         let dir = tempdir()?;
         let db = seed_db(&dir.path().join("bad.db"), "bad").await?;
-        let sandbox = ReadOnlySandbox::new(&db);
+        let sandbox = ReadOnlySandbox::new(&db, &[ModA::ID, ModB::ID])?;
         let opts = SandboxQueryOptions::new();
         let one = SandboxBindings::Positional(vec![integer(1)]);
         let two = SandboxBindings::Positional(vec![integer(1), integer(2)]);
@@ -378,7 +378,7 @@ mod tests {
         let dir = tempdir()?;
         let path = dir.path().join("part.db");
         let db = seed_db(&path, "fleet").await?;
-        let surface = db.query_surface();
+        let surface = db.query_surface(&[ModA::ID, ModB::ID])?;
         db.close().await?;
         let args = SandboxBindings::Positional(vec![integer(31)]);
         let opts = SandboxQueryOptions::new();
@@ -408,7 +408,7 @@ mod tests {
         let db_path = dir.path().join("sandbox.db");
         let db = seed_db(&db_path, "db1").await?;
 
-        let sandbox = ReadOnlySandbox::new(&db);
+        let sandbox = ReadOnlySandbox::new(&db, &[ModA::ID, ModB::ID])?;
         let mut params = BTreeMap::new();
         params.insert(
             "min_id".to_owned(),
@@ -458,7 +458,7 @@ mod tests {
         let dir = tempdir()?;
         let db_path = dir.path().join("blocked.db");
         let db = seed_db(&db_path, "blk").await?;
-        let sandbox = ReadOnlySandbox::new(&db);
+        let sandbox = ReadOnlySandbox::new(&db, &[ModA::ID, ModB::ID])?;
         let empty = SandboxBindings::None;
         let opts = SandboxQueryOptions::new();
 
@@ -512,8 +512,8 @@ mod tests {
         ] {
             let err = hard_sandbox.query(sql, &empty, &opts).await.unwrap_err();
             assert!(
-                matches!(err, Error::Sandbox(SandboxError::Denied(_))),
-                "expected hard denial for `{sql}`, got: {err:?}"
+                matches!(err, Error::Sandbox(SandboxError::Rejected(_))),
+                "expected rejection of missing TEMP definition for `{sql}`, got: {err:?}"
             );
         }
 
@@ -526,7 +526,7 @@ mod tests {
         let dir = tempdir()?;
         let db_path = dir.path().join("caps.db");
         let db = seed_db(&db_path, "cap").await?;
-        let sandbox = ReadOnlySandbox::new(&db);
+        let sandbox = ReadOnlySandbox::new(&db, &[ModA::ID, ModB::ID])?;
         let empty = SandboxBindings::None;
 
         // Row cap truncation.
@@ -600,7 +600,7 @@ mod tests {
         let db2 = seed_db(&p2, "second").await?;
         db2.export_archive(&arch2).await?;
 
-        let surface = db1.query_surface();
+        let surface = db1.query_surface(&[ModA::ID, ModB::ID])?;
         db1.close().await?;
         db2.close().await?;
 
@@ -660,7 +660,7 @@ mod tests {
         let short = dir.path().join("two.db");
         let db1 = seed_db(&long, "first").await?;
         let db2 = seed_db(&short, "second").await?;
-        let surface = db1.query_surface();
+        let surface = db1.query_surface(&[ModA::ID, ModB::ID])?;
         db1.close().await?;
         db2.close().await?;
 
@@ -698,7 +698,7 @@ mod tests {
         json_params.insert("id".to_owned(), json!(2));
         let values = json_bindings(&json_params)?;
 
-        let sandbox = ReadOnlySandbox::new(&db);
+        let sandbox = ReadOnlySandbox::new(&db, &[ModA::ID, ModB::ID])?;
         let res = sandbox
             .query(
                 "SELECT id, name FROM v_a_items WHERE id = :id",
@@ -775,7 +775,7 @@ mod tests {
         })
         .await?;
 
-        let sandbox = ReadOnlySandbox::new(&db);
+        let sandbox = ReadOnlySandbox::new(&db, &[ModA::ID, ModB::ID])?;
         for sql in [
             "SELECT internal_secret FROM main.v_a_items",
             "SELECT 1 FROM main.v_a_items",
@@ -800,7 +800,7 @@ mod tests {
         let db1 = seed_db(&p1, "e1").await?;
         let db2 = seed_db(&p2, "e2").await?;
 
-        let sandbox = ReadOnlySandbox::new(&db1);
+        let sandbox = ReadOnlySandbox::new(&db1, &[ModA::ID, ModB::ID])?;
         let empty = SandboxBindings::None;
         let res = sandbox
             .query(
@@ -824,7 +824,7 @@ mod tests {
         assert!(capped_zero.truncated);
         assert_eq!(capped_zero.columns, ["id", "name"]);
 
-        let surface = db1.query_surface();
+        let surface = db1.query_surface(&[ModA::ID, ModB::ID])?;
         db1.close().await?;
         db2.close().await?;
 
@@ -853,7 +853,8 @@ mod tests {
             .with_temp_view("CREATE TEMP VIEW v_wf_runs AS SELECT id, name FROM main.a_items;")
             .with_allowed_view("v_wf_runs")
             .describe_view("v_wf_runs", "Internal workflow runs");
-        let mut surface = QuerySurface::union([&db.query_surface(), &wf_surface]);
+        let mut surface =
+            QuerySurface::union([&db.query_surface(&[ModA::ID, ModB::ID])?, &wf_surface]);
         surface = surface.describe_view("v_a_items", "Public items");
 
         surface.retain_views(|name| !name.starts_with("v_wf_"));
@@ -945,8 +946,371 @@ mod tests {
         }
         assert_eq!(
             sandbox.allowed_table_functions(),
-            &["json_each", "json_tree"]
+            &["json_each", "json_tree", "jsonb_each", "jsonb_tree"]
         );
+    }
+
+    #[tokio::test]
+    async fn supported_sql_functions_return_the_advertised_types() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let (db, sandbox) = seed_docs_sandbox(&dir.path().join("functions.db")).await?;
+        let options = SandboxQueryOptions::new();
+        let inputs = &SandboxBindings::None;
+        let result = sandbox
+            .query(
+                r#"SELECT concat('a', NULL, 'b'), concat_ws('/', 'a', NULL, 'b'),
+                      string_agg(id, ',' ORDER BY id DESC), unhex('00AF'), unhex('invalid'),
+                      unistr('\0041'), unistr_quote(char(10)), json_error_position('['),
+                      timediff('2025-03-03', '2025-03-01')
+               FROM v_docs"#,
+                inputs,
+                &options,
+            )
+            .await?;
+        let row = &result.rows[0];
+        assert_eq!(row[0].text()?, "ab");
+        assert_eq!(row[1].text()?, "a/b");
+        assert_eq!(row[2].text()?, "2,1");
+        assert_eq!(row[3].blob()?, [0, 175]);
+        assert!(matches!(row[4], Value::Null { .. }));
+        assert_eq!(row[5].text()?, "A");
+        assert!(row[6].text()?.starts_with("unistr("));
+        assert!(row[7].int64()? > 0);
+        assert_eq!(row[8].text()?, "+0000-00-02 00:00:00.000");
+        for name in ["jsonb_each", "jsonb_tree"] {
+            let sql = format!("SELECT typeof(value) FROM {name}('[[1,2]]') WHERE type = 'array'");
+            let result = sandbox.query(&sql, inputs, &options).await?;
+            assert_eq!(result.rows[0][0].text()?, "blob");
+            let sql = format!("WITH {name} AS (SELECT 1) SELECT * FROM {name}");
+            assert!(sandbox.query(&sql, inputs, &options).await.is_err());
+        }
+        for bad in [
+            "SELECT concat()",
+            "SELECT concat_ws(',')",
+            "SELECT string_agg('a')",
+            "SELECT unhex()",
+            "SELECT unistr('a', 'b')",
+            "SELECT unistr_quote()",
+            "SELECT json_error_position()",
+            "SELECT timediff('yesterday')",
+            "SELECT * FROM jsonb_each('[')",
+            "SELECT * FROM jsonb_tree('[')",
+        ] {
+            assert!(sandbox.query(bad, inputs, &options).await.is_err(), "{bad}");
+        }
+        db.close().await?;
+        Ok(())
+    }
+
+    /// A helper with a scope and a second, unrelated public relation.
+    fn owner_scope(id: i64) -> Result<QuerySurface> {
+        QuerySurface::builder()
+            .module(ModA::ID, ModA::TABLE_PREFIX, ModA::SCHEMA_VERSION)
+            .views(
+                "CREATE TEMP VIEW permitted AS
+                       WITH sliced AS (SELECT id, name FROM main.a_items WHERE id = chosen_id())
+                       SELECT id, name FROM sliced;
+                    CREATE TEMP VIEW visible AS SELECT name FROM permitted;",
+                ["visible"],
+            )
+            .provides(["permitted"])
+            .scope("chosen_id", integer(id))
+            .build()
+    }
+
+    /// The consumer declares its reads of private helpers explicitly.
+    fn consumer_scope(sql: &str) -> Result<QuerySurface> {
+        QuerySurface::builder()
+            .module(ModB::ID, ModB::TABLE_PREFIX, ModB::SCHEMA_VERSION)
+            .views(format!("CREATE TEMP VIEW joined AS {sql}"), ["joined"])
+            .uses(["permitted"])
+            .build()
+    }
+
+    #[tokio::test]
+    async fn scoped_tables_pin_membership_before_aggregation() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("tables.db");
+        let db = seed_db(&path, "scoped").await?;
+        let build = |value| {
+            QuerySurface::builder()
+                .table("a_items")
+                .columns(["name"])
+                .table("b_tags")
+                .all_columns()
+                .scope_tables(["a_items"], musq::Scope::equal("id", value))
+                .build()
+        };
+        assert!(build(Value::Null { type_info: None }).is_err());
+        let full = build(integer(3))?;
+        assert!(full.select(&[]).is_err());
+        assert!(full.select(&["a_items", "A_ITEMS"]).is_err());
+        assert!(full.select(&["a_secrets"]).is_err());
+        let narrowed = full.select(&["A_ITEMS"])?;
+        let sandbox = ReadOnlySandbox::from_surface(&path, false, narrowed);
+        let opts = SandboxQueryOptions::new();
+        for (sql, n) in [
+            ("SELECT count(*) FROM a_items", 1),
+            ("SELECT count(*) FROM a_items WHERE 0", 0),
+            (
+                "WITH c AS (SELECT * FROM a_items) SELECT count(*) FROM c",
+                1,
+            ),
+        ] {
+            let row = sandbox.query(sql, &SandboxBindings::None, &opts).await?;
+            assert_eq!(row.rows[0][0].int64()?, n);
+        }
+        let row = sandbox
+            .query("SELECT * FROM a_items", &SandboxBindings::None, &opts)
+            .await?;
+        assert_eq!(row.columns, ["name"]);
+        assert_eq!(row.rows[0][0].text()?, "scoped-item-3");
+        for sql in [
+            "SELECT id FROM a_items",
+            "SELECT count(*) FROM main.a_items",
+            "SELECT count(*) FROM main.b_tags",
+            "SELECT count(*) FROM b_tags",
+            "SELECT _musq_scope_a_items()",
+        ] {
+            let result = sandbox.query(sql, &SandboxBindings::None, &opts).await;
+            assert!(result.is_err(), "{sql}: {result:?}");
+        }
+        let selected = sandbox.selection().await?;
+        assert_eq!(selected.base_tables(), ["a_items"]);
+        let all = ReadOnlySandbox::from_surface(&path, false, full);
+        assert!(all.selection().await? != selected);
+        let other =
+            ReadOnlySandbox::from_surface(&path, false, build(integer(1))?.select(&["a_items"])?);
+        assert!(other.selection().await? != selected);
+        db.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scoped_helpers_and_private_functions_enforce_ownership() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("module.db");
+        let db = seed_db(&path, "owner").await?;
+        let owner = owner_scope(2)?;
+        let consumer = consumer_scope(
+            "SELECT p.id, p.name, t.tag FROM permitted AS p JOIN main.b_tags t ON p.id = t.item_id",
+        )?;
+        let surface = QuerySurface::union([&owner, &consumer]).select(&["joined"])?;
+        assert!(surface.select(&["permitted"]).is_err());
+        let sandbox = ReadOnlySandbox::from_surface(&path, false, surface);
+        assert!(!sandbox.allowed_functions().iter().any(|n| n == "chosen_id"));
+        assert_eq!(
+            sandbox.selection().await?.base_tables(),
+            ["a_items", "b_tags"]
+        );
+        assert_eq!(sandbox.tables().await?.len(), 1);
+        let ddl = sandbox.schema("joined").await?.sql;
+        assert!(!ddl.contains("permitted") && !ddl.contains("chosen_id"));
+        let opts = SandboxQueryOptions::new();
+        let rows = sandbox
+            .query("SELECT * FROM joined", &SandboxBindings::None, &opts)
+            .await?
+            .rows;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0][1].text()?, "owner-item-2");
+        for sql in [
+            "SELECT count(*) FROM joined",
+            "SELECT count(*) FROM joined AS permitted",
+            "WITH c AS (SELECT * FROM joined) SELECT count(*) FROM c",
+        ] {
+            let row = sandbox.query(sql, &SandboxBindings::None, &opts).await?;
+            assert_eq!(row.rows[0][0].int64()?, 1);
+        }
+        for sql in [
+            "SELECT * FROM permitted",
+            "SELECT count(*) FROM permitted",
+            "SELECT count(*) FROM visible",
+            "SELECT count(*) FROM main.a_items JOIN joined",
+            "SELECT chosen_id()",
+            "SELECT (SELECT chosen_id()) FROM joined",
+            "SELECT chosen_id() FROM joined AS permitted",
+            "WITH permitted AS (SELECT chosen_id()) SELECT * FROM permitted",
+            "WITH sliced AS (SELECT chosen_id()) SELECT * FROM sliced",
+        ] {
+            let result = sandbox.query(sql, &SandboxBindings::None, &opts).await;
+            assert!(
+                matches!(result, Err(Error::Sandbox(_))),
+                "{sql}: {result:?}"
+            );
+        }
+        db.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scoped_declarations_reject_invalid_dependencies_before_any_query() -> anyhow::Result<()>
+    {
+        let dir = tempdir()?;
+        let path = dir.path().join("invalid.db");
+        let db = seed_db(&path, "no").await?;
+        let owner = owner_scope(1)?;
+        for sql in [
+            "SELECT * FROM main.a_items",
+            "SELECT count(*) FROM main.a_items",
+            "WITH c AS (SELECT * FROM main.a_items) SELECT * FROM c",
+            "SELECT * FROM visible",
+            "SELECT chosen_id() AS secret",
+            "SELECT * FROM joined",
+            "SELECT * FROM missing",
+        ] {
+            let consumer = consumer_scope(sql)?;
+            let surface = QuerySurface::union([&owner, &consumer]);
+            let sandbox = ReadOnlySandbox::from_surface(&path, false, surface);
+            let result = sandbox
+                .query(
+                    "SELECT 1",
+                    &SandboxBindings::None,
+                    &SandboxQueryOptions::new(),
+                )
+                .await;
+            assert!(result.is_err(), "{sql}: {result:?}");
+            assert!(sandbox.tables().await.is_err());
+        }
+        db.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scoped_constant_projection_preserves_counts_without_direct_probes()
+    -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("constant.db");
+        let db = seed_db(&path, "constant").await?;
+        let scoped = QuerySurface::builder()
+            .views(
+                "CREATE TEMP VIEW v_ones AS SELECT 1 AS one FROM main.a_items;
+                    CREATE TEMP VIEW v_false AS SELECT 1 AS one FROM main.a_items WHERE 0;",
+                ["v_ones", "v_false"],
+            )
+            .build()?;
+        let sandbox = ReadOnlySandbox::from_surface(&path, false, scoped);
+        let opts = SandboxQueryOptions::new();
+        let inputs = &SandboxBindings::None;
+        for (sql, expected) in [
+            ("SELECT count(*) FROM v_ones", 5),
+            ("SELECT count(*) FROM v_false", 0),
+            ("SELECT EXISTS(SELECT 1 FROM v_ones)", 1),
+            ("SELECT EXISTS(SELECT 1 FROM v_false)", 0),
+            ("SELECT count(*) FROM v_ones a, v_ones b", 25),
+        ] {
+            let result = sandbox.query(sql, inputs, &opts).await?;
+            assert_eq!(result.rows[0][0].int64()?, expected, "{sql}");
+        }
+        for sql in [
+            "SELECT count(*) FROM v_ones, main.a_items",
+            "SELECT EXISTS(SELECT 1 FROM main.a_items) FROM v_ones",
+            "SELECT (SELECT count(*) FROM main.a_items) FROM v_false",
+        ] {
+            let result = sandbox.query(sql, inputs, &opts).await;
+            assert!(
+                matches!(result, Err(Error::Sandbox(SandboxError::Denied(_)))),
+                "{sql}: {result:?}"
+            );
+        }
+        db.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scoped_resolver_pins_membership_before_hooks_and_survives_a_write()
+    -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("membership.db");
+        let db = seed_db(&path, "initial").await?;
+        let writer = db.clone();
+        let surface = QuerySurface::new()
+            .with_allowed_view("visible")
+            .with_resolver(move |conn| {
+                let writer = writer.clone();
+                Box::pin(async move {
+                    assert!(!conn.is_autocommit().await?);
+                    let (id,): (i64,) = query_as("SELECT id FROM main.a_items ORDER BY id LIMIT 1")
+                        .fetch_one(conn)
+                        .await?;
+                    writer
+                        .write(async move |tx| {
+                            query("UPDATE a_items SET name = 'changed' WHERE id = ?")
+                                .bind(id)
+                                .execute(&**tx)
+                                .await?;
+                            Ok::<_, Error>(())
+                        })
+                        .await?;
+                    owner_scope(id)
+                })
+            });
+        let sandbox = ReadOnlySandbox::from_surface(&path, false, surface);
+        for expected in ["initial-item-1", "changed"] {
+            let rows = sandbox
+                .query(
+                    "SELECT name FROM visible",
+                    &SandboxBindings::None,
+                    &SandboxQueryOptions::new(),
+                )
+                .await?
+                .rows;
+            assert_eq!(rows[0][0].text()?, expected);
+        }
+        db.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scoped_function_registry_prunes_excluded_owners_and_rejects_overloads()
+    -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("functions.db");
+        let db = seed_db(&path, "functions").await?;
+        let core = QuerySurface::builder()
+            .table("a_items")
+            .all_columns()
+            .build()?;
+        let other = QuerySurface::builder()
+            .table("b_tags")
+            .all_columns()
+            .public_function_hook("other", |_, _| panic!("excluded hook ran"))
+            .build()?;
+        let surface = QuerySurface::union([&core, &other]).select(&["a_items"])?;
+        let sandbox = ReadOnlySandbox::from_surface(&path, false, surface);
+        let selection = sandbox.selection().await?;
+        assert!(
+            !selection
+                .public_functions()
+                .iter()
+                .any(|name| name == "other")
+        );
+        assert!(
+            selection
+                .public_functions()
+                .iter()
+                .any(|name| name == "concat")
+        );
+        let flags = FunctionFlags::default();
+        assert!(
+            QuerySurface::builder()
+                .public_function("f", 0, flags, |_| Ok(integer(0)))
+                .private_function("F", 1, flags, |_| Ok(integer(1)))
+                .build()
+                .is_err()
+        );
+        let conflict = QuerySurface::builder()
+            .table("a_items")
+            .all_columns()
+            .public_function("length", 0, flags, |_| Ok(integer(0)))
+            .build()?;
+        assert!(
+            ReadOnlySandbox::from_surface(&path, false, conflict)
+                .selection()
+                .await
+                .is_err()
+        );
+        db.close().await?;
+        Ok(())
     }
 
     #[tokio::test]
@@ -1111,7 +1475,7 @@ mod tests {
         let dir = tempdir()?;
         let db_path = dir.path().join("denied_funcs.db");
         let db = seed_db(&db_path, "df").await?;
-        let sandbox = ReadOnlySandbox::new(&db);
+        let sandbox = ReadOnlySandbox::new(&db, &[ModA::ID, ModB::ID])?;
         let empty = SandboxBindings::None;
         let opts = SandboxQueryOptions::new();
 
@@ -1171,7 +1535,7 @@ mod tests {
         let db = seed_db(&dir.path().join("catalog.db"), "cat").await?;
 
         let surface = db
-            .query_surface()
+            .query_surface(&[ModA::ID, ModB::ID])?
             .with_temp_view(
                 "CREATE TEMP VIEW v_computed AS
                  SELECT id, lower(name) AS lower_name, b_shout(name) AS shouted
@@ -1216,7 +1580,8 @@ mod tests {
             items_schema.description.as_deref(),
             Some("Public items catalog.")
         );
-        assert!(items_schema.sql.contains("CREATE VIEW v_a_items"));
+        assert!(items_schema.sql.starts_with(r#"CREATE TABLE "v_a_items""#));
+        assert!(!items_schema.sql.contains("main."));
         assert_eq!(
             items_schema.columns,
             vec![
@@ -1263,7 +1628,7 @@ mod tests {
     async fn host_catalog_refuses_non_allowlisted_and_missing_views() -> anyhow::Result<()> {
         let dir = tempdir()?;
         let db = seed_db(&dir.path().join("catalog_refuse.db"), "cat").await?;
-        let sandbox = ReadOnlySandbox::new(&db);
+        let sandbox = ReadOnlySandbox::new(&db, &[ModA::ID, ModB::ID])?;
 
         for forbidden in [
             "a_items",
@@ -1291,7 +1656,7 @@ mod tests {
             false,
             QuerySurface::new().with_allowed_view("v_ghost"),
         );
-        assert!(missing_ddl.tables().await?.is_empty());
+        assert!(missing_ddl.tables().await.is_err());
         assert!(matches!(
             missing_ddl.schema("v_ghost").await.unwrap_err(),
             Error::Sandbox(SandboxError::Rejected(_))
@@ -1537,7 +1902,8 @@ mod tests {
         let wf_surface = QuerySurface::new()
             .with_temp_view("CREATE TEMP VIEW v_wf_runs AS SELECT id, name FROM main.a_items;")
             .with_allowed_view("v_wf_runs");
-        let mut surface = QuerySurface::union([&db.query_surface(), &wf_surface]);
+        let mut surface =
+            QuerySurface::union([&db.query_surface(&[ModA::ID, ModB::ID])?, &wf_surface]);
         surface.retain_views(|name| !name.starts_with("v_wf_"));
         let sandbox = ReadOnlySandbox::from_surface(db.path(), false, surface);
         let empty = SandboxBindings::None;
@@ -1603,7 +1969,7 @@ mod tests {
     async fn a_cte_in_any_spelling_cannot_take_the_name_of_an_allowed_view() -> anyhow::Result<()> {
         let dir = tempdir()?;
         let db = seed_db(&dir.path().join("cte_spelling.db"), "spell").await?;
-        let sandbox = ReadOnlySandbox::new(&db);
+        let sandbox = ReadOnlySandbox::new(&db, &[ModA::ID, ModB::ID])?;
         let opts = SandboxQueryOptions::new();
 
         let spellings = [
@@ -1667,7 +2033,7 @@ mod tests {
     async fn a_variable_cannot_hide_a_second_statement() -> anyhow::Result<()> {
         let dir = tempdir()?;
         let db = seed_db(&dir.path().join("hidden.db"), "decoded").await?;
-        let sandbox = ReadOnlySandbox::new(&db);
+        let sandbox = ReadOnlySandbox::new(&db, &[ModA::ID, ModB::ID])?;
         let opts = SandboxQueryOptions::new();
         let named = SandboxBindings::Named(BTreeMap::from([
             ("a(')".to_owned(), Value::Null { type_info: None }),
@@ -1749,14 +2115,16 @@ mod tests {
         })
         .await?;
         // A hook of the surface leaves a TEMP table that no view shows.
-        let surface = db.query_surface().with_prepare_hook(|conn, _sql| {
-            Box::pin(async move {
-                query("CREATE TEMP TABLE t_private AS SELECT 'decoded-temp' AS payload")
-                    .execute(&*conn)
-                    .await?;
-                Ok(())
-            })
-        });
+        let surface = db
+            .query_surface(&[ModA::ID, ModB::ID])?
+            .with_prepare_hook(|conn, _sql| {
+                Box::pin(async move {
+                    query("CREATE TEMP TABLE t_private AS SELECT 'decoded-temp' AS payload")
+                        .execute(&*conn)
+                        .await?;
+                    Ok(())
+                })
+            });
         let sandbox = ReadOnlySandbox::from_surface(db.path(), false, surface);
         let empty = SandboxBindings::None;
         let opts = SandboxQueryOptions::new();
@@ -1823,24 +2191,33 @@ mod tests {
         Ok(())
     }
 
+    /// Views used to compare the sandbox with ordinary SQLite.
+    fn comparison_views() -> QuerySurface {
+        QuerySurface::new()
+            .with_temp_view(
+                "CREATE TEMP VIEW v_ones AS SELECT 1 AS one FROM main.a_items;
+                 CREATE TEMP VIEW v_missing AS SELECT id FROM main.a_items
+                      WHERE EXISTS (SELECT 1 FROM main.b_tags);
+                 CREATE TEMP VIEW v_total AS SELECT count(*) AS total FROM main.a_items;
+                 CREATE TEMP VIEW v_part AS SELECT id, name FROM main.a_items WHERE id <= 2;
+                 CREATE TEMP VIEW v_top AS SELECT id FROM main.a_items ORDER BY id DESC LIMIT 3;
+                 CREATE TEMP VIEW v_pairs AS
+                     SELECT a.id AS id, a.name AS name, b.tag AS tag
+                     FROM main.a_items AS a JOIN main.b_tags AS b ON b.item_id = a.id;",
+            )
+            .with_allowed_views(["v_ones", "v_missing", "v_total", "v_part"])
+            .with_allowed_view("v_top")
+            .with_allowed_view("v_pairs")
+    }
+
     /// The sandbox changes no result: each statement that names only the
     /// views gives the rows that it gives on a connection without a sandbox.
     #[tokio::test]
     async fn a_statement_over_the_views_gives_the_rows_of_plain_sqlite() -> anyhow::Result<()> {
         let dir = tempdir()?;
         let db = seed_db(&dir.path().join("same.db"), "same").await?;
-        let part = QuerySurface::new()
-            .with_temp_view(
-                "CREATE TEMP VIEW v_part AS SELECT id, name FROM main.a_items WHERE id <= 2;
-                 CREATE TEMP VIEW v_top AS SELECT id FROM main.a_items ORDER BY id DESC LIMIT 3;
-                 CREATE TEMP VIEW v_pairs AS
-                     SELECT a.id AS id, a.name AS name, b.tag AS tag
-                     FROM main.a_items AS a JOIN main.b_tags AS b ON b.item_id = a.id;",
-            )
-            .with_allowed_view("v_part")
-            .with_allowed_view("v_top")
-            .with_allowed_view("v_pairs");
-        let surface = QuerySurface::union([&db.query_surface(), &part]);
+        let part = comparison_views();
+        let surface = QuerySurface::union([&db.query_surface(&[ModA::ID, ModB::ID])?, &part]);
         let sandbox = ReadOnlySandbox::from_surface(db.path(), false, surface.clone());
 
         // The same views on a connection with no authorizer.
@@ -1851,6 +2228,10 @@ mod tests {
         }
 
         let statements = [
+            "SELECT one FROM v_ones",
+            "SELECT count(*) FROM v_ones",
+            "SELECT total FROM v_total",
+            "SELECT id FROM v_missing ORDER BY id",
             "SELECT id, name FROM v_a_items ORDER BY id",
             "SELECT * FROM v_part ORDER BY id DESC",
             "SELECT count(*) FROM v_a_items",
@@ -1937,7 +2318,7 @@ mod tests {
         let dir = tempdir()?;
         let db_path = dir.path().join("structured_denial.db");
         let db = seed_db(&db_path, "sd").await?;
-        let sandbox = ReadOnlySandbox::new(&db);
+        let sandbox = ReadOnlySandbox::new(&db, &[ModA::ID, ModB::ID])?;
         let empty = SandboxBindings::None;
         let opts = SandboxQueryOptions::new();
 
@@ -2031,14 +2412,16 @@ mod tests {
         let opts = SandboxQueryOptions::new();
 
         ensure_no_live_wal(&db_path).expect_err("live WAL sidecars refused");
-        let imm_live = ReadOnlySandbox::from_surface(&db_path, true, db.query_surface());
+        let imm_live =
+            ReadOnlySandbox::from_surface(&db_path, true, db.query_surface(&[ModA::ID, ModB::ID])?);
         let wal_err = imm_live.query("SELECT 1", &empty, &opts).await.unwrap_err();
         assert!(matches!(wal_err, Error::Configuration(_)), "{wal_err:?}");
 
         let archive = dir.path().join("archive.db");
         db.export_archive(&archive).await?;
         ensure_no_live_wal(&archive)?;
-        let imm_archive = ReadOnlySandbox::from_surface(&archive, true, db.query_surface());
+        let imm_archive =
+            ReadOnlySandbox::from_surface(&archive, true, db.query_surface(&[ModA::ID, ModB::ID])?);
         let res = imm_archive
             .query("SELECT count(*) FROM v_a_items", &empty, &opts)
             .await?;
