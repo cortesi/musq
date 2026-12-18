@@ -2,15 +2,19 @@
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
-    use musq::{
-        CardinalityError, Error, FunctionFlags, Musq, QueryCompletion, QuerySurface,
-        ReadOnlySandbox, SandboxBindings, SandboxCancellation, SandboxError, SandboxQueryOptions,
-        SandboxWorkLimits, Value, WorkResource, fleet_query, query,
+    use std::{
+        path::Path,
+        sync::atomic::{AtomicBool, Ordering},
     };
+
     #[cfg(feature = "json")]
-    use musq::{QueryPart, json, json_query_cost};
+    use musq::json;
+    use musq::{
+        BorrowedValue, CardinalityError, Error, FunctionFlags, Musq, QueryCompletion, QueryPart,
+        QuerySurface, ReadOnlySandbox, SandboxBindings, SandboxCancellation, SandboxError,
+        SandboxQueryOptions, SandboxRejection, SandboxWorkLimits, Value, WorkResource, fleet_query,
+        json_query_cost, query,
+    };
 
     async fn sample(path: &Path, ddl: &str) -> anyhow::Result<()> {
         let pool = Musq::new().create_if_missing(true).open(path).await?;
@@ -27,6 +31,99 @@ mod tests {
             dir,
             ReadOnlySandbox::from_surface(&path, false, QuerySurface::new()),
         ))
+    }
+
+    #[tokio::test]
+    async fn raw_explanations_are_rejected() -> anyhow::Result<()> {
+        let (_dir, sandbox) = fixture().await?;
+        for sql in [
+            "EXPLAIN SELECT 1",
+            "/* comment */ explain QUERY PLAN SELECT 1",
+        ] {
+            let args = &SandboxBindings::None;
+            let options = &SandboxQueryOptions::new();
+            for result in [
+                sandbox.query(sql, args, options).await,
+                sandbox.explain(sql, args, options).await,
+            ] {
+                assert!(matches!(
+                    result,
+                    Err(Error::Sandbox(SandboxError::Rejected(
+                        SandboxRejection::Explain
+                    )))
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn explain_filters_details_before_cost_and_restores_query_shape() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("plan.db");
+        sample(
+            &path,
+            "CREATE TABLE private_data(private_key INTEGER);
+                       CREATE INDEX private_index ON private_data(private_key);
+                       INSERT INTO private_data VALUES (7)",
+        )
+        .await?;
+        let first = AtomicBool::new(true);
+        let surface = QuerySurface::new()
+            .with_temp_view(
+                "CREATE TEMP VIEW permitted AS SELECT private_key AS id FROM main.private_data",
+            )
+            .with_allowed_view("permitted")
+            .with_prepare_hook(move |_, hint, _| {
+                if first.swap(false, Ordering::Relaxed) {
+                    assert!(hint.is_empty());
+                }
+                Box::pin(async { Ok(()) })
+            });
+        let sandbox = ReadOnlySandbox::from_surface(&path, false, surface);
+        let options = SandboxQueryOptions::new().cost(|part| {
+            if let QueryPart::Cell {
+                value: BorrowedValue::Text(text),
+                ..
+            } = part
+            {
+                assert_eq!(text, "SEARCH");
+            }
+            json_query_cost(part)
+        });
+        let sql = "SELECT id FROM permitted WHERE id = ?";
+        let args = SandboxBindings::Positional(vec![Value::Integer {
+            value: 7,
+            type_info: None,
+        }]);
+        let result = sandbox.explain(sql, &args, &options).await?;
+        assert_eq!(result.columns, ["id", "parent", "notused", "detail"]);
+        assert_eq!(result.rows[0][3].text()?, "SEARCH");
+        assert!(result.stats.vm_steps > 0);
+        let ordinary = sandbox.query(sql, &args, &options).await?;
+        assert_eq!(ordinary.columns, ["id"]);
+        assert_eq!(ordinary.rows[0][0].int64()?, 7);
+        let none = &SandboxBindings::None;
+        assert!(matches!(
+            sandbox.explain(sql, none, &options).await,
+            Err(Error::Sandbox(SandboxError::Binding(_)))
+        ));
+        let private = sandbox
+            .explain("SELECT private_key FROM private_data", none, &options)
+            .await
+            .unwrap_err();
+        assert!(!format!("{private:?}").contains("private_"));
+        let invalid = "  SELECT 'é', FROM permitted";
+        let err = sandbox.explain(invalid, none, &options).await.unwrap_err();
+        assert!(
+            matches!(err, Error::Sandbox(SandboxError::Sqlite(failure)) if failure.offset == invalid.find("FROM"))
+        );
+        let truncated = sandbox
+            .explain(sql, &args, &options.clone().max_rows(0))
+            .await?;
+        assert_eq!(truncated.completion, QueryCompletion::RowLimit);
+        assert!(truncated.rows.is_empty());
+        Ok(())
     }
 
     #[tokio::test]
@@ -334,20 +431,31 @@ mod tests {
         let arrays = sandbox.query(&sql, args, &options).await?;
         assert_eq!(arrays.rows.len(), 1000);
         assert_eq!(arrays.completion, QueryCompletion::Complete);
-        assert!(serde_json::to_vec(&arrays.rows_as_json())?.len() <= arrays.estimated_bytes);
+        let fields = |row: &[Value]| {
+            let Value::Blob { value, .. } = &row[2] else {
+                panic!("expected binary")
+            };
+            [
+                serde_json::json!(row[0].int64().unwrap()),
+                serde_json::json!(row[1].text().unwrap()),
+                serde_json::json!(format!("{value:x}")),
+            ]
+        };
+        let values: Vec<_> = arrays.rows.iter().map(|row| fields(row)).collect();
+        assert!(serde_json::to_vec(&values)?.len() <= arrays.estimated_bytes);
         let objects = sandbox
             .query(&sql, args, &options.unique_names(true).cost(object_cost))
             .await?;
         assert_eq!(objects.completion, QueryCompletion::ByteLimit);
         let rows: Vec<_> = objects
-            .rows_as_json()
-            .into_iter()
+            .rows
+            .iter()
             .map(|row| {
                 objects
                     .columns
                     .iter()
                     .cloned()
-                    .zip(row)
+                    .zip(fields(row))
                     .collect::<serde_json::Map<_, _>>()
             })
             .collect();

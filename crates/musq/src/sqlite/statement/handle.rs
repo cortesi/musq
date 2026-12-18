@@ -54,6 +54,22 @@ impl StatementHandle {
         SqliteError::new(unsafe { self.db_handle() })
     }
 
+    /// Check the compiled mode independently of SQL spelling.
+    pub(crate) fn is_explain(&self) -> bool {
+        // SAFETY: This handle owns a live statement.
+        unsafe { ffi::stmt_isexplain(self.ptr.as_ptr()) }
+    }
+
+    /// Change the mode of a reset statement under the current authorizer.
+    pub(super) fn explain(&mut self) -> StdResult<(), SqliteError> {
+        // SAFETY: The worker has exclusive access after reset and before step.
+        if unsafe { ffi::stmt_explain(self.ptr.as_ptr()) } == libsqlite3_sys::SQLITE_OK {
+            Ok(())
+        } else {
+            Err(self.last_error())
+        }
+    }
+
     /// Return the number of columns in the result set.
     pub(crate) fn column_count(&self) -> usize {
         // https://sqlite.org/c3ref/column_count.html

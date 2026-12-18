@@ -1,21 +1,14 @@
 //! Composable read-only SQL sandbox and multi-file `fleet_query`.
 
-#[cfg(feature = "json")]
-use std::collections::BTreeMap;
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
-#[cfg(feature = "json")]
-use serde_json::{Number as JsonNumber, Value as JsonValue};
-
 use super::{
     Database, SchemaCatalog, catalog::CatalogSource, ensure_no_live_wal, surface::QuerySurface,
 };
-#[cfg(feature = "json")]
-use crate::Text;
 #[cfg(test)]
 use crate::work::format_timeout_seconds;
 use crate::{
@@ -23,8 +16,12 @@ use crate::{
     QueryPart, Result, SandboxBindings, SandboxCancellation, SandboxDenial, SandboxError,
     SandboxFailure, SandboxFailureKind, SandboxLimits, SandboxRejection, SandboxRow, SandboxStage,
     SandboxWork, SandboxWorkLimits, SqlTokenKind, SqliteLimit, StatementStats, TransactionBehavior,
-    Value, bindings::Style, bounded::CappedRows, error::PrimaryErrCode, json_query_cost, limits,
-    query, query_as, quote_identifier, sql_tokens, work::timeout_error,
+    Value,
+    bindings::Style,
+    bounded::{CappedRows, ReadMode},
+    error::PrimaryErrCode,
+    json_query_cost, limits, query, query_as, quote_identifier, sql_tokens,
+    work::timeout_error,
 };
 
 /// Checked declaration installation and recording authorizer.
@@ -329,19 +326,6 @@ pub struct SandboxQueryResult {
     pub limits: QueryLimits,
 }
 
-impl SandboxQueryResult {
-    /// Convert every row into JSON values (blobs rendered as lowercase hex).
-    #[cfg(feature = "json")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "json")))]
-    #[must_use]
-    pub fn rows_as_json(&self) -> Vec<Vec<JsonValue>> {
-        self.rows
-            .iter()
-            .map(|row| row.iter().map(value_to_json).collect())
-            .collect()
-    }
-}
-
 /// Summary metadata for one allowlisted view exposed by a [`ReadOnlySandbox`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SandboxTableInfo {
@@ -565,7 +549,27 @@ impl ReadOnlySandbox {
         options: &SandboxQueryOptions,
     ) -> Result<SandboxQueryResult> {
         let work = SandboxWork::new(options);
-        let rows = CappedRows::new(options, &work, false)?;
+        let rows = CappedRows::new(options, &work, ReadMode::Query)?;
+        work.run(self.query_with_work(sql, params, options, &work, rows))
+            .await?
+            .finish()
+    }
+
+    /// Explain one authorized read with the bindings and limits of
+    /// [Self::query].
+    ///
+    /// SQLite returns `id`, `parent`, `notused` and `detail`. The detail
+    /// contains only a fixed operation name or `OTHER`. Setup hooks receive an
+    /// empty SQL hint so they can register functions without loading query
+    /// data.
+    pub async fn explain(
+        &self,
+        sql: &str,
+        params: &SandboxBindings,
+        options: &SandboxQueryOptions,
+    ) -> Result<SandboxQueryResult> {
+        let work = SandboxWork::new(options);
+        let rows = CappedRows::new(options, &work, ReadMode::Explain)?;
         work.run(self.query_with_work(sql, params, options, &work, rows))
             .await?
             .finish()
@@ -581,7 +585,7 @@ impl ReadOnlySandbox {
         options: &SandboxQueryOptions,
     ) -> Result<Option<SandboxRow>> {
         let work = SandboxWork::new(options);
-        let rows = CappedRows::new(options, &work, true)?;
+        let rows = CappedRows::new(options, &work, ReadMode::One)?;
         let mut result = work
             .run(self.query_with_work(sql, params, options, &work, rows))
             .await?
@@ -713,7 +717,7 @@ async fn fleet_with_work<P: AsRef<Path>>(
         return Err(rejected(SandboxRejection::EmptyFleet));
     }
 
-    let mut rows = CappedRows::new(options, work, false)?;
+    let mut rows = CappedRows::new(options, work, ReadMode::Query)?;
     for path in paths {
         work.check()?;
         let path = path.as_ref();
@@ -1707,7 +1711,16 @@ async fn query_in_two_passes(
     // of a step is the error, also when the restore fails after it.
     let resolved = surface.resolve(conn).await?;
     let surface = &resolved;
-    let checked = check_statement(conn, surface, sql, &last_denial, options, deadline).await;
+    let checked = check_statement(
+        conn,
+        surface,
+        sql,
+        &last_denial,
+        options,
+        deadline,
+        rows.mode,
+    )
+    .await;
     let restored = restore_query_only(conn).await;
     let (schema, cte_defs) = checked?;
     restored?;
@@ -1750,8 +1763,21 @@ async fn check_statement(
     last_denial: &Arc<Mutex<Option<ActionCode>>>,
     options: &SandboxQueryOptions,
     deadline: QueryDeadline,
+    mode: ReadMode,
 ) -> Result<(SandboxSchemaNames, Vec<CteDef>)> {
-    let schema = open_query_surface(conn, surface, sql, deadline).await?;
+    // The token check only suppresses the setup hint. SQLite determines
+    // the actual statement mode before the first step.
+    let hint = if mode == ReadMode::Explain
+        || sql_tokens(sql)
+            .next()
+            .transpose()?
+            .is_some_and(|token| token.text.eq_ignore_ascii_case("explain"))
+    {
+        ""
+    } else {
+        sql
+    };
+    let schema = open_query_surface(conn, surface, hint, deadline).await?;
     let max_variable = conn.limit(SqliteLimit::VariableNumber).await?;
     let cte_defs = inspect_statement(sql, max_variable)?;
     reject_colliding_cte_names(&cte_defs, &surface.allowed_views, &schema.temp_views)?;
@@ -1958,80 +1984,6 @@ fn rejected(reason: SandboxRejection) -> Error {
     Error::Sandbox(SandboxError::Rejected(reason))
 }
 
-/// Convert a [`Value`] to a [`serde_json::Value`] (blobs rendered as lowercase
-/// hex).
-#[cfg(feature = "json")]
-#[cfg_attr(docsrs, doc(cfg(feature = "json")))]
-#[must_use]
-pub fn value_to_json(value: &Value) -> JsonValue {
-    match value {
-        Value::Null { .. } => JsonValue::Null,
-        Value::Integer { value, .. } => JsonValue::Number(JsonNumber::from(*value)),
-        Value::Double { value, .. } => {
-            JsonNumber::from_f64(*value).map_or(JsonValue::Null, JsonValue::Number)
-        }
-        Value::Text { value, .. } => JsonValue::String(value.as_str().to_owned()),
-        Value::Blob { value, .. } => JsonValue::String(encode_hex(value.as_ref())),
-    }
-}
-
-/// Convert named JSON SQL parameters (`null`, `bool`, number, or string) into
-/// [`Value`] bindings for [`ReadOnlySandbox::query`] or [`fleet_query`].
-#[cfg(feature = "json")]
-#[cfg_attr(docsrs, doc(cfg(feature = "json")))]
-pub fn json_bindings(params: &BTreeMap<String, JsonValue>) -> Result<SandboxBindings> {
-    let mut out = Vec::with_capacity(params.len());
-    for (name, val) in params {
-        let converted = match val {
-            JsonValue::Null => Value::Null { type_info: None },
-            JsonValue::Bool(flag) => Value::Integer {
-                value: i64::from(*flag),
-                type_info: None,
-            },
-            JsonValue::Number(num) => {
-                if let Some(int_val) = num.as_i64() {
-                    Value::Integer {
-                        value: int_val,
-                        type_info: None,
-                    }
-                } else if let Some(float_val) = num.as_f64() {
-                    Value::Double {
-                        value: float_val,
-                        type_info: None,
-                    }
-                } else {
-                    return Err(Error::Sandbox(SandboxError::InvalidParameter(format!(
-                        "SQL parameter `{name}` has unsupported numeric value"
-                    ))));
-                }
-            }
-            JsonValue::String(text) => Value::Text {
-                value: Text::new(text.clone()),
-                type_info: None,
-            },
-            JsonValue::Array(_) | JsonValue::Object(_) => {
-                return Err(Error::Sandbox(SandboxError::InvalidParameter(format!(
-                    "SQL parameter `{name}` must be string, number, boolean, or null"
-                ))));
-            }
-        };
-        out.push((name.clone(), converted));
-    }
-    SandboxBindings::named(out)
-}
-
-/// Encode bytes as lowercase hexadecimal.
-#[cfg(feature = "json")]
-fn encode_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &byte in bytes {
-        out.push(HEX[usize::from(byte >> 4)] as char);
-        out.push(HEX[usize::from(byte & 0x0f)] as char);
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use std::{
@@ -2047,11 +1999,12 @@ mod tests {
 
     use super::{
         AuthorizerPolicy, CappedRows, CteDef, DEFAULT_SANDBOX_TIMEOUT, Pass, QueryCompletion,
-        QueryDeadline, QuerySurface, ReadOnlySandbox, SandboxQueryOptions, SandboxQueryResult,
-        StatementLimits, ViewShape, check_names, check_stub_shapes, execute_on_sandbox_conn,
-        format_timeout_seconds, inspect_statement, introspect_allowed_tables, open_query_surface,
-        query_in_two_passes, replace_views_with_stubs, restore_views, split_named_views,
-        stubs_can_resolve, temp_view_texts, try_names_pass, validate_single_statement, view_shapes,
+        QueryDeadline, QuerySurface, ReadMode, ReadOnlySandbox, SandboxQueryOptions,
+        SandboxQueryResult, StatementLimits, ViewShape, check_names, check_stub_shapes,
+        execute_on_sandbox_conn, format_timeout_seconds, inspect_statement,
+        introspect_allowed_tables, open_query_surface, query_in_two_passes,
+        replace_views_with_stubs, restore_views, split_named_views, stubs_can_resolve,
+        temp_view_texts, try_names_pass, validate_single_statement, view_shapes,
     };
     use crate::{
         ActionCode, AuthResult, Connection, Error, FunctionFlags, JournalMode, Musq,
@@ -2142,7 +2095,7 @@ mod tests {
         options: &SandboxQueryOptions,
     ) -> crate::Result<SandboxQueryResult> {
         let deadline = QueryDeadline::start(options.timeout);
-        let rows = CappedRows::new(options, &crate::SandboxWork::new(options), false)?;
+        let rows = CappedRows::new(options, &crate::SandboxWork::new(options), ReadMode::Query)?;
         execute_on_sandbox_conn(conn, surface, sql, params, options, deadline, rows)
             .await?
             .finish()
@@ -2411,7 +2364,11 @@ mod tests {
                 &SandboxBindings::None,
                 &options,
                 QueryDeadline::start(options.timeout),
-                CappedRows::new(&options, &crate::SandboxWork::new(&options), false)?,
+                CappedRows::new(
+                    &options,
+                    &crate::SandboxWork::new(&options),
+                    ReadMode::Query,
+                )?,
             )
             .await;
             assert_eq!(outcome.is_ok(), runs, "`{sql}`: {outcome:?}");
@@ -2876,7 +2833,11 @@ mod tests {
             &SandboxBindings::None,
             &options,
             QueryDeadline::start(options.timeout),
-            CappedRows::new(&options, &crate::SandboxWork::new(&options), false)?,
+            CappedRows::new(
+                &options,
+                &crate::SandboxWork::new(&options),
+                ReadMode::Query,
+            )?,
         )
         .await;
         assert!(

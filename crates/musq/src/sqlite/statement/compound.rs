@@ -99,6 +99,13 @@ pub struct PreparedStatement<'a> {
 }
 
 impl PreparedStatement<'_> {
+    /// Mode changes can replace columns without a new reprepare count.
+    pub(crate) fn explain(&mut self) -> Result<()> {
+        self.handle.explain()?;
+        *self.columns = Columns::read(self.handle)?;
+        Ok(())
+    }
+
     /// Return the result columns, as SQLite last prepared the statement.
     pub(crate) fn columns(&mut self) -> Result<&Columns> {
         self.columns.refresh(self.handle)?;

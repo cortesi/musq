@@ -211,6 +211,17 @@ impl BorrowedValue<'_> {
     }
 }
 
+/// Select the statement mode and the row contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadMode {
+    /// Return bounded rows.
+    Query,
+    /// Reject a second row.
+    One,
+    /// Return only the public plan structure.
+    Explain,
+}
+
 /// One operation moves this accumulator between workers. The one-shot response
 /// owns all native reservations while waiting for its consumer.
 #[derive(Debug)]
@@ -225,8 +236,8 @@ pub struct CappedRows {
     work: SandboxWork,
     /// Native memory held by the result.
     memory: WorkReservation,
-    /// A second row is a cardinality error.
-    one: bool,
+    /// Result contract of this operation.
+    pub(crate) mode: ReadMode,
     /// Current fleet input, if any.
     label: Option<(Text, WorkReservation)>,
 }
@@ -236,8 +247,9 @@ impl CappedRows {
     pub(crate) fn new(
         options: &SandboxQueryOptions,
         work: &SandboxWork,
-        one: bool,
+        mode: ReadMode,
     ) -> Result<Self> {
+        let one = mode == ReadMode::One;
         let limits = QueryLimits {
             max_rows: if one {
                 options.max_rows.min(1)
@@ -267,7 +279,7 @@ impl CappedRows {
             options: options.clone(),
             work: work.clone(),
             memory: work.reserve(0)?,
-            one,
+            mode,
             label: None,
         })
     }
@@ -362,6 +374,39 @@ impl CappedRows {
         Ok(())
     }
 
+    /// Expose only fixed operation names. SQLite can include private names,
+    /// predicates and index details in plan text. Filter before cost and copy.
+    fn cell<'a>(&self, handle: &'a mut StatementHandle, index: usize) -> Result<BorrowedValue<'a>> {
+        let value = borrow(handle, index)?;
+        if self.mode == ReadMode::Explain {
+            return Ok(match value {
+                BorrowedValue::Integer(_) => value,
+                BorrowedValue::Text(text) => BorrowedValue::Text(
+                    [
+                        "SCAN",
+                        "SEARCH",
+                        "USE TEMP B-TREE",
+                        "MATERIALIZE",
+                        "CO-ROUTINE",
+                        "COMPOUND QUERY",
+                        "CORRELATED SCALAR SUBQUERY",
+                        "SCALAR SUBQUERY",
+                        "UNION ALL",
+                        "UNION",
+                        "INTERSECT",
+                        "EXCEPT",
+                        "BLOOM FILTER",
+                    ]
+                    .into_iter()
+                    .find(|op| text.starts_with(op))
+                    .unwrap_or("OTHER"),
+                ),
+                _ => BorrowedValue::Null,
+            });
+        }
+        Ok(value)
+    }
+
     /// Inspect the worker's current values before allocating a row.
     fn measure(&self, handle: &mut StatementHandle) -> Result<(usize, usize)> {
         let mut bytes = self.cost(QueryPart::Row)?;
@@ -376,7 +421,7 @@ impl CappedRows {
             let value = match (&self.label, i) {
                 (Some((label, _)), 0) => BorrowedValue::Text(label.as_str()),
                 (Some(_), i) => borrow(handle, i - 1)?,
-                (None, i) => borrow(handle, i)?,
+                (None, i) => self.cell(handle, i)?,
             };
             bytes = bytes
                 .checked_add(self.cost(QueryPart::Cell { name, value })?)
@@ -410,7 +455,7 @@ impl CappedRows {
     /// Copy all cells of an accepted row, or leave the result unchanged.
     fn push(&mut self, handle: &mut StatementHandle, decls: &[ColumnDecl]) -> Result<bool> {
         if self.result.rows.len() == self.result.limits.max_rows {
-            if self.one {
+            if self.mode == ReadMode::One {
                 return Err(SandboxError::Cardinality(CardinalityError::TooManyRows).into());
             }
             self.result.completion = QueryCompletion::RowLimit;
@@ -439,7 +484,7 @@ impl CappedRows {
         }
         for (i, (_, ty)) in decls.iter().enumerate() {
             self.work.check()?;
-            row.push(borrow(handle, i)?.copy(*ty));
+            row.push(self.cell(handle, i)?.copy(*ty));
         }
         self.result.estimated_bytes = total;
         self.result.rows.push(row);
@@ -455,7 +500,13 @@ impl CappedRows {
     ) -> Result<()> {
         stmt.handle.reset()?;
         stmt.handle.clear_bindings();
+        if stmt.handle.is_explain() {
+            return Err(SandboxError::Rejected(crate::SandboxRejection::Explain).into());
+        }
         inputs.bind(stmt.handle)?;
+        if self.mode == ReadMode::Explain {
+            stmt.explain()?;
+        }
         let mut columns = None;
         loop {
             self.work.check()?;
@@ -489,7 +540,7 @@ mod tests {
 
     use tokio::sync::Notify;
 
-    use super::CappedRows;
+    use super::{CappedRows, ReadMode};
     use crate::{
         CardinalityError, Connection, Error, FunctionFlags, Musq, QueryCompletion, SandboxBindings,
         SandboxError, SandboxQueryOptions, SandboxWork, Value, query,
@@ -518,7 +569,7 @@ mod tests {
             ),
         ] {
             let work = SandboxWork::new(&options);
-            let rows = CappedRows::new(&options, &work, true)?;
+            let rows = CappedRows::new(&options, &work, ReadMode::One)?;
             let result = conn.bounded(sql, &SandboxBindings::None, rows).await;
             assert!(
                 matches!(result, Err(Error::Sandbox(SandboxError::Cardinality(e))) if e == expected)
@@ -550,7 +601,7 @@ mod tests {
             })
         })
         .await?;
-        let rows = CappedRows::new(&options, &work, false)?;
+        let rows = CappedRows::new(&options, &work, ReadMode::Query)?;
         let sql = "WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n < 100)
                    SELECT printf('%8192s', pause()) AS wide FROM seq";
         let pending = conn.bounded(sql, &SandboxBindings::None, rows);

@@ -242,6 +242,9 @@ pub enum SandboxRejection {
     /// The caller supplied more than one statement.
     #[error("multiple SQL statements")]
     Multiple,
+    /// The caller supplied an EXPLAIN statement.
+    #[error("use the sandbox explain operation")]
+    Explain,
     /// A CTE can mask a protected object.
     #[error("a CTE name collides with a protected relation")]
     CteCollision,
@@ -495,6 +498,16 @@ pub enum Error {
     /// Exported archive failed integrity verification.
     #[error("archive verification failed: {0}")]
     ArchiveVerification(String),
+
+    /// Rename succeeded, but the destination directory could not be synced.
+    #[error("published archive at {path:?}, but directory sync failed: {source}")]
+    ArchivePublishedSyncFailed {
+        /// Path of the published archive.
+        path: PathBuf,
+        /// Error opening or syncing the destination directory.
+        #[source]
+        source: io::Error,
+    },
 
     /// Module mounting, migration, or discovery error.
     #[error(transparent)]

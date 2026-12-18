@@ -21,7 +21,7 @@ use tokio::sync::{Mutex as TokioMutex, oneshot};
 
 use crate::{
     Arguments, QueryResult, Row, SandboxBindings, StatementStats, UpdateEvent,
-    bounded::CappedRows,
+    bounded::{CappedRows, ReadMode},
     error::{Error, PrimaryErrCode, Result},
     sqlite::{
         connection::{
@@ -647,6 +647,10 @@ impl WorkerSession {
                 result
             });
         let result = result.and(statement.reset());
+        if rows.mode == ReadMode::Explain {
+            // Reset preserves the plan mode, including on an early exit.
+            self.conn.statements.clear();
+        }
         if let Err(ref error) = result {
             reconcile_interrupt(
                 &mut self.conn,

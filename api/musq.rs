@@ -24,6 +24,7 @@ use std::{
     num::TryFromIntError,
     ops::{AddAssign, AsyncFnOnce, Deref, DerefMut},
     path::{Path, PathBuf},
+    pin::Pin,
     str::Utf8Error,
     sync::{Arc, PoisonError},
     time::Duration,
@@ -729,6 +730,19 @@ pub enum ActionCode {
     Unknown(i32),
 }
 
+/// The result of an archive publication. A task owns the private directory
+/// from creation through verification, rename and cleanup. Dropping this
+/// handle detaches that task. To retain the actual outcome after a timeout,
+/// pass a mutable reference to the timeout and await the handle afterward.
+/// Rename commits the archive. A subsequent directory sync failure yields
+/// [`Error::ArchivePublishedSyncFailed`].
+#[must_use = "await publication to learn whether the rename succeeded"]
+pub struct ArchivePublication<T, E>(_);
+
+impl<T, E: From<Error>> Future for ArchivePublication<T, E> {
+    type Output = Result<T, E>;
+}
+
 /// Collection of bound SQL arguments.
 #[derive(Clone, Debug, Default)]
 pub struct Arguments {/* private fields */}
@@ -1118,6 +1132,11 @@ impl Connection {
     /// to see whether an explicit transaction is open.
     pub async fn transaction_state(&self) -> crate::Result<TxnState>;
 
+    /// Run SQLite's full integrity and foreign key checks on this connection.
+    /// Use a read transaction to pin both checks and any subsequent application
+    /// checks.
+    pub async fn verify_archive(&self) -> crate::Result<()>;
+
     /// Run a WAL checkpoint or inspect WAL status for an attached database.
     ///
     /// Pass `None` for SQLite's default schema behavior, or `Some("main")` for
@@ -1146,15 +1165,12 @@ impl Database {
     /// connection pool.
     pub async fn close(&self) -> crate::Result<()>;
 
-    /// Export a standalone, compacted SQLite archive to `dest_path`.
+    /// Compact the database and publish a standalone archive after both
+    /// SQLite checks pass. Keep the destination offline until publication ends.
     ///
-    /// Runs `VACUUM INTO`, switches the exported file to
-    /// `PRAGMA journal_mode = DELETE`, deletes any `-wal` or `-shm` sidecars,
-    /// and verifies that the archive opens with `immutable = true` and passes
-    /// `PRAGMA quick_check`.
-    ///
-    /// Returns [`Error::Configuration`] if `dest_path` aliases this database
-    /// file or its WAL/SHM sidecars.
+    /// Sync the file before rename. On Unix, sync the destination directory
+    /// afterward. [`Error::ArchivePublishedSyncFailed`] means the new archive
+    /// is in place but may not survive a crash. Retain the source data.
     pub async fn export_archive(&self, dest_path: impl AsRef<Path>) -> crate::Result<()>;
 
     /// Return the identity shared by all clones. A new open gets a new
@@ -1260,6 +1276,54 @@ impl Database {
     #[must_use]
     pub fn pool(&self) -> &Pool;
 
+    /// Copy the whole source into a private working database before editing.
+    /// Use this only when the export may include all source data.
+    /// Verification and publication follow [`Self::publish_selected`].
+    ///
+    /// Sync the file before rename. On Unix, sync the destination directory
+    /// afterward. [`Error::ArchivePublishedSyncFailed`] means the new archive
+    /// is in place but may not survive a crash. Retain the source data.
+    pub fn publish_copy<T, E, F>(
+        &self,
+        out: &Path,
+        edit: impl 'static + FnOnce(Self) -> F + Send,
+        verify: impl 'static
+        + Send
+        + for<'a> FnOnce(
+            &'a Connection,
+            &'a T,
+        ) -> Pin<Box<dyn Future<Output = Result<(), E>> + Send + 'a>>,
+    ) -> ArchivePublication<T, E>
+    where
+        E: 'static + From<Error> + Send,
+        F: Future<Output = Result<T, E>> + Send,
+        T: 'static + Send + Sync;
+
+    /// Populate an empty database, compact it and verify the standalone
+    /// candidate in one read transaction. No source data enters the working
+    /// database unless the callback writes it. Return the callback result
+    /// after atomic replacement. Keep the destination offline throughout.
+    /// An alias of the source or a destination with sidecars is refused.
+    ///
+    /// Sync the file before rename. On Unix, sync the destination directory
+    /// afterward. [`Error::ArchivePublishedSyncFailed`] means the new archive
+    /// is in place but may not survive a crash. Retain the source data.
+    pub fn publish_selected<T, E, F>(
+        &self,
+        out: &Path,
+        populate: impl 'static + FnOnce(Self) -> F + Send,
+        verify: impl 'static
+        + Send
+        + for<'a> FnOnce(
+            &'a Connection,
+            &'a T,
+        ) -> Pin<Box<dyn Future<Output = Result<(), E>> + Send + 'a>>,
+    ) -> ArchivePublication<T, E>
+    where
+        E: 'static + From<Error> + Send,
+        F: Future<Output = Result<T, E>> + Send,
+        T: 'static + Send + Sync;
+
     /// Select registered modules in the given order. A missing or repeated
     /// identifier fails the whole selection.
     pub fn query_surface(&self, modules: &[&str]) -> crate::Result<QuerySurface>;
@@ -1347,6 +1411,9 @@ pub struct DatabaseOptions {
     /// databases without rejecting existing databases that carry another host's
     /// header values.
     pub stamp_header_if_fresh: bool,
+    /// Require recursive triggers on each writer connection and use a read-only
+    /// pool.
+    pub require_recursive_triggers: bool,
     /// Thread name for the lazy single-threaded FIFO writer runtime.
     pub writer_thread_name: String,
 }
@@ -1379,6 +1446,11 @@ impl DatabaseOptions {
     /// Construct default [`DatabaseOptions`].
     #[must_use]
     pub fn new() -> Self;
+
+    /// Require recursive triggers on each writer connection and use a read-only
+    /// pool.
+    #[must_use]
+    pub const fn require_recursive_triggers(self) -> Self;
 
     /// Stamp `application_id` and `user_version` only on fresh databases,
     /// accepting existing databases with any header values.
@@ -1642,6 +1714,15 @@ pub enum Error {
     /// Exported archive failed integrity verification.
     #[error("archive verification failed: {0}")]
     ArchiveVerification(String),
+    /// Rename succeeded, but the destination directory could not be synced.
+    #[error("published archive at {path:?}, but directory sync failed: {source}")]
+    ArchivePublishedSyncFailed {
+        /// Path of the published archive.
+        path: PathBuf,
+        /// Error opening or syncing the destination directory.
+        #[source]
+        source: std::io::Error,
+    },
     /// Module mounting, migration, or discovery error.
     #[error(transparent)]
     Module(ModuleError),
@@ -2987,6 +3068,20 @@ impl ReadOnlySandbox {
     #[must_use]
     pub const fn allowed_table_functions(&self) -> &'static [&'static str];
 
+    /// Explain one authorized read with the bindings and limits of
+    /// [Self::query].
+    ///
+    /// SQLite returns `id`, `parent`, `notused` and `detail`. The detail
+    /// contains only a fixed operation name or `OTHER`. Setup hooks receive an
+    /// empty SQL hint so they can register functions without loading query
+    /// data.
+    pub async fn explain(
+        &self,
+        sql: &str,
+        params: &SandboxBindings,
+        options: &SandboxQueryOptions,
+    ) -> crate::Result<SandboxQueryResult>;
+
     /// Discover the ordinary user tables of an independently authorized file.
     ///
     /// Pass None for every eligible table or a nonempty list of distinct table
@@ -3464,12 +3559,6 @@ pub struct SandboxQueryResult {
     pub limits: QueryLimits,
 }
 
-impl SandboxQueryResult {
-    /// Convert every row into JSON values (blobs rendered as lowercase hex).
-    #[must_use]
-    pub fn rows_as_json(&self) -> Vec<Vec<serde_json::Value>>;
-}
-
 /// Reason for refusing a query before execution.
 #[derive(Clone, Copy, Debug, Display, Eq, PartialEq, std::error::Error)]
 #[non_exhaustive]
@@ -3480,6 +3569,9 @@ pub enum SandboxRejection {
     /// The caller supplied more than one statement.
     #[error("multiple SQL statements")]
     Multiple,
+    /// The caller supplied an EXPLAIN statement.
+    #[error("use the sandbox explain operation")]
+    Explain,
     /// A CTE can mask a protected object.
     #[error("a CTE name collides with a protected relation")]
     CteCollision,
@@ -4421,12 +4513,6 @@ pub async fn fleet_query<P: AsRef<Path>>(
     options: &SandboxQueryOptions,
 ) -> crate::Result<SandboxQueryResult>;
 
-/// Convert named JSON SQL parameters (`null`, `bool`, number, or string) into
-/// [`Value`] bindings for [`ReadOnlySandbox::query`] or [`fleet_query`].
-pub fn json_bindings(
-    params: &BTreeMap<String, serde_json::Value>,
-) -> crate::Result<SandboxBindings>;
-
 /// Conservative bytes for compact, untagged JSON array rows with hex blobs.
 /// The envelope reserves 256 bytes for metadata. For tagged JSON values
 /// use `musq::json::query_cost` with the `json` feature.
@@ -4480,11 +4566,6 @@ pub fn sql_tokens(sql: &str) -> impl Iterator<Item = crate::Result<SqlToken<'_>>
 /// Reject mixed parameter styles and malformed names. The sandbox also checks
 /// the actual statement count and slot metadata after SQLite preparation.
 pub fn validate_single_statement(sql: &str) -> crate::Result<()>;
-
-/// Convert a [`Value`] to a [`serde_json::Value`] (blobs rendered as lowercase
-/// hex).
-#[must_use]
-pub fn value_to_json(value: &Value) -> serde_json::Value;
 
 /// Build a [`Values`](crate::Values) collection from literal key/value pairs.
 ///

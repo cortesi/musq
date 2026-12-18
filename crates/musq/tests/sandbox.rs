@@ -721,17 +721,15 @@ mod tests {
     #[cfg(feature = "json")]
     #[tokio::test]
     async fn json_param_and_row_helpers_round_trip() -> anyhow::Result<()> {
-        use musq::{json_bindings, value_to_json};
+        use musq::json::{decode, encode};
         use serde_json::json;
 
         let dir = tempdir()?;
         let db_path = dir.path().join("json.db");
         let db = seed_db(&db_path, "js").await?;
 
-        let mut json_params = BTreeMap::new();
-        json_params.insert("id".to_owned(), json!(2));
-        let values = json_bindings(&json_params)?;
-
+        let id = json!({"type":"integer","value":"2"});
+        let values = SandboxBindings::Named(BTreeMap::from([("id".to_owned(), decode(&id)?)]));
         let sandbox = ReadOnlySandbox::new(&db, &[ModA::ID, ModB::ID])?;
         let res = sandbox
             .query(
@@ -740,23 +738,13 @@ mod tests {
                 &SandboxQueryOptions::new(),
             )
             .await?;
-        let json_rows = res.rows_as_json();
-        assert_eq!(json_rows, vec![vec![json!(2), json!("js-item-2")]]);
-
-        // Blob renders as lowercase hex.
-        let blob = Value::Blob {
-            value: vec![0xde, 0xad, 0xbe, 0xef].into(),
-            type_info: None,
-        };
-        assert_eq!(value_to_json(&blob), json!("deadbeef"));
-
-        // Non-scalar JSON parameter rejected.
-        let mut bad = BTreeMap::new();
-        bad.insert("arr".to_owned(), json!([1, 2]));
-        assert!(matches!(
-            json_bindings(&bad).unwrap_err(),
-            Error::Sandbox(SandboxError::InvalidParameter(_))
-        ));
+        assert_eq!(res.rows.len(), 1);
+        assert_eq!(encode(&res.rows[0][0])?, id);
+        assert_eq!(
+            encode(&res.rows[0][1])?,
+            json!({"type":"text","value":"js-item-2"})
+        );
+        assert!(decode(&json!([1, 2])).is_err());
 
         db.close().await?;
         Ok(())
@@ -1907,9 +1895,8 @@ mod tests {
         assert_eq!(nested_chain.rows[0][1].int64()?, 3);
 
         let explained = sandbox
-            .query(
-                "EXPLAIN QUERY PLAN
-                 WITH scoped AS (SELECT id, tag FROM v_outer)
+            .explain(
+                "WITH scoped AS (SELECT id, tag FROM v_outer)
                  SELECT count(*) FROM scoped",
                 &empty,
                 &opts,

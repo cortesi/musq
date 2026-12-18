@@ -616,6 +616,22 @@ pub(in crate::sqlite) unsafe fn stmt_status(stmt: *mut sqlite3_stmt, op: c_int) 
     unsafe { ffi_sys::sqlite3_stmt_status(stmt, op, 0) }
 }
 
+/// Check either SQLite explanation mode.
+///
+/// # Safety
+/// The statement must be live.
+pub(in crate::sqlite) unsafe fn stmt_isexplain(stmt: *mut sqlite3_stmt) -> bool {
+    unsafe { ffi_sys::sqlite3_stmt_isexplain(stmt) != 0 }
+}
+
+/// Switch to EXPLAIN QUERY PLAN.
+///
+/// # Safety
+/// The statement must be live and reset.
+pub(in crate::sqlite) unsafe fn stmt_explain(stmt: *mut sqlite3_stmt) -> c_int {
+    unsafe { ffi_sys::sqlite3_stmt_explain(stmt, 2) }
+}
+
 /// Wrapper around [`sqlite3_stmt_readonly`].
 ///
 /// # Safety

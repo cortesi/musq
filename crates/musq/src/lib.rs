@@ -81,9 +81,6 @@ pub mod types;
 #[cfg(feature = "json")]
 pub mod json;
 
-#[cfg(feature = "json")]
-#[cfg_attr(docsrs, doc(cfg(feature = "json")))]
-pub use crate::database::{json_bindings, value_to_json};
 #[cfg(feature = "vec")]
 #[cfg_attr(docsrs, doc(cfg(feature = "vec")))]
 pub use crate::types::vec::{VecBit, VecF32, VecInt8};
@@ -95,11 +92,12 @@ pub use crate::{
     },
     conditions::Conditions,
     database::{
-        Database, DatabaseId, DatabaseOptions, DatabaseRegistry, DdlScope, Module, ModuleMount,
-        ModuleRecord, QuerySurface, QuerySurfaceBuilder, ReadOnlySandbox, SandboxColumnInfo,
-        SandboxPrepareHook, SandboxQueryOptions, SandboxQueryResult, SandboxTableInfo,
-        SandboxTableSchema, SchemaCatalog, Scope, Selection, StorageReport, TableBuilder, TreeKind,
-        TreeStorage, ViewMetadata, ensure_no_live_wal, fleet_query, validate_single_statement,
+        ArchivePublication, Database, DatabaseId, DatabaseOptions, DatabaseRegistry, DdlScope,
+        Module, ModuleMount, ModuleRecord, QuerySurface, QuerySurfaceBuilder, ReadOnlySandbox,
+        SandboxColumnInfo, SandboxPrepareHook, SandboxQueryOptions, SandboxQueryResult,
+        SandboxTableInfo, SandboxTableSchema, SchemaCatalog, Scope, Selection, StorageReport,
+        TableBuilder, TreeKind, TreeStorage, ViewMetadata, ensure_no_live_wal, fleet_query,
+        validate_single_statement,
     },
     encode::Null,
     error::{
