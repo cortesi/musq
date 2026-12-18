@@ -704,16 +704,31 @@ pub async fn list_modules_from_pool(pool: &Pool) -> Result<Vec<ModuleRecord>> {
 /// Load one module record by `module_id` from `pool`, returning `None` if
 /// `_musq_modules` or the row does not exist.
 pub async fn load_module_from_pool(pool: &Pool, module_id: &str) -> Result<Option<ModuleRecord>> {
-    if !modules_table_exists(pool).await? {
+    module_record_on(pool, module_id).await
+}
+
+/// Read a module record through the supplied connection or pool.
+pub async fn module_record_on(
+    executor: impl QueryExecutor + Copy,
+    module_id: &str,
+) -> Result<Option<ModuleRecord>> {
+    if !modules_table_exists(executor).await? {
         return Ok(None);
     }
-    load_module(pool, module_id).await
+    load_module(executor, module_id).await
 }
 
 /// Verify that module `M` is installed in `pool` with matching prefix and an
 /// installed schema version in `M::MIN_READ_VERSION..=M::SCHEMA_VERSION`.
 pub async fn verify_module_from_pool<M: Module>(pool: &Pool) -> Result<ModuleRecord> {
-    let Some(record) = load_module_from_pool(pool, M::ID).await? else {
+    verify_module_on::<M>(pool).await
+}
+
+/// Verify a module through the supplied connection or pool.
+pub async fn verify_module_on<M: Module>(
+    executor: impl QueryExecutor + Copy,
+) -> Result<ModuleRecord> {
+    let Some(record) = module_record_on(executor, M::ID).await? else {
         return Err(Error::Module(ModuleError::NotInstalled {
             module_id: M::ID.to_owned(),
         }));

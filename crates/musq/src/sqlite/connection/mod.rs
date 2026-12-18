@@ -22,9 +22,10 @@ pub use worker::InterruptHandle;
 use worker::Prepared;
 
 use crate::{
-    ActionCode, Arguments, AuthResult, FunctionFlags, QueryResult, Result, Row, SandboxBindings,
-    StatementStats, UpdateEvent, Value,
+    ActionCode, Arguments, AuthResult, FunctionFlags, Module, ModuleRecord, QueryResult, Result,
+    Row, SandboxBindings, StatementStats, UpdateEvent, Value,
     bounded::CappedRows,
+    database::{module_record_on, verify_module_on},
     error::Error,
     executor::Execute,
     logger::LogSettings,
@@ -137,6 +138,18 @@ impl Debug for Connection {
 }
 
 impl Connection {
+    /// Load a module record on this connection, or return `None` if the
+    /// registry or the module does not exist.
+    pub async fn module_record(&self, module_id: &str) -> Result<Option<ModuleRecord>> {
+        module_record_on(self, module_id).await
+    }
+
+    /// Verify the installed prefix and readable schema version of `M` on
+    /// this connection.
+    pub async fn verify_module<M: Module>(&self) -> Result<ModuleRecord> {
+        verify_module_on::<M>(self).await
+    }
+
     /// Establish a new connection from provided options.
     pub(crate) async fn establish(options: &Musq) -> Result<Self> {
         let params = EstablishParams::from_options(options)?;
@@ -212,7 +225,7 @@ impl Connection {
     /// It does not report savepoint nesting. Use [`Self::is_autocommit`]
     /// to see whether an explicit transaction is open.
     pub async fn transaction_state(&self) -> Result<TxnState> {
-        self.worker.transaction_state().await
+        self.worker.transaction_state(false).await
     }
 
     /// Serialize `schema` to a SQLite database image.

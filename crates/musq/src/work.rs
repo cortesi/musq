@@ -102,7 +102,7 @@ impl SandboxCancellation {
     }
 
     /// Wait for this signal, including cancellation before the wait.
-    async fn cancelled(&self) {
+    pub(crate) async fn cancelled(&self) {
         drop(self.0.subscribe().wait_for(|cancelled| *cancelled).await);
     }
 }

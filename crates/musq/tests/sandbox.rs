@@ -1279,17 +1279,23 @@ mod tests {
                 })
             });
         let sandbox = ReadOnlySandbox::from_surface(&path, false, surface);
-        for expected in ["initial-item-1", "changed"] {
-            let rows = sandbox
-                .query(
-                    "SELECT name FROM visible",
-                    &SandboxBindings::None,
-                    &SandboxQueryOptions::new(),
-                )
+        let session = sandbox.read_session(&SandboxQueryOptions::new()).await?;
+        for _ in 0..2 {
+            let rows = session
+                .query("SELECT name FROM visible", &SandboxBindings::None)
                 .await?
                 .rows;
-            assert_eq!(rows[0][0].text()?, expected);
+            assert_eq!(rows[0][0].text()?, "initial-item-1");
         }
+        session.close().await?;
+        let fresh = sandbox
+            .query(
+                "SELECT name FROM visible",
+                &SandboxBindings::None,
+                &SandboxQueryOptions::new(),
+            )
+            .await?;
+        assert_eq!(fresh.rows[0][0].text()?, "changed");
         db.close().await?;
         Ok(())
     }

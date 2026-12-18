@@ -36,3 +36,6 @@ pub mod value;
 
 /// Bounded temporary files for restricted connections.
 mod quota;
+
+/// Sandbox table functions.
+pub mod table;

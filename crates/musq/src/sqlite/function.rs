@@ -330,7 +330,7 @@ unsafe extern "C" fn collation_entry(
 ///
 /// # Safety
 /// Each pointer must be a live argument of this SQLite callback.
-unsafe fn input_size(ptrs: &[*mut sqlite3_value], work: &SandboxWork) -> Result<u64> {
+pub(super) unsafe fn input_size(ptrs: &[*mut sqlite3_value], work: &SandboxWork) -> Result<u64> {
     let mut bytes = 0_u64;
     for &ptr in ptrs {
         // SAFETY: all arguments are valid until this callback returns.
@@ -350,7 +350,7 @@ unsafe fn input_size(ptrs: &[*mut sqlite3_value], work: &SandboxWork) -> Result<
 }
 
 /// Convert one `sqlite3_value` to [`Value`].
-unsafe fn value_from_sqlite(value: *mut sqlite3_value) -> Value {
+pub(super) unsafe fn value_from_sqlite(value: *mut sqlite3_value) -> Value {
     match unsafe { ffi_sys::sqlite3_value_type(value) } {
         SQLITE_INTEGER => Value::Integer {
             value: unsafe { ffi_sys::sqlite3_value_int64(value) },
@@ -388,7 +388,7 @@ unsafe fn value_from_sqlite(value: *mut sqlite3_value) -> Value {
 }
 
 /// Write a Musq [`Value`] as the SQL function result.
-unsafe fn result_value(ctx: *mut sqlite3_context, value: &Value) {
+pub(super) unsafe fn result_value(ctx: *mut sqlite3_context, value: &Value) {
     match value {
         Value::Null { .. } => unsafe { ffi_sys::sqlite3_result_null(ctx) },
         Value::Integer { value, .. } => unsafe { ffi_sys::sqlite3_result_int64(ctx, *value) },

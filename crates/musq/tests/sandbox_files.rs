@@ -28,6 +28,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn catalog_facts_follow_the_public_projection() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("facts.db");
+        let pool = Musq::new().create_if_missing(true).open(&path).await?;
+        query(
+            "CREATE TABLE parent(a TEXT, b INTEGER, PRIMARY KEY(b,a)) WITHOUT ROWID;
+               CREATE TABLE child(id INTEGER PRIMARY KEY, x INTEGER NOT NULL, y TEXT,
+                  UNIQUE(y,x), FOREIGN KEY(x,y) REFERENCES Parent);
+               CREATE UNIQUE INDEX partial_key ON child(x) WHERE y IS NOT NULL;
+               CREATE UNIQUE INDEX expression_key ON child(lower(y));",
+        )
+        .execute(&pool)
+        .await?;
+        let opts = SandboxQueryOptions::new();
+        let file = ReadOnlySandbox::for_file(&path, false, None, &opts).await?;
+        let schema = file.schema("child", &opts).await?;
+        assert_eq!(schema.kind, "table");
+        assert_eq!(schema.primary_key, ["id"]);
+        assert_eq!(schema.nullable, [Some(false), Some(false), Some(true)]);
+        assert_eq!(schema.unique_keys, [["y", "x"]]);
+        assert_eq!(
+            schema.joins,
+            vec![(
+                "parent".to_owned(),
+                vec![
+                    ("x".to_owned(), "b".to_owned()),
+                    ("y".to_owned(), "a".to_owned())
+                ]
+            )]
+        );
+        let selection = file.selection(&opts).await?;
+        assert_eq!(selection.function_kind("COUNT"), "aggregate");
+        assert_eq!(selection.function_kind("row_number"), "window");
+        assert_eq!(selection.function_kind("length"), "scalar");
+        assert_eq!(selection.function_kind("json_each"), "table_function");
+        assert_eq!(selection.function_kind("sqlite_version"), "unknown");
+        let narrowed =
+            ReadOnlySandbox::for_file(&path, false, Some(vec!["child".into()]), &opts).await?;
+        assert!(narrowed.schema("child", &opts).await?.joins.is_empty());
+        let surface = musq::QuerySurface::builder()
+            .table("child")
+            .columns(["x", "y"])
+            .table("parent")
+            .columns(["a"])
+            .views(
+                "CREATE TEMP VIEW summary AS SELECT x FROM child;",
+                ["summary"],
+            )
+            .build()?;
+        let sandbox = ReadOnlySandbox::from_surface(&path, false, surface);
+        let child = sandbox.schema("child", &opts).await?;
+        assert!(child.primary_key.is_empty() && child.joins.is_empty());
+        let summary = sandbox.schema("summary", &opts).await?;
+        assert_eq!(summary.kind, "computed");
+        assert_eq!(summary.nullable, [None]);
+        assert!(
+            summary.primary_key.is_empty()
+                && summary.unique_keys.is_empty()
+                && summary.joins.is_empty()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn file_discovery_and_execution_use_the_same_selection() -> anyhow::Result<()> {
         let (_dir, path, pool) = fixture().await?;
         let opts = SandboxQueryOptions::new();

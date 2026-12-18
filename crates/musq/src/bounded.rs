@@ -148,7 +148,7 @@ fn quoted(text: &str) -> Option<usize> {
     clippy::needless_pass_by_ref_mut,
     reason = "SQLite conversions through shared handles can invalidate borrowed bytes"
 )]
-fn borrow(handle: &mut StatementHandle, index: usize) -> Result<BorrowedValue<'_>> {
+pub fn borrow(handle: &mut StatementHandle, index: usize) -> Result<BorrowedValue<'_>> {
     let kind = handle.column_type(index);
     let ptr = match kind {
         SQLITE_NULL => return Ok(BorrowedValue::Null),
@@ -184,7 +184,7 @@ fn borrow(handle: &mut StatementHandle, index: usize) -> Result<BorrowedValue<'_
 
 impl BorrowedValue<'_> {
     /// Additional native allocation for variable-length data.
-    fn bytes(self) -> usize {
+    pub(crate) fn bytes(self) -> usize {
         match self {
             Self::Text(text) => text.len(),
             Self::Blob(bytes) => bytes.len(),
@@ -193,7 +193,7 @@ impl BorrowedValue<'_> {
     }
 
     /// Copy only accepted values and preserve the column's declared type.
-    fn copy(self, declared: SqliteDataType) -> Value {
+    pub(crate) fn copy(self, declared: SqliteDataType) -> Value {
         let type_info = (declared != SqliteDataType::Null).then_some(declared);
         match self {
             Self::Null => Value::Null { type_info },

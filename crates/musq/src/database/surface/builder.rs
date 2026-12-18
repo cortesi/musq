@@ -40,6 +40,8 @@ pub(in crate::database) struct Function {
 pub(in crate::database) struct Declaration {
     /// No owner for a standalone host.
     pub owner: Option<Owner>,
+    /// Same-name table projections. An absent list selects all columns.
+    pub projections: Vec<(String, Option<Vec<String>>)>,
     /// Trusted SQL scripts.
     pub scripts: Vec<String>,
     /// Public names before narrowing.
@@ -83,8 +85,8 @@ impl Scope {
 struct Projection {
     /// Physical table name.
     name: String,
-    /// Quoted projection list or a star.
-    columns: String,
+    /// Names in output order, or all columns.
+    columns: Option<Vec<String>>,
     /// Row predicate, when restricted.
     predicate: Option<String>,
 }
@@ -115,7 +117,7 @@ pub struct TableBuilder {
 impl TableBuilder {
     /// Expose every ordinary and generated column.
     pub fn all_columns(self) -> QuerySurfaceBuilder {
-        self.project("*".to_owned())
+        self.project(None)
     }
 
     /// Expose the named columns in the given order.
@@ -127,16 +129,11 @@ impl TableBuilder {
         if names.is_empty() || !unique(&names) {
             self.parent.fail();
         }
-        let columns = names
-            .iter()
-            .map(|name| format!("source.{}", quote_identifier(name)))
-            .collect::<Vec<_>>()
-            .join(", ");
-        self.project(columns)
+        self.project(Some(names))
     }
 
     /// Keep the projection until the host has supplied the predicates.
-    fn project(mut self, columns: String) -> QuerySurfaceBuilder {
+    fn project(mut self, columns: Option<Vec<String>>) -> QuerySurfaceBuilder {
         self.parent.declaration.exports.push(self.name.clone());
         self.parent.tables.push(Projection {
             name: self.name,
@@ -344,9 +341,19 @@ impl QuerySurfaceBuilder {
                 .predicate
                 .map(|p| format!(" WHERE ({p})"))
                 .unwrap_or_default();
+            let columns = table.columns.as_ref().map_or_else(
+                || "*".to_owned(),
+                |names| {
+                    names
+                        .iter()
+                        .map(|name| format!("source.{}", quote_identifier(name)))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                },
+            );
+            d.projections.push((table.name, table.columns));
             d.scripts.push(format!(
-                "CREATE TEMP VIEW {name} AS SELECT {} FROM main.{name} AS source{filter};",
-                table.columns
+                "CREATE TEMP VIEW {name} AS SELECT {columns} FROM main.{name} AS source{filter};"
             ));
         }
         let functions: Vec<_> = d.functions.iter().map(|f| f.name.clone()).collect();

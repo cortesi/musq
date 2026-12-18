@@ -32,6 +32,7 @@ use crate::{
         ffi,
         function::{RegisteredFunction, register_function},
         hooks as sqlite_hooks,
+        table::Module as TableModule,
     },
     transaction::{TransactionBehavior, TxnState, begin_sql, commit_sql, rollback_sql},
 };
@@ -263,6 +264,8 @@ enum Command {
     },
     /// Report the SQLite transaction lock state.
     TransactionState {
+        /// Inspect main alone even when TEMP holds writes.
+        main: bool,
         /// Response channel.
         tx: oneshot::Sender<Result<TxnState>>,
     },
@@ -325,6 +328,13 @@ enum Command {
     },
     /// Remove any active authorizer callback from the SQLite connection.
     ClearAuthorizer {
+        /// Response channel.
+        tx: oneshot::Sender<Result<()>>,
+    },
+    /// Install an eponymous table on this worker.
+    Table {
+        /// Trusted module and operation budget.
+        module: TableModule,
         /// Response channel.
         tx: oneshot::Sender<Result<()>>,
     },
@@ -396,6 +406,13 @@ enum Command {
         tx: oneshot::Sender<()>,
     },
 
+    /// Retain only sandbox modules after the schema inventory.
+    RestrictModules {
+        /// Validated host modules or FTS5 for a private search.
+        modules: Vec<CString>,
+        /// Response channel.
+        tx: oneshot::Sender<Result<()>>,
+    },
     /// Shut down the worker thread.
     Shutdown {
         /// Response channel.
@@ -501,6 +518,23 @@ impl WorkerSession {
         Some(session)
     }
 
+    /// Register one module after releasing statements that may refer to it.
+    fn register_table_module(&mut self, module: TableModule, tx: oneshot::Sender<Result<()>>) {
+        self.clear_statements();
+        // SAFETY: This worker owns the connection until close.
+        tx.send(unsafe { module.register(self.conn.handle.as_ptr()) })
+            .ok();
+    }
+
+    /// Remove modules that the selection does not use.
+    fn retain_modules(&mut self, modules: &[CString], tx: oneshot::Sender<Result<()>>) {
+        self.clear_statements();
+        let db = self.conn.handle.as_ptr();
+        // SAFETY: Only this worker uses the live database handle.
+        tx.send(unsafe { ffi::restrict_modules(db, modules) }.map_err(Error::from))
+            .ok();
+    }
+
     /// Handle one command. Returns `true` when the worker should stop.
     fn handle(&mut self, cmd: Command) -> bool {
         match cmd {
@@ -526,8 +560,8 @@ impl WorkerSession {
                 }))
                 .ok();
             }
-            Command::TransactionState { tx } => {
-                tx.send(txn_state(&self.conn)).ok();
+            Command::TransactionState { main, tx } => {
+                tx.send(txn_state(&self.conn, main)).ok();
             }
             Command::Serialize { schema, tx } => {
                 tx.send(serialize_schema(&self.conn, &schema)).ok();
@@ -560,6 +594,7 @@ impl WorkerSession {
             Command::SetRollbackHook { events, tx } => self.install_rollback_hook(events, tx),
             Command::SetAuthorizer { callback, tx } => self.install_authorizer(callback, tx),
             Command::ClearAuthorizer { tx } => self.clear_authorizer(tx),
+            Command::Table { module, tx } => self.register_table_module(module, tx),
             Command::RegisterFunction { function, tx } => self.register_function(&function, tx),
             Command::Commit { tx } => self.commit(tx),
             Command::Rollback { tx } => self.rollback(tx),
@@ -592,6 +627,7 @@ impl WorkerSession {
                 self.clear_statements();
                 tx.send(()).ok();
             }
+            Command::RestrictModules { modules, tx } => self.retain_modules(&modules, tx),
             Command::Shutdown { tx } => {
                 self.shutdown(tx);
                 return true;
@@ -1047,8 +1083,8 @@ impl ConnectionWorker {
     }
 
     /// Report the SQLite transaction lock state.
-    pub(crate) async fn transaction_state(&self) -> Result<TxnState> {
-        self.oneshot_cmd(|tx| Command::TransactionState { tx })
+    pub(crate) async fn transaction_state(&self, main: bool) -> Result<TxnState> {
+        self.oneshot_cmd(|tx| Command::TransactionState { main, tx })
             .await?
     }
 
@@ -1132,6 +1168,10 @@ impl ConnectionWorker {
             .await?
     }
 
+    /// Register a trusted table on the worker.
+    pub(crate) async fn register_table(&self, module: TableModule) -> Result<()> {
+        self.oneshot_cmd(|tx| Command::Table { module, tx }).await?
+    }
     /// Register a scalar function on the worker thread.
     pub(crate) async fn register_function(&self, function: Arc<RegisteredFunction>) -> Result<()> {
         self.oneshot_cmd(|tx| Command::RegisterFunction { function, tx })
@@ -1243,6 +1283,12 @@ impl ConnectionWorker {
     /// Clear cached statements in tests.
     pub(crate) async fn clear_cache(&self) -> Result<()> {
         self.oneshot_cmd(|tx| Command::ClearCache { tx }).await
+    }
+
+    /// Remove virtual table modules that the installed surface does not need.
+    pub(crate) async fn restrict_modules(&self, modules: Vec<CString>) -> Result<()> {
+        self.oneshot_cmd(|tx| Command::RestrictModules { modules, tx })
+            .await?
     }
 
     /// Send a command to the worker to shut down the processing thread.
@@ -1399,8 +1445,9 @@ fn frames_to_option(frames: i32) -> Option<i32> {
 }
 
 /// Map `sqlite3_txn_state` to [`TxnState`].
-fn txn_state(conn: &ConnectionState) -> Result<TxnState> {
-    let state = unsafe { ffi::txn_state(conn.handle.as_ptr(), ptr::null()) };
+fn txn_state(conn: &ConnectionState, main: bool) -> Result<TxnState> {
+    let schema = if main { c"main".as_ptr() } else { ptr::null() };
+    let state = unsafe { ffi::txn_state(conn.handle.as_ptr(), schema) };
     match state {
         libsqlite3_sys::SQLITE_TXN_NONE => Ok(TxnState::None),
         libsqlite3_sys::SQLITE_TXN_READ => Ok(TxnState::Read),

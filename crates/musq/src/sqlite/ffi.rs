@@ -4,7 +4,7 @@
 #[cfg(feature = "vec")]
 use std::mem::transmute;
 use std::{
-    ffi::c_void,
+    ffi::{CString, c_void},
     mem::size_of,
     os::raw::{c_char, c_int},
     ptr,
@@ -614,6 +614,30 @@ pub(in crate::sqlite) unsafe fn column_count(stmt: *mut sqlite3_stmt) -> i32 {
 #[inline]
 pub(in crate::sqlite) unsafe fn stmt_status(stmt: *mut sqlite3_stmt, op: c_int) -> i32 {
     unsafe { ffi_sys::sqlite3_stmt_status(stmt, op, 0) }
+}
+
+/// Retain JSON and the modules selected by the host.
+///
+/// # Safety
+/// The worker must have exclusive access to the open database.
+pub(in crate::sqlite) unsafe fn restrict_modules(
+    db: *mut sqlite3,
+    modules: &[CString],
+) -> StdResult<(), SqliteError> {
+    let mut keep = vec![
+        c"json_each".as_ptr(),
+        c"json_tree".as_ptr(),
+        c"jsonb_each".as_ptr(),
+        c"jsonb_tree".as_ptr(),
+    ];
+    keep.extend(modules.iter().map(|module| module.as_ptr()));
+    keep.push(ptr::null());
+    // SAFETY: The list and each name end in a null sentinel and live through
+    // this call.
+    if unsafe { ffi_sys::sqlite3_drop_modules(db, keep.as_mut_ptr()) } != ffi_sys::SQLITE_OK {
+        return Err(SqliteError::new(db));
+    }
+    Ok(())
 }
 
 /// Check either SQLite explanation mode.

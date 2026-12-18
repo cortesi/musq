@@ -21,11 +21,12 @@ use self::writer::{Commit, LazyWriter};
 pub use self::{
     archive::ArchivePublication,
     catalog::{DdlScope, SchemaCatalog},
-    module::{Module, ModuleMount, ModuleRecord},
+    module::{Module, ModuleMount, ModuleRecord, module_record_on, verify_module_on},
     registry::DatabaseRegistry,
     sandbox::{
-        ReadOnlySandbox, SandboxColumnInfo, SandboxQueryOptions, SandboxQueryResult,
-        SandboxTableInfo, SandboxTableSchema, Selection, fleet_query, validate_single_statement,
+        ReadOnlySandbox, ReadSession, SandboxColumnInfo, SandboxQueryOptions, SandboxQueryResult,
+        SandboxTableInfo, SandboxTableSchema, SearchCorpus, SearchPage, SearchTokenizer, Selection,
+        fleet_query, validate_single_statement,
     },
     storage::{StorageReport, TreeKind, TreeStorage},
     surface::{

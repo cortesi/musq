@@ -33,7 +33,7 @@ unsafe impl Send for StatementHandle {}
 
 impl StatementHandle {
     /// Create a new statement handle wrapper.
-    pub(super) fn new(ptr: NonNull<sqlite3_stmt>) -> Self {
+    pub(in crate::sqlite) fn new(ptr: NonNull<sqlite3_stmt>) -> Self {
         Self {
             ptr,
             previous: [0; 5],

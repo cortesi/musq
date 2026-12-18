@@ -929,6 +929,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pinned_connection_verifies_module_records() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let db = Database::open(dir.path().join("pinned.db"), DatabaseOptions::new()).await?;
+        let record = db.mount(GateTestModule).await?;
+        let conn = db.pool().acquire().await?;
+        assert_eq!(
+            conn.module_record(GateTestModule::ID).await?,
+            Some(record.clone())
+        );
+        assert_eq!(conn.verify_module::<GateTestModule>().await?, record);
+        assert_eq!(conn.module_record("missing").await?, None);
+        drop(conn);
+        db.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn open_existing_writable_and_with_module_never_create_or_mutate_foreign_files()
     -> anyhow::Result<()> {
         let dir = tempdir()?;

@@ -2,6 +2,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ffi::CString,
     mem,
     sync::{Arc, Mutex, PoisonError},
 };
@@ -9,15 +10,20 @@ use std::{
 use super::{
     ActionCode, AuthResult, Connection, QuerySurface, Result, SandboxRejection, SqlTokenKind,
     Value, ViewShape, allowed_function_names, contains_ascii_ci, is_builtin_table_function,
-    is_forbidden_catalog_table, query, rejected, replace_views_with_stubs, restore_views,
-    sql_tokens, temp_view_texts, view_shapes,
+    is_forbidden_catalog_table, query, rejected, sql_tokens, temp_view_texts, view_shapes,
+    with_stubs,
 };
-use crate::database::{SchemaCatalog, catalog::table::Kind, surface::Declaration};
+use crate::{
+    database::{SchemaCatalog, catalog::table::Kind, surface::Declaration},
+    sqlite::table::Module as TableModule,
+};
 
 /// Host-only identity of a resolved selection. Compare privately across opens.
 /// Scope values never enter SQL, discovery results or debug output.
-#[derive(Clone, PartialEq, Eq, Default)]
+#[derive(Clone, PartialEq, Eq, Hash, Default)]
 pub struct Selection {
+    /// Trusted signatures, including private SQL and dependencies.
+    signatures: Vec<crate::TableSignature>,
     /// Physical dependencies of the public roots.
     tables: Vec<String>,
     /// Public roots in discovery order.
@@ -28,6 +34,8 @@ pub struct Selection {
     modules: BTreeSet<(String, String, u32)>,
     /// Callable function names present on the pinned runtime.
     public: Vec<String>,
+    /// Callable kinds, excluding all private registrations.
+    kinds: BTreeMap<String, &'static str>,
     /// Public functions and reachable private functions.
     functions: BTreeSet<String>,
     /// Scope values, with exact SQLite storage class.
@@ -35,7 +43,7 @@ pub struct Selection {
 }
 
 /// Scope identity compares floating point bits and preserves text versus blob.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 enum Bound {
     /// Integer value.
     Integer(i64),
@@ -61,10 +69,28 @@ impl Bound {
 }
 
 impl Selection {
+    /// Keep only the modules registered for this selection.
+    pub(super) fn table_modules(&self) -> Result<Vec<CString>> {
+        self.signatures
+            .iter()
+            .map(|sig| CString::new(sig.name).map_err(|_| rejected(SandboxRejection::Surface)))
+            .collect()
+    }
+
     /// Public functions available on this connection after selection.
     #[must_use]
     pub fn public_functions(&self) -> &[String] {
         &self.public
+    }
+
+    /// Return the selected function kind. Unknown and private names both return
+    /// `unknown`. For overloaded names such as min, prefer the aggregate form.
+    #[must_use]
+    pub fn function_kind(&self, name: &str) -> &'static str {
+        self.kinds
+            .get(&name.to_ascii_lowercase())
+            .copied()
+            .unwrap_or("unknown")
     }
 
     /// Physical tables read by the selected relations, for trusted host checks.
@@ -421,16 +447,17 @@ pub(super) async fn functions(
     conn: &mut Connection,
     surface: &QuerySurface,
     sql_hint: &str,
+    refresh: bool,
 ) -> Result<()> {
     let declarations = active(surface);
     if declarations.iter().all(|d| d.functions.is_empty()) {
         return Ok(());
     }
-    let mut seen = registry(conn).await?;
+    let mut seen = registry(conn).await?.counts;
     for d in declarations {
         for f in &d.functions {
             let key = f.name.to_ascii_lowercase();
-            if seen.insert(key, 1).is_some() {
+            if seen.insert(key, 1) != refresh.then_some(1) {
                 return Err(rejected(SandboxRejection::Surface));
             }
             let work = conn.sandbox_work()?;
@@ -439,28 +466,163 @@ pub(super) async fn functions(
             work.check()?;
         }
     }
-    if registry(conn).await? != seen {
+    if registry(conn).await?.counts != seen {
         return Err(rejected(SandboxRejection::Surface));
     }
     Ok(())
 }
 
-/// Count the registered signatures for each function.
-async fn registry(conn: &Connection) -> Result<BTreeMap<String, usize>> {
-    let mut result = BTreeMap::new();
+/// Runtime signatures before restriction to the public names.
+#[derive(Default)]
+struct Registry {
+    /// Number of registered overloads by name.
+    counts: BTreeMap<String, usize>,
+    /// Kind of the public overload to describe.
+    kinds: BTreeMap<String, &'static str>,
+}
+
+/// SQLite reports both window-only functions and window-capable aggregates as
+/// w.
+async fn registry(conn: &Connection) -> Result<Registry> {
+    let mut result = Registry::default();
     for row in query("PRAGMA function_list").fetch_all(conn).await? {
         let name = row.get_value::<String>("name")?.to_ascii_lowercase();
-        *result.entry(name).or_default() += 1;
+        *result.counts.entry(name.clone()).or_default() += 1;
+        let kind = match row.get_value::<String>("type")?.as_str() {
+            "w" if matches!(
+                name.as_str(),
+                "cume_dist"
+                    | "dense_rank"
+                    | "first_value"
+                    | "lag"
+                    | "last_value"
+                    | "lead"
+                    | "nth_value"
+                    | "ntile"
+                    | "percent_rank"
+                    | "rank"
+                    | "row_number"
+            ) =>
+            {
+                "window"
+            }
+            "w" | "a" => "aggregate",
+            "s" => {
+                result.kinds.entry(name).or_insert("scalar");
+                continue;
+            }
+            _ => continue,
+        };
+        result.kinds.insert(name, kind);
     }
     Ok(result)
 }
 
 /// Validate all declared relations over stubs. The second prepare under the
 /// run authorizer checks the same dependencies after the real views return.
-pub(super) async fn validate(conn: &Connection, surface: &QuerySurface) -> Result<Access> {
-    let registered = registry(conn).await?;
+pub(super) async fn validate(conn: &mut Connection, selected: &QuerySurface) -> Result<Access> {
+    if selected.tables.is_empty() {
+        return validate_views(conn, selected).await;
+    }
+    // Resolve every trusted view before the modules even exist. This also
+    // rejects indirect dependencies through another host view.
+    let mut views = selected.clone();
+    views
+        .allowed_views
+        .retain(|n| selected.table_signature(n).is_none());
+    let mut access = validate_views(conn, &views).await?;
+    access.selection.names.clone_from(&selected.allowed_views);
+    let mut names = BTreeSet::new();
+    let mut physical = BTreeSet::new();
+    for row in query("PRAGMA table_list").fetch_all(&*conn).await? {
+        let name = row.get_value::<String>("name")?.to_ascii_lowercase();
+        if row.get_value::<String>("schema")? == "main"
+            && row.get_value::<String>("type")? == "table"
+        {
+            physical.insert(name.clone());
+        }
+        names.insert(name);
+    }
+    for row in query("PRAGMA module_list").fetch_all(&*conn).await? {
+        names.insert(row.get_value::<String>("name")?.to_ascii_lowercase());
+    }
+    if query("SELECT 1 FROM temp.sqlite_schema WHERE type='trigger'")
+        .fetch_optional(&*conn)
+        .await?
+        .is_some()
+    {
+        return Err(rejected(SandboxRejection::Surface));
+    }
+    for d in &selected.tables {
+        let sig = d.signature;
+        let mut columns = BTreeSet::new();
+        if !contains_ascii_ci(&selected.allowed_views, sig.name)
+            || !identifier(sig.name)
+            || is_forbidden_catalog_table(sig.name)
+            || !names.insert(sig.name.to_ascii_lowercase())
+            || !(1..=16).contains(&sig.inputs.len())
+            || !(1..=31).contains(&sig.columns.len())
+            || sig
+                .columns
+                .iter()
+                .chain(sig.inputs)
+                .any(|(n, _)| !identifier(n) || !columns.insert(n.to_ascii_lowercase()))
+        {
+            return Err(rejected(SandboxRejection::Surface));
+        }
+        for lookup in sig.lookups {
+            for table in lookup.tables {
+                if is_forbidden_catalog_table(table)
+                    || !physical.contains(&table.to_ascii_lowercase())
+                {
+                    return Err(rejected(SandboxRejection::Surface));
+                }
+                access.selection.tables.push(table.to_ascii_lowercase());
+            }
+        }
+        access.selection.signatures.push(sig);
+        access
+            .selection
+            .kinds
+            .insert(sig.name.to_ascii_lowercase(), "table_function");
+        conn.worker
+            .register_table(TableModule {
+                definition: d.clone(),
+                work: conn.sandbox_work()?,
+            })
+            .await?;
+        // Establish the declaration before SQLite installs the caller policy.
+        query(&format!(
+            "PRAGMA main.table_info({})",
+            crate::quote_identifier(sig.name)
+        ))
+        .fetch_all(&*conn)
+        .await?;
+    }
+    access.selection.tables.sort();
+    access.selection.tables.dedup();
+    Ok(access)
+}
+
+/// Restrict host identifiers to the portable SQL subset.
+fn identifier(name: &str) -> bool {
+    name.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Validate only the host view graph.
+async fn validate_views(conn: &mut Connection, surface: &QuerySurface) -> Result<Access> {
+    let mut registered = registry(conn).await?;
     let mut public = allowed_function_names(surface);
-    public.retain(|name| registered.contains_key(name));
+    public.retain(|name| registered.counts.contains_key(name));
+    registered
+        .kinds
+        .retain(|name, _| public.binary_search(name).is_ok());
+    // The sandbox admits exactly these built-in eponymous functions. Keep
+    // discovery and authorization on the same list, even before first use.
+    for &name in super::BUILTIN_ALLOWED_TABLE_FUNCTIONS {
+        registered.kinds.insert(name.to_owned(), "table_function");
+    }
     let standalone = Declaration::default();
     let (modules, catalog, views) = if surface.declarations.is_empty() {
         let views = temp_view_texts(conn)
@@ -500,20 +662,44 @@ pub(super) async fn validate(conn: &Connection, surface: &QuerySurface) -> Resul
         reads: BTreeMap::new(),
     };
     let before = temp_view_texts(conn).await?;
-    let shapes = view_shapes(conn, before.clone()).await?;
+    let shapes = view_shapes(conn, before).await?;
     if shapes.iter().any(|v| v.columns.is_none()) {
         return Err(rejected(SandboxRejection::Surface));
     }
-    replace_views_with_stubs(conn, &shapes).await?;
-    for view in &shapes {
-        let name = view.name.to_ascii_lowercase();
-        let reads = record(conn, view).await?;
-        graph.check(&name, &reads)?;
-        graph.reads.insert(name, reads);
+    // A standalone host view has no module inventory. Reject unsupported
+    // virtual tables and their storage before the names pass resets SQLite's
+    // schema and disconnects the modules.
+    let mut unsupported = BTreeSet::new();
+    if graph.catalog.is_none() && !shapes.is_empty() {
+        for row in query("PRAGMA main.table_list").fetch_all(&*conn).await? {
+            if matches!(
+                row.get_value::<String>("type")?.as_str(),
+                "virtual" | "shadow"
+            ) {
+                unsupported.insert(row.get_value::<String>("name")?.to_ascii_lowercase());
+            }
+        }
     }
+    with_stubs(conn, &shapes, async |conn| {
+        for view in &shapes {
+            let name = view.name.to_ascii_lowercase();
+            let reads = record(conn, view).await?;
+            if reads
+                .tables
+                .iter()
+                .any(|(db, table, _)| db == "main" && unsupported.contains(table))
+            {
+                return Err(rejected(SandboxRejection::Surface));
+            }
+            graph.check(&name, &reads)?;
+            graph.reads.insert(name, reads);
+        }
+        Ok(())
+    })
+    .await?;
     let mut access = graph.reachable(&surface.allowed_views)?;
     access.selection.public = graph.public;
-    restore_views(conn, &shapes, &before).await?;
+    access.selection.kinds = registered.kinds;
     for view in shapes {
         if let Some(entry) = access
             .selection

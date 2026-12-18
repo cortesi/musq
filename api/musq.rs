@@ -654,6 +654,29 @@ impl<T: crate::query::as_connection::AsConnection + Send> QueryExecutor for &mut
 
 impl<T: crate::query::as_connection::AsConnection + Sync> QueryExecutor for &T {}
 
+/// One worker-local scan. Musq retains each returned row until the next step.
+pub trait TableCursor {
+    /// Return exactly the declared columns or end the scan. For an unused
+    /// column the cursor can return an empty value of the declared type.
+    fn next(&mut self, context: &mut TableContext<'_>) -> crate::Result<Option<Vec<Value>>>;
+}
+
+/// Trusted implementation. Recheck grants and range limits on each open.
+/// Bound work between checks, reserve scratch before allocation and charge
+/// decoding through the context. Keep no connection or SQLite pointers.
+pub trait TableFunction: 'static + Send + Sync {
+    /// Open one scan. Bit i of used indicates a reference to result column i.
+    fn open(
+        &self,
+        context: &mut TableContext<'_>,
+        args: &[Value],
+        used: u32,
+    ) -> crate::Result<Box<dyn TableCursor>>;
+
+    /// Musq captures this declaration once when the host adds the function.
+    fn signature(&self) -> TableSignature;
+}
+
 /// Action code reported to a SQLite authorizer callback.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
@@ -1026,6 +1049,10 @@ impl Connection {
     /// Return a per-connection SQLite runtime limit via `sqlite3_limit`.
     pub async fn limit(&self, kind: SqliteLimit) -> crate::Result<u32>;
 
+    /// Load a module record on this connection, or return `None` if the
+    /// registry or the module does not exist.
+    pub async fn module_record(&self, module_id: &str) -> crate::Result<Option<ModuleRecord>>;
+
     /// Deliver a signal after SQLite commits a transaction.
     ///
     /// The hook cannot veto the commit. See [`Self::on_update`] for delivery
@@ -1136,6 +1163,10 @@ impl Connection {
     /// Use a read transaction to pin both checks and any subsequent application
     /// checks.
     pub async fn verify_archive(&self) -> crate::Result<()>;
+
+    /// Verify the installed prefix and readable schema version of `M` on
+    /// this connection.
+    pub async fn verify_module<M: Module>(&self) -> crate::Result<ModuleRecord>;
 
     /// Run a WAL checkpoint or inspect WAL status for an attached database.
     ///
@@ -1864,6 +1895,14 @@ pub enum LockingMode {
     Exclusive,
 }
 
+/// A private row retains the memory reservation until drop.
+pub struct LookupRow {/* private fields */}
+
+impl LookupRow {
+    /// Values in statement order. Reserve any copies retained after drop.
+    pub fn values(&self) -> &[Value];
+}
+
 /// Errors produced when mounting, migrating, or verifying a database module.
 #[derive(Debug, Display, std::error::Error)]
 #[non_exhaustive]
@@ -2566,6 +2605,19 @@ pub struct PoolStats {
     pub is_closed: bool,
 }
 
+/// Reviewed single SELECT. Use numbered parameters and qualify tables with
+/// main. The first row is the result. Functions, virtual tables and views are
+/// forbidden.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct PrivateLookup {
+    /// Fixed SQL text.
+    pub sql: &'static str,
+    /// Ordinary main tables that the statement may read.
+    pub tables: &'static [&'static str],
+    /// Exact parameter types in SQLite index order.
+    pub inputs: &'static [TableType],
+}
+
 /// Raw SQL query with bind parameters. Returned by [`query`].
 #[derive(Clone, Debug)]
 #[must_use = "query must be executed to affect database"]
@@ -2820,7 +2872,8 @@ pub struct QuerySurface {
     /// `CREATE TEMP VIEW ...` DDL scripts executed before authorizer
     /// installation.
     pub temp_views: Vec<String>,
-    /// Allowlisted `TEMP` view names exposed to sandboxed queries.
+    /// Allowlisted `TEMP` views and table functions exposed to sandboxed
+    /// queries.
     pub allowed_views: Vec<String>,
     /// Extra SQL scalar or aggregate function names allowlisted alongside the
     /// built-in safe read-only function set.
@@ -2959,6 +3012,11 @@ impl QuerySurface {
     where
         F: 'static + Fn(&[Value], &SandboxWork) -> crate::Result<Value> + Send + Sync;
 
+    /// Expose a trusted table function. Select it by its public relation
+    /// name. Each sandbox connection registers only the selected functions.
+    #[must_use]
+    pub fn with_table_function(self, host: impl TableFunction) -> Self;
+
     /// Add a `CREATE TEMP VIEW ...` DDL script.
     #[must_use]
     pub fn with_temp_view(self, ddl: impl Into<String>) -> Self;
@@ -3064,9 +3122,9 @@ impl ReadOnlySandbox {
     #[must_use]
     pub fn allowed_functions(&self) -> Vec<String>;
 
-    /// List the built-in table functions that the authorizer permits.
+    /// List built-in and host table functions selected on the surface.
     #[must_use]
-    pub const fn allowed_table_functions(&self) -> &'static [&'static str];
+    pub fn allowed_table_functions(&self) -> Vec<&'static str>;
 
     /// Explain one authorized read with the bindings and limits of
     /// [Self::query].
@@ -3138,6 +3196,18 @@ impl ReadOnlySandbox {
         options: &SandboxQueryOptions,
     ) -> crate::Result<Option<SandboxRow>>;
 
+    /// Pin the source before resolving membership. Share the selection, clock,
+    /// cancellation signal and cumulative work limits across all calls. Row
+    /// and encoded byte limits apply to each result.
+    ///
+    /// The timeout bounds the entire session, including time between calls.
+    /// Refresh hooks run under query-only mode and cannot write to TEMP.
+    /// Hooks must preserve the transaction. Function hooks must support
+    /// repeated installation, including an empty hint for setup and cleanup.
+    /// Put persistent TEMP view definitions in
+    /// [crate::QuerySurface::with_temp_view].
+    pub async fn read_session(&self, options: &SandboxQueryOptions) -> crate::Result<ReadSession>;
+
     /// Return detailed schema metadata for one allowlisted view named `name`.
     ///
     /// Runs on a trusted read-only connection without exposing `sqlite_schema`
@@ -3148,6 +3218,24 @@ impl ReadOnlySandbox {
         name: &str,
         options: &SandboxQueryOptions,
     ) -> crate::Result<SandboxTableSchema>;
+
+    /// Build and search a fresh private index on a dedicated read-only
+    /// snapshot. Bind `terms` as an FTS5 MATCH expression. The host quotes
+    /// literal words. `offset` skips ranked hits. Result limits apply to the
+    /// remaining rows.
+    ///
+    /// `authorize` must check the host's current grant for the supplied
+    /// selection before indexing, counting, ranking and release. Use the
+    /// cancellation signal to interrupt a long stage. No index or cursor
+    /// survives this call.
+    pub async fn search(
+        &self,
+        corpus: &SearchCorpus<'_>,
+        terms: &str,
+        offset: u64,
+        options: &SandboxQueryOptions,
+        authorize: impl Fn(&Selection) -> crate::Result<()>,
+    ) -> crate::Result<SearchPage>;
 
     /// Resolve the selection with the same checks as a query. The descriptor
     /// identifies permissions, not the database instance or its content.
@@ -3166,6 +3254,75 @@ impl ReadOnlySandbox {
         &self,
         options: &SandboxQueryOptions,
     ) -> crate::Result<Vec<SandboxTableInfo>>;
+}
+
+/// Serialized reads on one pinned snapshot. The session owns the idle
+/// connection. A call takes it under the session's only lock and returns it
+/// after cleanup. Dropping an active call interrupts the worker and signals the
+/// owner to close the connection. Expiry, revocation and drop also close an
+/// idle session. Use [Self::close] to wait for worker shutdown.
+pub struct ReadSession {/* private fields */}
+
+impl ReadSession {
+    /// Release the snapshot and wait for shutdown.
+    pub async fn close(self) -> crate::Result<()>;
+
+    /// Return the redacted query plan without executing the statement.
+    pub async fn explain(
+        &self,
+        sql: &str,
+        params: &SandboxBindings,
+    ) -> crate::Result<SandboxQueryResult>;
+
+    /// Apply [Self::query_with_options] rules to the redacted query plan.
+    pub async fn explain_with_options(
+        &self,
+        sql: &str,
+        params: &SandboxBindings,
+        options: &SandboxQueryOptions,
+    ) -> crate::Result<SandboxQueryResult>;
+
+    /// Execute an independently authorized statement.
+    pub async fn query(
+        &self,
+        sql: &str,
+        params: &SandboxBindings,
+    ) -> crate::Result<SandboxQueryResult>;
+
+    /// Return at most one row. Reject a second row.
+    pub async fn query_one(
+        &self,
+        sql: &str,
+        params: &SandboxBindings,
+    ) -> crate::Result<Option<SandboxRow>>;
+
+    /// Apply [Self::query_with_options] rules and reject a second row.
+    pub async fn query_one_with_options(
+        &self,
+        sql: &str,
+        params: &SandboxBindings,
+        options: &SandboxQueryOptions,
+    ) -> crate::Result<Option<SandboxRow>>;
+
+    /// Apply the supplied shape and cost rules to one statement. The session
+    /// caps the row, byte, SQLite and time limits. Connection settings and
+    /// cumulative work limits stay fixed. Either cancellation signal can stop
+    /// the call. Cancellation or timeout during execution closes the session.
+    pub async fn query_with_options(
+        &self,
+        sql: &str,
+        params: &SandboxBindings,
+        options: &SandboxQueryOptions,
+    ) -> crate::Result<SandboxQueryResult>;
+
+    /// Describe an installed public relation.
+    pub async fn schema(&self, name: &str) -> crate::Result<SandboxTableSchema>;
+
+    /// Return the verified identity of this selection.
+    pub async fn selection(&self) -> crate::Result<Selection>;
+
+    /// List the installed public relations on the pinned source.
+    pub async fn tables(&self) -> crate::Result<Vec<SandboxTableInfo>>;
 }
 
 /// A specialized `Result` type for Musq.
@@ -3639,6 +3796,16 @@ pub struct SandboxTableSchema {
     pub description: Option<String>,
     /// Projected columns in result order.
     pub columns: Vec<SandboxColumnInfo>,
+    /// Relation kind (table, view, computed or table_function).
+    pub kind: String,
+    /// Whether each column permits NULL, in result order. None means unknown.
+    pub nullable: Vec<Option<bool>>,
+    /// Complete visible primary key in constraint order.
+    pub primary_key: Vec<String>,
+    /// Complete unconditional unique keys other than the primary key.
+    pub unique_keys: Vec<Vec<String>>,
+    /// Foreign keys whose columns are visible on both selected tables.
+    pub joins: Vec<(String, Vec<(String, String)>)>,
     /// Public table shape. The implementation and its dependencies stay
     /// private.
     pub sql: String,
@@ -3801,9 +3968,43 @@ impl Scope {
     pub fn predicate(expression: impl Into<String>) -> Self;
 }
 
+/// Columns of a host-selected relation. Use a scoped view to restrict rows
+/// and compute eligible fields before indexing. No SQL fragments are accepted.
+#[derive(Clone, Copy, Debug)]
+pub struct SearchCorpus<'a> {
+    /// Public relation in the pinned selection.
+    pub relation: &'a str,
+    /// Unique, stable tuple of text or integer columns. Excluded from the
+    /// index.
+    pub references: &'a [&'a str],
+    /// Text columns to index separately, in order. NULL contributes no tokens.
+    pub fields: &'a [&'a str],
+    /// Tokenization policy of this corpus.
+    pub tokenizer: SearchTokenizer,
+}
+
+/// One page over the complete authorized corpus.
+#[derive(Debug)]
+pub struct SearchPage {
+    /// Matches before pagination.
+    pub total: u64,
+    /// Reference values in declaration order, then BM25 score and snippet.
+    /// Lower scores rank first. The reference tuple breaks ties.
+    pub hits: SandboxQueryResult,
+}
+
+/// Host-selected FTS5 tokenizer. Both choices use Unicode case folding.
+#[derive(Clone, Copy, Debug)]
+pub enum SearchTokenizer {
+    /// Preserve diacritics.
+    Unicode61,
+    /// Remove diacritics from Latin script, including composed letters.
+    Unicode61FoldDiacritics,
+}
+
 /// Host-only identity of a resolved selection. Compare privately across opens.
 /// Scope values never enter SQL, discovery results or debug output.
-#[derive(Clone, Default, Eq, PartialEq)]
+#[derive(Clone, Default, Eq, Hash, PartialEq)]
 pub struct Selection {/* private fields */}
 
 impl Selection {
@@ -3811,6 +4012,11 @@ impl Selection {
     /// Never publish this list through an untrusted SQL or metadata interface.
     #[must_use]
     pub fn base_tables(&self) -> &[String];
+
+    /// Return the selected function kind. Unknown and private names both return
+    /// `unknown`. For overloaded names such as min, prefer the aggregate form.
+    #[must_use]
+    pub fn function_kind(&self, name: &str) -> &'static str;
 
     /// Public functions available on this connection after selection.
     #[must_use]
@@ -4050,6 +4256,49 @@ impl TableBuilder {
     /// Expose the named columns in the given order.
     pub fn columns(self, names: impl IntoIterator<Item = impl Into<String>>)
     -> QuerySurfaceBuilder;
+}
+
+/// Column name and required storage class.
+pub type TableColumn = (&'static str, TableType);
+
+/// Access to the current operation inside a synchronous worker callback.
+pub struct TableContext<'a> {/* private fields */}
+
+impl TableContext<'_> {
+    /// Execute one declared lookup on the current snapshot. Musq charges
+    /// each attempt and the result before copying it.
+    pub fn lookup(&mut self, index: usize, args: &[Value]) -> crate::Result<Option<LookupRow>>;
+
+    /// Shared resource counters and cancellation.
+    pub fn work(&self) -> &SandboxWork;
+}
+
+impl !Send for TableContext {}
+impl !Sync for TableContext {}
+
+/// Host declaration. Use distinct ASCII identifiers. Up to 31 result columns
+/// and 16 required inputs are supported.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct TableSignature {
+    /// Public relation name.
+    pub name: &'static str,
+    /// Required hidden arguments.
+    pub inputs: &'static [TableColumn],
+    /// Visible columns in result order.
+    pub columns: &'static [TableColumn],
+    /// Private reads permitted for this cursor.
+    pub lookups: &'static [PrivateLookup],
+}
+
+/// Exact non-null storage class. Hidden arguments have no SQL affinity.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum TableType {
+    /// Signed 64-bit integer.
+    Integer,
+    /// UTF-8 string.
+    Text,
+    /// Binary data.
+    Blob,
 }
 
 /// UTF-8 text stored in a [`Value`].

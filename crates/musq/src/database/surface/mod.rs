@@ -11,7 +11,7 @@ use futures_core::future::BoxFuture;
 use super::catalog::CatalogSource;
 use crate::{
     Connection, FunctionFlags, Result, SandboxError, SandboxRejection, SandboxWork, SchemaCatalog,
-    Value,
+    Value, sqlite::table::Definition,
 };
 
 /// Trusted definitions grouped by module.
@@ -59,6 +59,8 @@ pub struct ViewMetadata {
 /// [`crate::ReadOnlySandbox`].
 #[derive(Clone, Default)]
 pub struct QuerySurface {
+    /// Host-owned direct table functions.
+    pub(super) tables: Vec<Definition>,
     /// Immutable groups of trusted declarations.
     pub(super) declarations: Vec<Arc<Declaration>>,
     /// Inventory of the active snapshot, absent on an unresolved declaration.
@@ -68,7 +70,8 @@ pub struct QuerySurface {
     /// `CREATE TEMP VIEW ...` DDL scripts executed before authorizer
     /// installation.
     pub temp_views: Vec<String>,
-    /// Allowlisted `TEMP` view names exposed to sandboxed queries.
+    /// Allowlisted `TEMP` views and table functions exposed to sandboxed
+    /// queries.
     pub allowed_views: Vec<String>,
     /// Extra SQL scalar or aggregate function names allowlisted alongside the
     /// built-in safe read-only function set.
@@ -164,9 +167,6 @@ impl QuerySurface {
         if self.declarations.is_empty() && self.resolvers.is_empty() {
             return Ok(self.clone());
         }
-        if conn.is_autocommit().await? {
-            crate::query("BEGIN").execute(conn).await?;
-        }
         let source = match self.resolvers.as_slice() {
             [] => CatalogSource::Modules,
             [(source, _)] => *source,
@@ -211,6 +211,26 @@ impl QuerySurface {
             && self.view_metadata.is_empty()
     }
 
+    /// Expose a trusted table function. Select it by its public relation
+    /// name. Each sandbox connection registers only the selected functions.
+    #[must_use]
+    pub fn with_table_function(mut self, host: impl crate::TableFunction) -> Self {
+        let signature = host.signature();
+        self.tables.push(Definition {
+            signature,
+            host: Arc::new(host),
+        });
+        self.with_allowed_view(signature.name)
+    }
+
+    /// Match only selected table functions.
+    pub(super) fn table_signature(&self, name: &str) -> Option<crate::TableSignature> {
+        self.tables
+            .iter()
+            .find(|d| d.signature.name.eq_ignore_ascii_case(name))
+            .map(|d| d.signature)
+    }
+
     /// Add a `CREATE TEMP VIEW ...` DDL script.
     #[must_use]
     pub fn with_temp_view(mut self, ddl: impl Into<String>) -> Self {
@@ -248,6 +268,11 @@ impl QuerySurface {
     pub fn retain_views(&mut self, mut predicate: impl FnMut(&str) -> bool) {
         self.allowed_views.retain(|name| predicate(name));
         let allowed = &self.allowed_views;
+        self.tables.retain(|d| {
+            allowed
+                .iter()
+                .any(|n| n.eq_ignore_ascii_case(d.signature.name))
+        });
         self.view_metadata.retain(|view_key, _| {
             allowed
                 .iter()
@@ -384,6 +409,7 @@ impl QuerySurface {
     /// Merge `other` into `self`, deduplicating allowlist entries and combining
     /// view metadata.
     pub fn merge(&mut self, other: &Self) {
+        self.tables.extend(other.tables.iter().cloned());
         self.declarations.extend(other.declarations.iter().cloned());
         self.resolvers.extend(other.resolvers.iter().cloned());
         self.temp_views.extend(other.temp_views.iter().cloned());
