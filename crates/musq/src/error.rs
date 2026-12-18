@@ -259,6 +259,14 @@ pub enum SandboxError {
     #[error("sandbox query denied: {}", .0.message)]
     Denied(Box<SandboxDenial>),
 
+    /// The host cancelled the operation.
+    #[error("sandbox operation cancelled")]
+    Cancelled,
+
+    /// A cumulative or concurrent work allowance was exhausted.
+    #[error("sandbox work limit exceeded: {0:?}")]
+    Work(crate::WorkResource),
+
     /// Query exceeded the configured statement timeout.
     #[error("sandbox query timed out: {0}")]
     Timeout(String),

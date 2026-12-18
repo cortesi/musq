@@ -103,6 +103,8 @@ pub struct Connection {
     pub(crate) row_channel_size: usize,
     /// Default start mode for [`Connection::begin`].
     pub(crate) default_transaction_behavior: crate::TransactionBehavior,
+    /// One operation budget shared by all callbacks on this connection.
+    work: Option<crate::SandboxWork>,
 }
 
 /// Internal state for an active connection.
@@ -141,7 +143,15 @@ impl Connection {
             worker,
             row_channel_size: options.row_channel_size,
             default_transaction_behavior: options.default_transaction_behavior,
+            work: options.sandbox_work.clone(),
         })
+    }
+
+    /// Require a budget before invoking any trusted sandbox callback.
+    pub(crate) fn sandbox_work(&self) -> Result<crate::SandboxWork> {
+        self.work
+            .clone()
+            .ok_or_else(|| Error::Configuration("sandbox callback requires a work budget".into()))
     }
 
     /// Close this connection and shut down its worker thread.
@@ -316,12 +326,10 @@ impl Connection {
     where
         F: Fn(&[Value]) -> Result<Value> + Send + Sync + 'static,
     {
-        let function = Arc::new(RegisteredFunction::new(
-            name.to_owned(),
-            n_args,
-            flags,
-            func,
-        ));
+        let function = Arc::new(
+            RegisteredFunction::new(name.to_owned(), n_args, flags, func)
+                .with_work(self.work.clone()),
+        );
         self.worker.register_function(function).await
     }
 

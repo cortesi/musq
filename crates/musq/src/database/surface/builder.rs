@@ -5,7 +5,9 @@ use std::{collections::BTreeSet, sync::Arc};
 use futures_core::future::BoxFuture;
 
 use super::{QuerySurface, SandboxPrepareHook};
-use crate::{Connection, Error, FunctionFlags, Result, SandboxError, Value, quote_identifier};
+use crate::{
+    Connection, Error, FunctionFlags, Result, SandboxError, SandboxWork, Value, quote_identifier,
+};
 
 /// A trusted module identity. The pinned inventory checks the prefix and
 /// version.
@@ -277,7 +279,7 @@ impl QuerySurfaceBuilder {
             direct_only: false,
             innocuous: true,
         };
-        let mut function = scalar(name.into(), 0, flags, move |_| Ok(bound.clone()), false);
+        let mut function = scalar(name.into(), 0, flags, move |_, _| Ok(bound.clone()), false);
         function.scope = Some(value);
         self.declaration.functions.push(function);
         self
@@ -289,7 +291,7 @@ impl QuerySurfaceBuilder {
         name: impl Into<String>,
         arity: i32,
         flags: FunctionFlags,
-        function: impl Fn(&[Value]) -> Result<Value> + Send + Sync + 'static,
+        function: impl Fn(&[Value], &SandboxWork) -> Result<Value> + Send + Sync + 'static,
     ) -> Self {
         self.declaration
             .functions
@@ -303,7 +305,7 @@ impl QuerySurfaceBuilder {
         name: impl Into<String>,
         arity: i32,
         flags: FunctionFlags,
-        function: impl Fn(&[Value]) -> Result<Value> + Send + Sync + 'static,
+        function: impl Fn(&[Value], &SandboxWork) -> Result<Value> + Send + Sync + 'static,
     ) -> Self {
         self.declaration
             .functions
@@ -314,7 +316,7 @@ impl QuerySurfaceBuilder {
     /// Register one public function that needs connection-local state.
     pub fn public_function_hook<F>(mut self, name: impl Into<String>, hook: F) -> Self
     where
-        F: for<'a> Fn(&'a mut Connection, &'a str) -> BoxFuture<'a, Result<()>>
+        F: for<'a> Fn(&'a mut Connection, &'a str, &'a SandboxWork) -> BoxFuture<'a, Result<()>>
             + Send
             + Sync
             + 'static,
@@ -364,16 +366,17 @@ fn scalar(
     name: String,
     arity: i32,
     flags: FunctionFlags,
-    function: impl Fn(&[Value]) -> Result<Value> + Send + Sync + 'static,
+    function: impl Fn(&[Value], &SandboxWork) -> Result<Value> + Send + Sync + 'static,
     public: bool,
 ) -> Function {
     let function = Arc::new(function);
     let registered = name.clone();
-    let install: SandboxPrepareHook = Arc::new(move |conn, _| {
+    let install: SandboxPrepareHook = Arc::new(move |conn, _, work| {
+        let work = work.clone();
         let name = registered.clone();
         let function = Arc::clone(&function);
         Box::pin(async move {
-            conn.register_function(&name, arity, flags, move |args| function(args))
+            conn.register_function(&name, arity, flags, move |args| function(args, &work))
                 .await
         })
     });

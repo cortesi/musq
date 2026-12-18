@@ -163,6 +163,8 @@ impl WorkerSharedState {
 struct StatementTimeout {
     /// Maximum time a statement may run.
     duration: Duration,
+    /// Shared work budget on a sandbox worker.
+    work: Option<crate::SandboxWork>,
     /// The latest deadline of each statement: the deadline of the operation
     /// that the statements serve, when the connection has one.
     limit: Cell<Option<Instant>>,
@@ -199,10 +201,13 @@ fn arm_timeout(timeout: Option<&StatementTimeout>) -> Option<TimeoutGuard<'_>> {
 /// SQLite progress-handler callback. Returns non-zero when the deadline has
 /// passed.
 unsafe extern "C" fn progress_callback(p_arg: *mut c_void) -> c_int {
-    // SAFETY: the worker registers this pointer as `&Cell<Option<Instant>>`
-    // and keeps that cell alive until the connection is closed.
-    let deadline = unsafe { &*p_arg.cast::<Cell<Option<Instant>>>() };
-    c_int::from(matches!(deadline.get(), Some(deadline) if Instant::now() >= deadline))
+    // SAFETY: the worker registers its boxed timeout and drops the
+    // connection before dropping that box.
+    let timeout = unsafe { &*p_arg.cast::<StatementTimeout>() };
+    if let Some(work) = &timeout.work {
+        return c_int::from(work.progress());
+    }
+    c_int::from(matches!(timeout.deadline.get(), Some(deadline) if Instant::now() >= deadline))
 }
 
 /// What SQLite compiled from one SQL text.
@@ -422,22 +427,31 @@ impl WorkerSession {
             }
         };
 
-        let timeout = params.statement_timeout.map(|duration| {
-            Box::new(StatementTimeout {
-                duration,
-                limit: Cell::new(None),
-                deadline: Cell::new(None),
-            })
-        });
+        let timeout = params
+            .statement_timeout
+            .or_else(|| params.sandbox_work.as_ref().map(|_| Duration::MAX))
+            .map(|duration| {
+                Box::new(StatementTimeout {
+                    duration,
+                    work: params.sandbox_work.clone(),
+                    limit: Cell::new(None),
+                    deadline: Cell::new(None),
+                })
+            });
         if let Some(timeout) = timeout.as_ref() {
             // SAFETY: the handle is live and `timeout` lives until this
             // worker returns, after which the connection is closed.
             unsafe {
                 ffi::progress_handler(
                     conn.handle.as_ptr(),
-                    PROGRESS_INTERVAL,
+                    // A longer interval misses short prepares and statements.
+                    if timeout.work.is_some() {
+                        1
+                    } else {
+                        PROGRESS_INTERVAL
+                    },
                     Some(progress_callback),
-                    ptr::from_ref(&timeout.deadline).cast::<c_void>().cast_mut(),
+                    ptr::from_ref(timeout.as_ref()).cast::<c_void>().cast_mut(),
                 );
             }
         }
@@ -456,14 +470,9 @@ impl WorkerSession {
             *db = Some(PublishedDb(conn.handle.as_non_null()));
         }
 
-        if establish_tx
-            .send(Ok((command_tx, Arc::clone(&shared))))
-            .is_err()
-        {
-            return None;
-        }
-
-        Some(Self {
+        // Use the session's drop order even if the waiter disappeared.
+        // SQLite must close before the progress callback storage is freed.
+        let session = Self {
             _clear_db: clear_db,
             conn,
             shared,
@@ -471,7 +480,11 @@ impl WorkerSession {
             ignore_next_start_rollback: false,
             transaction_aborted: false,
             authorizer: None,
-        })
+        };
+        establish_tx
+            .send(Ok((command_tx, Arc::clone(&session.shared))))
+            .ok()?;
+        Some(session)
     }
 
     /// Handle one command. Returns `true` when the worker should stop.

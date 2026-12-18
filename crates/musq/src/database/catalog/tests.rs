@@ -400,3 +400,30 @@ async fn verifies_with_source_trigger_step_limit() -> Result<()> {
     assert!(SchemaCatalog::read(&mut tx).await.is_err());
     Ok(())
 }
+
+#[tokio::test]
+async fn default_surface_excludes_storage_and_reserved_names() -> Result<()> {
+    let catalog = read(&format!(
+        "{CREATE_MODULES_TABLE_SQL};
+         CREATE TABLE items(id INTEGER PRIMARY KEY AUTOINCREMENT, n INTEGER, doubled AS (n*2));
+         CREATE VIEW saved AS SELECT * FROM items;
+         CREATE VIRTUAL TABLE docs USING fts5(body);
+         CREATE TABLE JSON_Each(value);
+         ANALYZE;"
+    ))
+    .await?;
+    let surface = catalog.default_surface()?;
+    assert_eq!(surface.allowed_views, ["items"]);
+    for hidden in [
+        "_musq_modules",
+        "sqlite_stat1",
+        "sqlite_sequence",
+        "saved",
+        "docs",
+        "docs_data",
+        "JSON_Each",
+    ] {
+        assert!(surface.select(&[hidden]).is_err());
+    }
+    Ok(())
+}

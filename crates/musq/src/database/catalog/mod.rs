@@ -2,7 +2,11 @@
 
 use std::{collections::BTreeMap, path::Path};
 
-use super::module::{self, SchemaObject};
+use super::{
+    module::{self, SchemaObject},
+    sandbox::{is_builtin_table_function, is_forbidden_catalog_table},
+    surface::QuerySurface,
+};
 use crate::{
     Connection, Error, Musq, Result, SandboxError, SandboxLimits, Transaction, TransactionBehavior,
     TxnState, query, query_as, query_scalar, sql_tokens,
@@ -132,6 +136,64 @@ impl SchemaCatalog {
             }
         }
         Ok(catalog)
+    }
+
+    /// Project the ordinary user tables in this snapshot. Include generated
+    /// columns. Omit stored views, virtual and shadow tables, host metadata
+    /// and names reserved for SQLite and sandbox table functions.
+    ///
+    /// Each table has its own declaration so that [`QuerySurface::select`]
+    /// can drop all reads of an excluded table.
+    pub fn default_surface(&self) -> Result<QuerySurface> {
+        let mut surface = QuerySurface::new();
+        for (name, info) in &self.tables {
+            if info.kind != table::Kind::Table
+                || is_forbidden_catalog_table(name)
+                || is_builtin_table_function(name)
+            {
+                continue;
+            }
+            let columns = info
+                .columns
+                .iter()
+                .filter(|column| column.kind != table::ColumnKind::Hidden)
+                .map(|column| column.name.as_str());
+            let declaration = QuerySurface::builder()
+                .table(name)
+                .columns(columns)
+                .build()?;
+            surface.merge(&declaration);
+        }
+        Ok(surface)
+    }
+
+    /// Freeze only the requested table shapes. Future resolutions share
+    /// the pinned catalog with the authorizer and never add new names.
+    pub(super) fn file_surface(mut self, selection: Option<&[String]>) -> Result<QuerySurface> {
+        let mut surface = self.default_surface()?;
+        if let Some(names) = selection {
+            let names: Vec<_> = names.iter().map(String::as_str).collect();
+            surface = surface.select(&names)?;
+        }
+        let mut expected = Vec::with_capacity(surface.allowed_views.len());
+        for name in &surface.allowed_views {
+            let table = self.tables.remove(name).ok_or_else(mismatch)?;
+            expected.push((name.clone(), table.columns));
+        }
+        let original = surface.clone();
+        Ok(surface.with_catalog_resolver(move |_, catalog, _| {
+            let valid = expected.iter().all(|(name, columns)| {
+                catalog.tables.get(name).is_some_and(|current| {
+                    current.kind == table::Kind::Table && &current.columns == columns
+                })
+            });
+            let resolved = if valid {
+                Ok(original.clone())
+            } else {
+                Err(mismatch())
+            };
+            Box::pin(async move { resolved })
+        }))
     }
 
     /// Resolve a table prefix without treating a registry claim as authority.
