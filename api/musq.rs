@@ -815,6 +815,12 @@ pub enum BindingError {
     Mixed,
 }
 
+/// A retained value stays charged until the last reader releases it.
+#[derive(Clone)]
+pub struct CachedBytes(_);
+
+impl AsRef<[u8]> for CachedBytes {}
+
 /// A collection of typed query fragments joined as one `WHERE` clause.
 #[derive(Default)]
 pub struct Conditions {/* private fields */}
@@ -2811,7 +2817,11 @@ impl ReadOnlySandbox {
     /// Runs on a trusted read-only connection without exposing `sqlite_schema`
     /// or `PRAGMA` to sandboxed SQL. Returns [`SandboxError::Rejected`] when
     /// `name` is not allowlisted on this sandbox or does not exist in `temp`.
-    pub async fn schema(&self, name: &str) -> crate::Result<SandboxTableSchema>;
+    pub async fn schema(
+        &self,
+        name: &str,
+        options: &SandboxQueryOptions,
+    ) -> crate::Result<SandboxTableSchema>;
 
     /// Return the active [`QuerySurface`].
     #[must_use]
@@ -2822,7 +2832,10 @@ impl ReadOnlySandbox {
     ///
     /// Runs on a trusted read-only connection without exposing `sqlite_schema`
     /// or `PRAGMA` to sandboxed SQL.
-    pub async fn tables(&self) -> crate::Result<Vec<SandboxTableInfo>>;
+    pub async fn tables(
+        &self,
+        options: &SandboxQueryOptions,
+    ) -> crate::Result<Vec<SandboxTableInfo>>;
 }
 
 /// A specialized `Result` type for Musq.
@@ -2879,6 +2892,24 @@ impl SandboxBindings {
     pub fn named(entries: impl IntoIterator<Item = (String, Value)>) -> crate::Result<Self>;
 }
 
+/// One-way signal. Cancelling any clone stops every operation that uses it.
+/// Use a new token for an independent operation.
+#[derive(Clone, Debug, Default)]
+pub struct SandboxCancellation(_);
+
+impl SandboxCancellation {
+    /// Wake waiting tasks and signal synchronous callbacks to stop.
+    pub fn cancel(&self);
+
+    /// Return whether a caller has requested cancellation.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool;
+
+    /// Create a signal that has not fired.
+    #[must_use]
+    pub fn new() -> Self;
+}
+
 /// Metadata for one projected column of an allowlisted [`ReadOnlySandbox`]
 /// view.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -2931,6 +2962,12 @@ pub enum SandboxError {
     /// Query was denied by the SQLite authorizer during statement preparation.
     #[error("sandbox query denied: {}", .0.message)]
     Denied(Box<SandboxDenial>),
+    /// The host cancelled the operation.
+    #[error("sandbox operation cancelled")]
+    Cancelled,
+    /// A cumulative or concurrent work allowance was exhausted.
+    #[error("sandbox work limit exceeded: {0:?}")]
+    Work(WorkResource),
     /// Query exceeded the configured statement timeout.
     #[error("sandbox query timed out: {0}")]
     Timeout(String),
@@ -2989,7 +3026,7 @@ impl SandboxLimits {
     /// Limit each schema to 512 objects and each trigger to four steps.
     /// Keep the application profile's other limits.
     #[must_use]
-    pub fn ordinary_file() -> Self;
+    pub const fn ordinary_file() -> Self;
 }
 
 /// Async pre-authorizer connection hook executed on a fresh read-only sandbox
@@ -3015,6 +3052,10 @@ pub struct SandboxQueryOptions {
     /// Timeout of a query from its start, over each of its statements,
     /// enforced by `sqlite3_progress_handler`.
     pub timeout: Duration,
+    /// Host work limits across setup, statements and callbacks.
+    pub work_limits: SandboxWorkLimits,
+    /// Optional host cancellation signal.
+    pub cancellation: Option<SandboxCancellation>,
     /// `SQLITE_LIMIT_LENGTH` cap in bytes.
     pub limit_length: u32,
     /// `SQLITE_LIMIT_SQL_LENGTH` cap in bytes.
@@ -3027,9 +3068,21 @@ pub struct SandboxQueryOptions {
     pub cache_size_kib: i32,
     /// Open connections with SQLite `immutable=1` in [`fleet_query`].
     pub immutable: bool,
+    /// SQLite connection limits for each file in [`fleet_query`].
+    /// Defaults to [`SandboxLimits::ordinary_file`].
+    pub fleet_limits: SandboxLimits,
 }
 
 impl SandboxQueryOptions {
+    /// Stop waiting and interrupt SQLite when the host cancels this token.
+    #[must_use]
+    pub fn cancellation(self, token: SandboxCancellation) -> Self;
+
+    /// Set the limits on each [`fleet_query`] connection. Use
+    /// [`SandboxLimits::default`] for known application schemas.
+    #[must_use]
+    pub const fn fleet_limits(self, limits: SandboxLimits) -> Self;
+
     /// Set whether [`fleet_query`] opens files with `immutable=1`.
     #[must_use]
     pub const fn immutable(self, immutable: bool) -> Self;
@@ -3065,6 +3118,10 @@ impl SandboxQueryOptions {
     /// Set the timeout of a query.
     #[must_use]
     pub const fn timeout(self, timeout: Duration) -> Self;
+
+    /// Set the cumulative work limits for this operation.
+    #[must_use]
+    pub const fn work_limits(self, limits: SandboxWorkLimits) -> Self;
 }
 
 /// Tabular result returned by [`ReadOnlySandbox::query`] and [`fleet_query`].
@@ -3107,6 +3164,85 @@ pub struct SandboxTableSchema {
     pub columns: Vec<SandboxColumnInfo>,
     /// `CREATE VIEW ...` SQL recorded in `temp.sqlite_schema`.
     pub sql: String,
+}
+
+/// Operation context for bounded, cooperative host work. Call [`Self::check`]
+/// between bounded units of synchronous work. SQLite cannot preempt a callback.
+#[derive(Clone, Debug)]
+pub struct SandboxWork(_);
+
+impl SandboxWork {
+    /// Cache bytes for this statement. Include the callback identity and all
+    /// access parameters in the key. Reserve the new entry before replacing
+    /// the old one. Charge an extra 128 bytes per entry to bound tiny keys.
+    pub fn cache(&self, key: &[u8], value: &[u8]) -> crate::Result<()>;
+
+    /// Return an immutable cached value by a host-scoped key.
+    pub fn cached(&self, key: &[u8]) -> crate::Result<Option<CachedBytes>>;
+
+    /// Charge the cumulative host input before reading or decoding it.
+    pub fn charge_input(&self, bytes: u64) -> crate::Result<()>;
+
+    /// Charge the cumulative output before producing it.
+    pub fn charge_output(&self, bytes: u64) -> crate::Result<()>;
+
+    /// Return the first cancellation, timeout or work refusal.
+    pub fn check(&self) -> crate::Result<()>;
+
+    /// Read the work counters without recording query text or data.
+    #[must_use]
+    pub fn counters(&self) -> SandboxWorkCounters;
+
+    /// Return the effective operation limits.
+    #[must_use]
+    pub fn limits(&self) -> SandboxWorkLimits;
+
+    /// Remaining time, or `Duration::MAX` for an unrepresentable deadline.
+    #[must_use]
+    pub fn remaining(&self) -> Duration;
+
+    /// Reserve scratch memory before allocating. Drop the guard to release it.
+    pub fn reserve(&self, bytes: u64) -> crate::Result<WorkReservation>;
+}
+
+/// Current work counters. SQLite progress includes preparation work and
+/// can differ from the VM steps of a single completed statement.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SandboxWorkCounters {
+    /// SQLite progress units used.
+    pub vm_steps: u64,
+    /// Host input bytes consumed.
+    pub input_bytes: u64,
+    /// Host output bytes produced.
+    pub output_bytes: u64,
+    /// Scratch bytes currently reserved.
+    pub memory_bytes: u64,
+    /// Cache bytes currently reserved.
+    pub cache_bytes: u64,
+}
+
+/// Bounds for one sandbox operation, shared by every file in a fleet.
+/// Host callbacks charge input and output before decoding or copying.
+/// The memory limits apply to host reservations, separately from SQLite.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SandboxWorkLimits {
+    /// SQLite progress units, including preparation. Default is 100 million.
+    pub vm_steps: u64,
+    /// Cumulative bytes read by callbacks. Default is 64 MiB.
+    pub input_bytes: u64,
+    /// Cumulative bytes produced by callbacks. Default is 64 MiB.
+    pub output_bytes: u64,
+    /// Concurrent scratch reservations by callbacks. Default is 16 MiB.
+    pub memory_bytes: u64,
+    /// Live cache key and value bytes, plus entry charges. Default is 4 MiB.
+    pub cache_bytes: u64,
+    /// Private SQLite temporary storage. Default is 64 MiB.
+    pub temp_bytes: u64,
+}
+
+impl SandboxWorkLimits {
+    /// Default limits used by [`SandboxQueryOptions::new`].
+    pub const DEFAULT: Self = _;
 }
 
 /// Physical inventory of one main database snapshot.
@@ -3686,6 +3822,30 @@ pub enum WalCheckpointMode {
     /// Like restart checkpointing, and truncate the WAL to zero bytes on
     /// success.
     Truncate,
+}
+
+/// Bytes held against the operation's memory allowance until this guard drops.
+#[derive(Debug)]
+#[must_use = "hold the reservation while the memory is in use"]
+pub struct WorkReservation {/* private fields */}
+
+impl Drop for WorkReservation {}
+
+/// The operation exhausted this resource.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WorkResource {
+    /// SQLite preparation and execution.
+    VmSteps,
+    /// Cumulative host input.
+    InputBytes,
+    /// Cumulative host output.
+    OutputBytes,
+    /// Live scratch allocations.
+    MemoryBytes,
+    /// Live cache entries.
+    CacheBytes,
+    /// Private SQLite temporary storage.
+    TempBytes,
 }
 
 /// Refuse an immutable open when `path` has a live `-wal` or `-shm` sidecar.

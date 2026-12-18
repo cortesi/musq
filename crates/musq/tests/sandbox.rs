@@ -876,12 +876,15 @@ mod tests {
         assert!(matches!(denied, Error::Sandbox(SandboxError::Denied(_))));
 
         // Catalog lists only retained views and refuses excluded views.
-        let tables = sandbox.tables().await?;
+        let tables = sandbox.tables(&SandboxQueryOptions::new()).await?;
         let names: Vec<&str> = tables.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(names, ["v_a_items", "v_b_tags"]);
         assert_eq!(tables[0].description.as_deref(), Some("Public items"));
 
-        let schema_err = sandbox.schema("v_wf_runs").await.unwrap_err();
+        let schema_err = sandbox
+            .schema("v_wf_runs", &SandboxQueryOptions::new())
+            .await
+            .unwrap_err();
         assert!(matches!(
             schema_err,
             Error::Sandbox(SandboxError::Rejected(_))
@@ -1188,7 +1191,7 @@ mod tests {
 
         let sandbox = ReadOnlySandbox::from_surface(db.path(), false, surface);
 
-        let tables = sandbox.tables().await?;
+        let tables = sandbox.tables(&SandboxQueryOptions::new()).await?;
         assert_eq!(
             tables,
             vec![
@@ -1210,7 +1213,9 @@ mod tests {
             ]
         );
 
-        let items_schema = sandbox.schema("V_A_ITEMS").await?;
+        let items_schema = sandbox
+            .schema("V_A_ITEMS", &SandboxQueryOptions::new())
+            .await?;
         assert_eq!(items_schema.name, "v_a_items");
         assert_eq!(
             items_schema.description.as_deref(),
@@ -1233,7 +1238,9 @@ mod tests {
             ]
         );
 
-        let computed_schema = sandbox.schema("v_computed").await?;
+        let computed_schema = sandbox
+            .schema("v_computed", &SandboxQueryOptions::new())
+            .await?;
         assert_eq!(
             computed_schema.columns,
             vec![
@@ -1274,7 +1281,10 @@ mod tests {
             "_musq_modules",
             "v_missing",
         ] {
-            let err = sandbox.schema(forbidden).await.unwrap_err();
+            let err = sandbox
+                .schema(forbidden, &SandboxQueryOptions::new())
+                .await
+                .unwrap_err();
             assert!(
                 matches!(err, Error::Sandbox(SandboxError::Rejected(_))),
                 "expected SandboxError::Rejected for catalog schema `{forbidden}`, got {err:?}"
@@ -1283,7 +1293,12 @@ mod tests {
 
         // Empty surface returns no tables.
         let empty_sandbox = ReadOnlySandbox::from_surface(db.path(), false, QuerySurface::new());
-        assert!(empty_sandbox.tables().await?.is_empty());
+        assert!(
+            empty_sandbox
+                .tables(&SandboxQueryOptions::new())
+                .await?
+                .is_empty()
+        );
 
         // Allowlisted view without backing TEMP VIEW DDL is rejected.
         let missing_ddl = ReadOnlySandbox::from_surface(
@@ -1291,9 +1306,17 @@ mod tests {
             false,
             QuerySurface::new().with_allowed_view("v_ghost"),
         );
-        assert!(missing_ddl.tables().await?.is_empty());
+        assert!(
+            missing_ddl
+                .tables(&SandboxQueryOptions::new())
+                .await?
+                .is_empty()
+        );
         assert!(matches!(
-            missing_ddl.schema("v_ghost").await.unwrap_err(),
+            missing_ddl
+                .schema("v_ghost", &SandboxQueryOptions::new())
+                .await
+                .unwrap_err(),
             Error::Sandbox(SandboxError::Rejected(_))
         ));
 

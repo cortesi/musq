@@ -14,10 +14,14 @@ use futures_util::TryStreamExt;
 use serde_json::{Number as JsonNumber, Value as JsonValue};
 
 use super::{Database, ensure_no_live_wal, surface::QuerySurface};
+#[cfg(test)]
+use crate::work::format_timeout_seconds;
 use crate::{
     ActionCode, AuthResult, BindingError, Connection, Error, Musq, Result, SandboxBindings,
-    SandboxDenial, SandboxError, SandboxLimits, SqlTokenKind, SqliteLimit, Text, Value,
-    bindings::Style, error::PrimaryErrCode, limits, query, query_as, quote_identifier, sql_tokens,
+    SandboxCancellation, SandboxDenial, SandboxError, SandboxLimits, SandboxWork,
+    SandboxWorkLimits, SqlTokenKind, SqliteLimit, Text, Value, bindings::Style,
+    error::PrimaryErrCode, limits, query, query_as, quote_identifier, sql_tokens,
+    work::timeout_error,
 };
 
 /// Default maximum rows returned by [`ReadOnlySandbox::query`] and
@@ -116,6 +120,10 @@ pub struct SandboxQueryOptions {
     /// Timeout of a query from its start, over each of its statements,
     /// enforced by `sqlite3_progress_handler`.
     pub timeout: Duration,
+    /// Host work limits across setup, statements and callbacks.
+    pub work_limits: SandboxWorkLimits,
+    /// Optional host cancellation signal.
+    pub cancellation: Option<SandboxCancellation>,
     /// `SQLITE_LIMIT_LENGTH` cap in bytes.
     pub limit_length: u32,
     /// `SQLITE_LIMIT_SQL_LENGTH` cap in bytes.
@@ -128,6 +136,9 @@ pub struct SandboxQueryOptions {
     pub cache_size_kib: i32,
     /// Open connections with SQLite `immutable=1` in [`fleet_query`].
     pub immutable: bool,
+    /// SQLite connection limits for each file in [`fleet_query`].
+    /// Defaults to [`SandboxLimits::ordinary_file`].
+    pub fleet_limits: SandboxLimits,
 }
 
 impl Default for SandboxQueryOptions {
@@ -144,13 +155,30 @@ impl SandboxQueryOptions {
             max_rows: DEFAULT_SANDBOX_MAX_ROWS,
             max_bytes: DEFAULT_SANDBOX_MAX_BYTES,
             timeout: DEFAULT_SANDBOX_TIMEOUT,
+            work_limits: SandboxWorkLimits::DEFAULT,
+            cancellation: None,
             limit_length: limits::VALUE_BYTES,
             limit_sql_length: limits::SQL_BYTES,
             limit_expr_depth: limits::EXPR_DEPTH,
             limit_compound_select: limits::COMPOUND_TERMS,
             cache_size_kib: -8192,
             immutable: false,
+            fleet_limits: SandboxLimits::ordinary_file(),
         }
+    }
+
+    /// Set the cumulative work limits for this operation.
+    #[must_use]
+    pub const fn work_limits(mut self, limits: SandboxWorkLimits) -> Self {
+        self.work_limits = limits;
+        self
+    }
+
+    /// Stop waiting and interrupt SQLite when the host cancels this token.
+    #[must_use]
+    pub fn cancellation(mut self, token: SandboxCancellation) -> Self {
+        self.cancellation = Some(token);
+        self
     }
 
     /// Set the maximum row cap.
@@ -199,6 +227,14 @@ impl SandboxQueryOptions {
     #[must_use]
     pub const fn limit_compound_select(mut self, limit_compound_select: u32) -> Self {
         self.limit_compound_select = limit_compound_select;
+        self
+    }
+
+    /// Set the limits on each [`fleet_query`] connection. Use
+    /// [`SandboxLimits::default`] for known application schemas.
+    #[must_use]
+    pub const fn fleet_limits(mut self, limits: SandboxLimits) -> Self {
+        self.fleet_limits = limits;
         self
     }
 
@@ -361,7 +397,12 @@ impl ReadOnlySandbox {
 
     /// Open a fresh hardened read-only SQLite connection configured with
     /// `options`.
-    async fn open_conn(&self, options: &SandboxQueryOptions) -> Result<Connection> {
+    async fn open_conn(
+        &self,
+        options: &SandboxQueryOptions,
+        work: &SandboxWork,
+    ) -> Result<Connection> {
+        work.check()?;
         if self.immutable {
             ensure_no_live_wal(&self.path)?;
         }
@@ -370,8 +411,9 @@ impl ReadOnlySandbox {
             .read_only(true)
             .immutable(self.immutable)
             .sandbox_limits(self.limits)
+            .sandbox_work(work)
             .statement_timeout(options.timeout)
-            .busy_timeout(options.timeout.min(DEFAULT_BUSY_TIMEOUT))
+            .busy_timeout(work.remaining().min(DEFAULT_BUSY_TIMEOUT))
             .pragma("temp_store", "FILE")
             .pragma("cache_size", &options.cache_size_kib.to_string())
             .pragma("mmap_size", "0");
@@ -389,15 +431,31 @@ impl ReadOnlySandbox {
         params: &SandboxBindings,
         options: &SandboxQueryOptions,
     ) -> Result<SandboxQueryResult> {
-        // The deadline of the query starts here, and the open of its
-        // connection counts.
-        let deadline = QueryDeadline::start(options.timeout);
+        let work = SandboxWork::new(options);
+        work.run(self.query_with_work(sql, params, options, &work))
+            .await
+    }
+
+    /// Use the same deadline and counters across all files of a fleet.
+    async fn query_with_work(
+        &self,
+        sql: &str,
+        params: &SandboxBindings,
+        options: &SandboxQueryOptions,
+        work: &SandboxWork,
+    ) -> Result<SandboxQueryResult> {
+        work.check()?;
+        work.clear_cache();
+        let deadline = QueryDeadline {
+            at: work.deadline(),
+            timeout: options.timeout,
+        };
         // Bound the token scan and trusted setup before SQLite prepares SQL.
         if sql.len() > StatementLimits::of(options).sql_length as usize {
             return Err(rejected("SQL exceeds the sandbox byte limit"));
         }
         validate_single_statement(sql)?;
-        let conn = self.open_conn(options).await?;
+        let conn = self.open_conn(options, work).await?;
         execute_on_sandbox_conn(conn, &self.surface, sql, params, options, deadline).await
     }
 
@@ -406,15 +464,19 @@ impl ReadOnlySandbox {
     ///
     /// Runs on a trusted read-only connection without exposing `sqlite_schema`
     /// or `PRAGMA` to sandboxed SQL.
-    pub async fn tables(&self) -> Result<Vec<SandboxTableInfo>> {
-        if self.surface.allowed_views.is_empty() {
-            return Ok(Vec::new());
-        }
+    pub async fn tables(&self, options: &SandboxQueryOptions) -> Result<Vec<SandboxTableInfo>> {
+        let work = SandboxWork::new(options);
+        work.run(async {
+            if self.surface.allowed_views.is_empty() {
+                return Ok(Vec::new());
+            }
 
-        let mut conn = self.open_conn(&SandboxQueryOptions::new()).await?;
-        let outcome = introspect_allowed_tables(&mut conn, &self.surface).await;
-        conn.close().await.ok();
-        outcome
+            let mut conn = self.open_conn(options, &work).await?;
+            let outcome = introspect_allowed_tables(&mut conn, &self.surface).await;
+            conn.close().await?;
+            outcome
+        })
+        .await
     }
 
     /// Return detailed schema metadata for one allowlisted view named `name`.
@@ -422,22 +484,30 @@ impl ReadOnlySandbox {
     /// Runs on a trusted read-only connection without exposing `sqlite_schema`
     /// or `PRAGMA` to sandboxed SQL. Returns [`SandboxError::Rejected`] when
     /// `name` is not allowlisted on this sandbox or does not exist in `temp`.
-    pub async fn schema(&self, name: &str) -> Result<SandboxTableSchema> {
-        let Some(allowed_name) = self
-            .surface
-            .allowed_views
-            .iter()
-            .find(|view| view.eq_ignore_ascii_case(name))
-        else {
-            return Err(rejected(format!(
-                "view `{name}` is not exposed by this sandbox"
-            )));
-        };
+    pub async fn schema(
+        &self,
+        name: &str,
+        options: &SandboxQueryOptions,
+    ) -> Result<SandboxTableSchema> {
+        let work = SandboxWork::new(options);
+        work.run(async {
+            let Some(allowed_name) = self
+                .surface
+                .allowed_views
+                .iter()
+                .find(|view| view.eq_ignore_ascii_case(name))
+            else {
+                return Err(rejected(format!(
+                    "view `{name}` is not exposed by this sandbox"
+                )));
+            };
 
-        let mut conn = self.open_conn(&SandboxQueryOptions::new()).await?;
-        let outcome = introspect_allowed_schema(&mut conn, &self.surface, allowed_name).await;
-        conn.close().await.ok();
-        outcome
+            let mut conn = self.open_conn(options, &work).await?;
+            let outcome = introspect_allowed_schema(&mut conn, &self.surface, allowed_name).await;
+            conn.close().await?;
+            outcome
+        })
+        .await
     }
 }
 
@@ -456,6 +526,20 @@ pub async fn fleet_query<P: AsRef<Path>>(
     sql: &str,
     params: &SandboxBindings,
     options: &SandboxQueryOptions,
+) -> Result<SandboxQueryResult> {
+    let work = SandboxWork::new(options);
+    work.run(fleet_with_work(paths, surface, sql, params, options, &work))
+        .await
+}
+
+/// Execute the fleet on one operation budget.
+async fn fleet_with_work<P: AsRef<Path>>(
+    paths: &[P],
+    surface: &QuerySurface,
+    sql: &str,
+    params: &SandboxBindings,
+    options: &SandboxQueryOptions,
+    work: &SandboxWork,
 ) -> Result<SandboxQueryResult> {
     if paths.is_empty() {
         return Err(rejected("a fleet query requires at least one file"));
@@ -485,8 +569,11 @@ pub async fn fleet_query<P: AsRef<Path>>(
             value: Text::new(path.to_string_lossy().into_owned()),
             type_info: None,
         };
-        let sandbox = ReadOnlySandbox::from_surface(path, options.immutable, surface.clone());
-        let partial = sandbox.query(sql, params, &per_file_opts).await?;
+        let sandbox = ReadOnlySandbox::from_surface(path, options.immutable, surface.clone())
+            .limits(options.fleet_limits);
+        let partial = sandbox
+            .query_with_work(sql, params, &per_file_opts, work)
+            .await?;
 
         if merged_columns.is_none() && !partial.columns.is_empty() {
             let mut cols = Vec::with_capacity(partial.columns.len() + 1);
@@ -1584,6 +1671,7 @@ struct QueryDeadline {
 
 impl QueryDeadline {
     /// Return the deadline of a query of `timeout` that starts now.
+    #[cfg(test)]
     fn start(timeout: Duration) -> Self {
         Self {
             at: Instant::now().checked_add(timeout),
@@ -1740,18 +1828,6 @@ fn take_denial(slot: &Mutex<Option<SandboxDenial>>) -> Option<SandboxDenial> {
     slot.lock().unwrap_or_else(PoisonError::into_inner).take()
 }
 
-/// Format a sandbox query timeout as a compact seconds string (for example
-/// `5s` or `0.025s`).
-fn format_timeout_seconds(timeout: Duration) -> String {
-    let secs = timeout.as_secs();
-    let nanos = timeout.subsec_nanos();
-    if nanos == 0 {
-        return format!("{secs}s");
-    }
-    let frac = format!("{nanos:09}");
-    format!("{secs}.{}s", frac.trim_end_matches('0'))
-}
-
 /// Map SQLite sandbox enforcement errors to typed [`SandboxError`] variants.
 fn map_sandbox_error(
     err: Error,
@@ -1790,14 +1866,6 @@ fn map_interruption(err: Error, deadline: QueryDeadline) -> Error {
 /// Return the error of a query that the sandbox rejects before SQLite runs it.
 fn rejected(message: impl Into<String>) -> Error {
     Error::Sandbox(SandboxError::Rejected(message.into()))
-}
-
-/// Return the error of a query that ran out of `timeout`.
-fn timeout_error(timeout: Duration) -> Error {
-    Error::Sandbox(SandboxError::Timeout(format!(
-        "query timed out after {}",
-        format_timeout_seconds(timeout)
-    )))
 }
 
 /// Rows gathered under the row and byte caps of a query. The rows are a

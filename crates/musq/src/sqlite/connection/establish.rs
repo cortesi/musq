@@ -48,6 +48,8 @@ pub struct EstablishParams {
     defensive: bool,
     /// Limits to install before running the first pragma.
     sandbox_limits: Option<SandboxLimits>,
+    /// Cumulative operation budget. Begin counting before the first pragma.
+    pub(crate) sandbox_work: Option<crate::SandboxWork>,
     /// Optional per-statement runtime limit.
     pub(crate) statement_timeout: Option<Duration>,
     /// Thread name for connection worker.
@@ -136,6 +138,7 @@ impl EstablishParams {
             trusted_schema: options.trusted_schema,
             defensive: options.defensive,
             sandbox_limits: options.sandbox_limits,
+            sandbox_work: options.sandbox_work.clone(),
             statement_timeout: options.statement_timeout,
             thread_name: (options.thread_name)(THREAD_ID.fetch_add(1, Ordering::AcqRel)),
             command_channel_size: options.command_channel_size,
