@@ -260,6 +260,9 @@ pub enum SandboxRejection {
     /// A fleet query needs at least one database.
     #[error("a fleet query requires at least one file")]
     EmptyFleet,
+    /// A file path cannot serve as a text label.
+    #[error("fleet label is not valid UTF-8")]
+    InvalidFleetLabel,
 }
 
 /// A denied action. SQLite's object names and message stay private.
@@ -360,6 +363,16 @@ pub enum SandboxError {
     /// Query exceeded a SQLite runtime limit.
     #[error("sandbox query exceeded limit: {0}")]
     LimitExceeded(String),
+
+    /// The result would not fit even its first row or its metadata.
+    #[error("sandbox output exceeds the {max_bytes}-byte limit")]
+    OutputTooLarge {
+        /// Maximum estimated output size.
+        max_bytes: usize,
+    },
+    /// The result violates the requested shape.
+    #[error("invalid sandbox result: {0}")]
+    Cardinality(crate::CardinalityError),
 
     /// The supplied bindings do not match the statement.
     #[error("invalid sandbox bindings: {0}")]

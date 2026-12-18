@@ -20,7 +20,8 @@ use libsqlite3_sys::{sqlite3, sqlite3_backup};
 use tokio::sync::{Mutex as TokioMutex, oneshot};
 
 use crate::{
-    QueryResult, Row, StatementStats, UpdateEvent,
+    Arguments, QueryResult, Row, SandboxBindings, StatementStats, UpdateEvent,
+    bounded::CappedRows,
     error::{Error, PrimaryErrCode, Result},
     sqlite::{
         connection::{
@@ -228,12 +229,23 @@ enum Command {
         /// Response channel.
         tx: oneshot::Sender<Result<Prepared>>,
     },
+    /// Return a bounded prefix through a one-shot channel.
+    Bounded {
+        /// Already authorized SQL.
+        query: Box<str>,
+        /// Exact statement inputs.
+        inputs: SandboxBindings,
+        /// Accumulator and native reservations from the preceding file.
+        rows: Box<CappedRows>,
+        /// One result or one error.
+        tx: oneshot::Sender<Result<Box<CappedRows>>>,
+    },
     /// Execute a statement and stream results.
     Execute {
         /// SQL text to execute.
         query: Box<str>,
         /// Argument resolution and inputs.
-        arguments: execute::Bindings,
+        arguments: Option<Arguments>,
         /// Result channel.
         tx: flume::Sender<Result<Either<QueryResult, Row>>>,
     },
@@ -493,6 +505,15 @@ impl WorkerSession {
     fn handle(&mut self, cmd: Command) -> bool {
         match cmd {
             Command::Prepare { query, tx } => self.prepare(&query, tx),
+            Command::Bounded {
+                query,
+                inputs,
+                mut rows,
+                tx,
+            } => {
+                let result = self.bounded(&query, &inputs, &mut rows);
+                tx.send(result.map(|()| rows)).ok();
+            }
             Command::Execute {
                 query,
                 arguments,
@@ -564,18 +585,7 @@ impl WorkerSession {
                 tx.send(set_limit(&self.conn, kind, value)).ok();
             }
             Command::SetDeadline { deadline, tx } => {
-                let set = self.timeout.as_deref().map_or_else(
-                    || {
-                        Err(Error::Configuration(
-                            "a deadline needs a connection with a statement timeout".to_owned(),
-                        ))
-                    },
-                    |timeout| {
-                        timeout.limit.set(deadline);
-                        Ok(())
-                    },
-                );
-                tx.send(set).ok();
+                tx.send(self.set_deadline(deadline)).ok();
             }
             #[cfg(test)]
             Command::ClearCache { tx } => {
@@ -588,6 +598,17 @@ impl WorkerSession {
             }
         }
         false
+    }
+
+    /// Limit subsequent statements on this connection.
+    fn set_deadline(&self, deadline: Option<Instant>) -> Result<()> {
+        let timeout = self.timeout.as_deref().ok_or_else(|| {
+            Error::Configuration(
+                "a deadline needs a connection with a statement timeout".to_owned(),
+            )
+        })?;
+        timeout.limit.set(deadline);
+        Ok(())
     }
 
     /// Compile `query`, warm the statement cache, and return its result
@@ -606,11 +627,42 @@ impl WorkerSession {
         tx.send(res).ok();
     }
 
+    /// Step the authorized statement and reset all bindings before replying.
+    fn bounded(
+        &mut self,
+        query: &str,
+        inputs: &SandboxBindings,
+        rows: &mut CappedRows,
+    ) -> Result<()> {
+        let _timeout = arm_timeout(self.timeout.as_deref());
+        let statement = self.conn.statements.get(query)?;
+        let result = statement
+            .prepare_next(&self.conn.handle, true)
+            .and_then(|current| {
+                let mut current =
+                    current.ok_or_else(|| Error::Protocol("empty authorized statement".into()))?;
+                let result = rows.read(&mut current, inputs);
+                self.conn.stats += current.handle.take_stats();
+                rows.add_stats(self.conn.stats);
+                result
+            });
+        let result = result.and(statement.reset());
+        if let Err(ref error) = result {
+            reconcile_interrupt(
+                &mut self.conn,
+                &self.shared,
+                error,
+                &mut self.transaction_aborted,
+            );
+        }
+        result
+    }
+
     /// Execute `query` and stream rows until completion, interrupt, or cancel.
     fn execute(
         &mut self,
         query: &str,
-        arguments: execute::Bindings,
+        arguments: Option<Arguments>,
         tx: &flume::Sender<Result<Either<QueryResult, Row>>>,
     ) {
         let _timeout = arm_timeout(self.timeout.as_deref());
@@ -871,7 +923,7 @@ impl Drop for WorkerSession {
 fn stream_rows(
     conn: &mut ConnectionState,
     query: &str,
-    arguments: execute::Bindings,
+    arguments: Option<Arguments>,
     tx: &flume::Sender<Result<Either<QueryResult, Row>>>,
 ) -> bool {
     let iter = match execute::iter(conn, query, arguments) {
@@ -937,6 +989,24 @@ impl ConnectionWorker {
         .await?
     }
 
+    /// Move the operation's bounded result through one worker command.
+    pub(crate) async fn bounded(
+        &self,
+        query: &str,
+        inputs: &SandboxBindings,
+        rows: CappedRows,
+    ) -> Result<CappedRows> {
+        let result = self
+            .oneshot_cmd(|tx| Command::Bounded {
+                query: query.into(),
+                inputs: inputs.clone(),
+                rows: Box::new(rows),
+                tx,
+            })
+            .await??;
+        Ok(*result)
+    }
+
     /// Execute a SQL statement and stream the results.
     ///
     /// We take an owned string here - we immediatley copy it into the command
@@ -944,7 +1014,7 @@ impl ConnectionWorker {
     pub(crate) async fn execute(
         &self,
         query: String,
-        args: execute::Bindings,
+        args: Option<Arguments>,
         chan_size: usize,
     ) -> Result<flume::Receiver<Result<Either<QueryResult, Row>>>> {
         let (tx, rx) = flume::bounded(chan_size);

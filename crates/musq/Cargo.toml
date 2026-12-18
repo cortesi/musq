@@ -18,9 +18,10 @@ default = ["vec", "time", "bstr", "json"]
 vec = ["dep:sqlite-vec", "dep:bytemuck"]
 time = ["dep:time"]
 bstr = ["dep:bstr"]
-json = ["dep:serde", "dep:serde_json"]
+json = ["dep:serde", "dep:serde_json", "dep:base64"]
 
 [dependencies]
+base64 = { version = "0.22", optional = true }
 musq-macros.workspace = true
 tokio = { version = "1.54.1", default-features = false, features = [
     "macros",
@@ -43,7 +44,7 @@ futures-util = { version = "0.3.34", default-features = false, features = [
 async-stream = "0.3"
 log = { version = "0.4.35", default-features = false }
 serde = { version = "1.0.229", optional = true }
-serde_json = { version = "1.0.154", optional = true }
+serde_json = { version = "1.0.154", optional = true, features = ["float_roundtrip"] }
 thiserror = "2.0.21"
 tracing = { version = "0.1.44", features = ["log"] }
 bstr = { version = "1.14", optional = true, default-features = false, features = [

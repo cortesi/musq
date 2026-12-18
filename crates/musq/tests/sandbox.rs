@@ -15,10 +15,10 @@ mod tests {
 
     use musq::{
         ActionCode, BindingError, Connection, Database, DatabaseOptions, Error, FunctionFlags,
-        Module, Musq, QuerySurface, ReadOnlySandbox, Result, SandboxBindings, SandboxColumnInfo,
-        SandboxError, SandboxFailureKind, SandboxQueryOptions, SandboxRejection, SandboxStage,
-        SandboxTableInfo, Text, Transaction, Value, ensure_no_live_wal, fleet_query, query,
-        query_as,
+        Module, Musq, QueryCompletion, QuerySurface, ReadOnlySandbox, Result, SandboxBindings,
+        SandboxColumnInfo, SandboxError, SandboxFailureKind, SandboxQueryOptions, SandboxRejection,
+        SandboxStage, SandboxTableInfo, Text, Transaction, Value, ensure_no_live_wal, fleet_query,
+        query, query_as,
     };
     use tempfile::tempdir;
 
@@ -431,7 +431,7 @@ mod tests {
             )
             .await?;
 
-        assert!(!res.truncated);
+        assert_eq!(res.completion, QueryCompletion::Complete);
         assert_eq!(res.columns, ["id", "name", "loud_tag", "secret"]);
         assert_eq!(res.rows.len(), 3);
         assert_eq!(res.rows[0][0].int64()?, 3);
@@ -523,6 +523,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn oversized_first_row_is_a_failure() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let db = seed_db(&dir.path().join("oversize.db"), "wide").await?;
+        let sandbox = ReadOnlySandbox::new(&db, &[ModA::ID])?;
+        let outcome = sandbox
+            .query(
+                "SELECT printf('%8192s', 'wide') AS payload",
+                &SandboxBindings::None,
+                &SandboxQueryOptions::new().max_bytes(512),
+            )
+            .await;
+        assert!(matches!(
+            outcome,
+            Err(Error::Sandbox(SandboxError::OutputTooLarge {
+                max_bytes: 512
+            }))
+        ));
+        db.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn enforces_row_cap_byte_cap_limits_and_timeout() -> anyhow::Result<()> {
         let dir = tempdir()?;
         let db_path = dir.path().join("caps.db");
@@ -538,19 +560,25 @@ mod tests {
                 &SandboxQueryOptions::new().max_rows(2),
             )
             .await?;
-        assert!(row_capped.truncated);
+        assert_eq!(row_capped.completion, QueryCompletion::RowLimit);
         assert_eq!(row_capped.rows.len(), 2);
 
-        // Byte cap truncation (always returns at least 1 row, stops before
-        // 2nd).
+        // Include the column list and fixed framing in the exact-fit budget.
+        let first = sandbox
+            .query(
+                "SELECT id, name FROM v_a_items ORDER BY id",
+                &empty,
+                &SandboxQueryOptions::new().max_rows(1),
+            )
+            .await?;
         let byte_capped = sandbox
             .query(
                 "SELECT id, name FROM v_a_items ORDER BY id",
                 &empty,
-                &SandboxQueryOptions::new().max_bytes(20),
+                &SandboxQueryOptions::new().max_bytes(first.estimated_bytes),
             )
             .await?;
-        assert!(byte_capped.truncated);
+        assert_eq!(byte_capped.completion, QueryCompletion::ByteLimit);
         assert_eq!(byte_capped.rows.len(), 1);
 
         // SQLite compound select limit enforcement.
@@ -615,7 +643,7 @@ mod tests {
         )
         .await?;
 
-        assert!(!all.truncated);
+        assert_eq!(all.completion, QueryCompletion::Complete);
         assert_eq!(all.columns, ["source_file", "id", "name", "tag"]);
         assert_eq!(all.rows.len(), 10);
         assert!(all.rows[0][0].text()?.ends_with("one.db"));
@@ -632,7 +660,7 @@ mod tests {
             &SandboxQueryOptions::new().max_rows(7),
         )
         .await?;
-        assert!(capped.truncated);
+        assert_eq!(capped.completion, QueryCompletion::RowLimit);
         assert_eq!(capped.rows.len(), 7);
 
         // Immutable archive query via from_surface.
@@ -665,11 +693,16 @@ mod tests {
         db1.close().await?;
         db2.close().await?;
 
-        // A row of `SELECT id` costs 2 bytes, the label text and 2, and 12 for
-        // the integer. The cap fits one row of each file, so the second row of
-        // the long file is past it.
-        let row_bytes = |path: &Path| path.to_string_lossy().len() + 16;
-        let max_bytes = row_bytes(&long) + row_bytes(&short);
+        // The cap fits one row of each file, but not two from the first file.
+        let sample = fleet_query(
+            &[&long, &short],
+            &surface,
+            "SELECT id FROM v_a_items ORDER BY id LIMIT 1",
+            &SandboxBindings::None,
+            &SandboxQueryOptions::new(),
+        )
+        .await?;
+        let max_bytes = sample.estimated_bytes;
         let capped = fleet_query(
             &[&long, &short],
             &surface,
@@ -679,7 +712,7 @@ mod tests {
         )
         .await?;
 
-        assert!(capped.truncated);
+        assert_eq!(capped.completion, QueryCompletion::ByteLimit);
         assert_eq!(capped.rows.len(), 1);
         assert!(capped.rows[0][0].text()?.ends_with("one.db"));
         Ok(())
@@ -811,7 +844,7 @@ mod tests {
             )
             .await?;
         assert!(res.rows.is_empty());
-        assert!(!res.truncated);
+        assert_eq!(res.completion, QueryCompletion::Complete);
         assert_eq!(res.columns, ["id", "item_label"]);
 
         let capped_zero = sandbox
@@ -822,7 +855,7 @@ mod tests {
             )
             .await?;
         assert!(capped_zero.rows.is_empty());
-        assert!(capped_zero.truncated);
+        assert_eq!(capped_zero.completion, QueryCompletion::RowLimit);
         assert_eq!(capped_zero.columns, ["id", "name"]);
 
         let surface = db1.query_surface(&[ModA::ID, ModB::ID])?;
@@ -838,7 +871,7 @@ mod tests {
         )
         .await?;
         assert!(fleet_empty.rows.is_empty());
-        assert!(!fleet_empty.truncated);
+        assert_eq!(fleet_empty.completion, QueryCompletion::Complete);
         assert_eq!(fleet_empty.columns, ["source_file", "id", "item_label"]);
 
         Ok(())

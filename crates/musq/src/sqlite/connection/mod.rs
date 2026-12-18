@@ -22,8 +22,9 @@ pub use worker::InterruptHandle;
 use worker::Prepared;
 
 use crate::{
-    ActionCode, AuthResult, FunctionFlags, QueryResult, Result, Row, SandboxBindings,
+    ActionCode, Arguments, AuthResult, FunctionFlags, QueryResult, Result, Row, SandboxBindings,
     StatementStats, UpdateEvent, Value,
+    bounded::CappedRows,
     error::Error,
     executor::Execute,
     logger::LogSettings,
@@ -552,24 +553,24 @@ impl Connection {
         let sql = query.sql().into();
         drop(query);
 
-        self.fetch_bound(sql, execute::Bindings::Driver(arguments))
+        self.fetch_bound(sql, arguments)
     }
 
-    /// Bind only to slots on the authorized SQLite statement.
-    pub(crate) fn fetch_sandbox(
+    /// Collect bounded rows on the worker. No streamed row crosses the channel.
+    pub(crate) async fn bounded(
         &self,
         sql: &str,
         inputs: &SandboxBindings,
-    ) -> impl futures_core::Stream<Item = Result<Row>> + Unpin {
-        self.fetch_bound(sql.into(), execute::Bindings::Sandbox(inputs.clone()))
-            .try_filter_map(|item| future::ready(Ok(item.right())))
+        rows: CappedRows,
+    ) -> Result<CappedRows> {
+        self.worker.bounded(sql, inputs, rows).await
     }
 
-    /// Stream results from the worker with the caller's binding policy.
+    /// Stream ordinary driver results.
     fn fetch_bound(
         &self,
         sql: String,
-        arguments: execute::Bindings,
+        arguments: Option<Arguments>,
     ) -> BoxStream<'_, Result<Either<QueryResult, Row>>> {
         Box::pin(
             self.worker
@@ -593,7 +594,7 @@ impl Connection {
         drop(query);
 
         Box::pin(async move {
-            let stream = self.fetch_bound(sql, execute::Bindings::Driver(arguments));
+            let stream = self.fetch_bound(sql, arguments);
 
             futures_util::pin_mut!(stream);
 
