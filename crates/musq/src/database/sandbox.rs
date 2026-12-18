@@ -16,8 +16,9 @@ use serde_json::{Number as JsonNumber, Value as JsonValue};
 use super::{Database, ensure_no_live_wal, surface::QuerySurface};
 use crate::{
     ActionCode, AuthResult, BindingError, Connection, Error, Musq, Result, SandboxBindings,
-    SandboxDenial, SandboxError, SandboxLimits, SqlTokenKind, SqliteLimit, Text, Value,
-    bindings::Style, error::PrimaryErrCode, limits, query, query_as, quote_identifier, sql_tokens,
+    SandboxDenial, SandboxError, SandboxLimits, SqlTokenKind, SqliteLimit, StatementStats, Text,
+    Value, bindings::Style, error::PrimaryErrCode, limits, query, query_as, quote_identifier,
+    sql_tokens,
 };
 
 /// Default maximum rows returned by [`ReadOnlySandbox::query`] and
@@ -213,6 +214,8 @@ impl SandboxQueryOptions {
 /// Tabular result returned by [`ReadOnlySandbox::query`] and [`fleet_query`].
 #[derive(Debug, Clone)]
 pub struct SandboxQueryResult {
+    /// Trusted diagnostics, including setup and work on all queried files.
+    pub stats: StatementStats,
     /// Column names in result order.
     pub columns: Vec<String>,
     /// Rows of SQLite values in column order.
@@ -461,6 +464,7 @@ pub async fn fleet_query<P: AsRef<Path>>(
         return Err(rejected("a fleet query requires at least one file"));
     }
 
+    let mut stats = StatementStats::default();
     let mut merged_columns: Option<Vec<String>> = None;
     let mut merged = CappedRows::new(options);
 
@@ -488,6 +492,7 @@ pub async fn fleet_query<P: AsRef<Path>>(
         let sandbox = ReadOnlySandbox::from_surface(path, options.immutable, surface.clone());
         let partial = sandbox.query(sql, params, &per_file_opts).await?;
 
+        stats += partial.stats;
         if merged_columns.is_none() && !partial.columns.is_empty() {
             let mut cols = Vec::with_capacity(partial.columns.len() + 1);
             cols.push("source_file".to_owned());
@@ -510,6 +515,7 @@ pub async fn fleet_query<P: AsRef<Path>>(
     }
 
     Ok(SandboxQueryResult {
+        stats,
         columns: merged_columns.unwrap_or_default(),
         rows: merged.rows,
         truncated: merged.truncated,
@@ -1527,7 +1533,11 @@ async fn query_in_two_passes(
     }
     deadline.check()?;
 
+    // Release the row channel before asking the worker to report final
+    // counters.
+    drop(stream);
     Ok(SandboxQueryResult {
+        stats: conn.statement_stats().await?,
         columns,
         rows: capped.rows,
         truncated: capped.truncated,

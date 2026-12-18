@@ -20,7 +20,7 @@ use libsqlite3_sys::{sqlite3, sqlite3_backup};
 use tokio::sync::{Mutex as TokioMutex, oneshot};
 
 use crate::{
-    QueryResult, Row, UpdateEvent,
+    QueryResult, Row, StatementStats, UpdateEvent,
     error::{Error, PrimaryErrCode, Result},
     sqlite::{
         connection::{
@@ -55,7 +55,7 @@ pub struct ConnectionWorker {
 /// Shared state between async tasks and the worker thread.
 pub struct WorkerSharedState {
     /// Cached statement size tracking.
-    pub(crate) cached_statements_size: AtomicUsize,
+    pub(crate) cached_statements_size: Arc<AtomicUsize>,
     /// Nested transaction depth maintained by the worker.
     pub(crate) transaction_depth: AtomicUsize,
     /// Live SQLite handle for [`sqlite3_interrupt`], or `None` after close.
@@ -328,6 +328,8 @@ enum Command {
         /// Optional response channel.
         tx: Option<rendezvous_oneshot::Sender<Result<()>>>,
     },
+    /// Return totals after processing all earlier executions.
+    StatementStats(oneshot::Sender<StatementStats>),
     /// Return a database status counter.
     DbStatus {
         /// Status counter kind.
@@ -443,7 +445,7 @@ impl WorkerSession {
         }
 
         let shared = Arc::new(WorkerSharedState {
-            cached_statements_size: AtomicUsize::new(0),
+            cached_statements_size: Arc::clone(&conn.statements.size),
             transaction_depth: AtomicUsize::new(0),
             db: Mutex::new(None),
             dropped_hook_events: Arc::new(AtomicUsize::new(0)),
@@ -503,7 +505,6 @@ impl WorkerSession {
                 tx,
             } => {
                 let res = deserialize_schema(&mut self.conn, &schema, &bytes, mode);
-                update_cached_statements_size(&self.conn, &self.shared.cached_statements_size);
                 tx.send(res).ok();
             }
             Command::BackupToPath {
@@ -528,6 +529,9 @@ impl WorkerSession {
             Command::RegisterFunction { function, tx } => self.register_function(&function, tx),
             Command::Commit { tx } => self.commit(tx),
             Command::Rollback { tx } => self.rollback(tx),
+            Command::StatementStats(tx) => {
+                tx.send(self.conn.stats).ok();
+            }
             Command::DbStatus {
                 kind,
                 reset_highwater,
@@ -577,9 +581,7 @@ impl WorkerSession {
     /// column names.
     fn prepare(&mut self, query: &str, tx: oneshot::Sender<Result<Prepared>>) {
         let _timeout = arm_timeout(self.timeout.as_deref());
-        let res = prepare(&mut self.conn, query).inspect(|_prepared| {
-            update_cached_statements_size(&self.conn, &self.shared.cached_statements_size);
-        });
+        let res = prepare(&mut self.conn, query);
         if let Err(ref e) = res {
             reconcile_interrupt(
                 &mut self.conn,
@@ -602,7 +604,6 @@ impl WorkerSession {
         if stream_rows(&mut self.conn, query, arguments, tx) {
             reconcile_after_interrupt(&mut self.conn, &self.shared, &mut self.transaction_aborted);
         }
-        update_cached_statements_size(&self.conn, &self.shared.cached_statements_size);
     }
 
     /// Begin a transaction or savepoint. Returns `true` if the worker should
@@ -633,7 +634,7 @@ impl WorkerSession {
             if let Err(error) = self.conn.handle.exec(rollback_sql(depth)).map(|_| {
                 set_transaction_depth(&mut self.conn, &self.shared, depth - 1);
             }) {
-                tracing::error!(%error, "failed to rollback cancelled transaction");
+                tracing::error!(codes = ?error.as_sqlite().map(SqliteError::codes), "failed to rollback cancelled transaction");
                 return true;
             }
         }
@@ -813,7 +814,6 @@ impl WorkerSession {
     /// Clear cached statements and publish the new cache size.
     fn clear_statements(&mut self) {
         self.conn.statements.clear();
-        update_cached_statements_size(&self.conn, &self.shared.cached_statements_size);
     }
 
     /// Remove SQLite hooks and free their userdata.
@@ -1075,6 +1075,11 @@ impl ConnectionWorker {
             .map_err(|_| Error::WorkerCrashed)
     }
 
+    /// Read the counters on the same thread as the statements.
+    pub(crate) async fn statement_stats(&self) -> Result<StatementStats> {
+        self.oneshot_cmd(Command::StatementStats).await
+    }
+
     /// Return a database status counter from the worker thread.
     pub(crate) async fn db_status(
         &self,
@@ -1193,7 +1198,7 @@ fn prepare(conn: &mut ConnectionState, query: &str) -> Result<Prepared> {
     let mut columns: Option<Vec<String>> = None;
     let mut statements = 0;
 
-    while let Some(mut prepared) = statement.prepare_next(&conn.handle)? {
+    while let Some(mut prepared) = statement.prepare_next(&conn.handle, true)? {
         statements += 1;
         if columns.is_none() {
             columns = Some(
@@ -1211,11 +1216,6 @@ fn prepare(conn: &mut ConnectionState, query: &str) -> Result<Prepared> {
         columns: columns.unwrap_or_default(),
         statements,
     })
-}
-
-/// Update the cached statement size metric.
-fn update_cached_statements_size(conn: &ConnectionState, size: &AtomicUsize) {
-    size.store(conn.statements.len(), Ordering::Release);
 }
 
 /// Record transaction depth on the worker-owned state and the shared atomic.
@@ -1563,7 +1563,7 @@ mod tests {
         let params = EstablishParams::from_options(&crate::Musq::new()).unwrap();
         let conn = params.establish().unwrap();
         let shared = Arc::new(WorkerSharedState {
-            cached_statements_size: AtomicUsize::new(0),
+            cached_statements_size: Arc::clone(&conn.statements.size),
             transaction_depth: AtomicUsize::new(0),
             db: Mutex::new(Some(PublishedDb(conn.handle.as_non_null()))),
             dropped_hook_events: Arc::new(AtomicUsize::new(0)),

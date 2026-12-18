@@ -106,7 +106,7 @@ pub use crate::{
         query_with, quote_identifier,
     },
     query_builder::QueryBuilder,
-    query_result::QueryResult,
+    query_result::{QueryResult, StatementStats},
     row::Row,
     sql_tokens::{SqlToken, SqlTokenKind, sql_tokens},
     sqlite::{

@@ -7,7 +7,7 @@ use std::{
 };
 
 use bytes::{Buf, Bytes};
-use libsqlite3_sys::{SQLITE_PREPARE_PERSISTENT, sqlite3_stmt};
+use libsqlite3_sys::{SQLITE_PREPARE_DONT_LOG, SQLITE_PREPARE_PERSISTENT, sqlite3_stmt};
 
 use crate::{
     Row, SqliteDataType,
@@ -136,6 +136,7 @@ impl CompoundStatement {
     pub(crate) fn prepare_next(
         &mut self,
         conn: &ConnectionHandle,
+        quiet: bool,
     ) -> Result<Option<PreparedStatement<'_>>> {
         // increment `self.index` up to `self.handles.len()`
         self.index = self
@@ -148,7 +149,7 @@ impl CompoundStatement {
                 return Ok(None);
             }
 
-            match prepare_next_statement(conn, &mut self.tail)? {
+            match prepare_next_statement(conn, &mut self.tail, quiet)? {
                 Some(statement) => {
                     self.columns.push(Columns::read(&statement)?);
                     self.handles.push(statement);
@@ -199,8 +200,9 @@ impl CompoundStatement {
 fn prepare_next_statement(
     conn: &ConnectionHandle,
     query: &mut Bytes,
+    quiet: bool,
 ) -> Result<Option<StatementHandle>> {
-    let flags = SQLITE_PREPARE_PERSISTENT;
+    let flags = SQLITE_PREPARE_PERSISTENT | if quiet { SQLITE_PREPARE_DONT_LOG } else { 0 };
 
     while !query.is_empty() {
         let mut statement_handle: *mut sqlite3_stmt = null_mut();

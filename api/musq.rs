@@ -22,7 +22,7 @@ use std::{
     hash::Hash,
     marker::Unpin,
     num::TryFromIntError,
-    ops::{AsyncFnOnce, Deref, DerefMut},
+    ops::{AddAssign, AsyncFnOnce, Deref, DerefMut},
     path::{Path, PathBuf},
     str::Utf8Error,
     sync::{Arc, PoisonError},
@@ -1052,6 +1052,12 @@ impl Connection {
     /// Set a per-connection SQLite runtime limit via `sqlite3_limit` and return
     /// its previous value.
     pub async fn set_limit(&self, kind: SqliteLimit, new_limit: u32) -> crate::Result<u32>;
+
+    /// Return cumulative work for prepared statements executed by this worker.
+    ///
+    /// Includes setup, failed steps and streams dropped before completion.
+    /// Drop or drain the active stream before awaiting this worker command.
+    pub async fn statement_stats(&self) -> crate::Result<StatementStats>;
 
     /// Execute the function inside a transaction.
     ///
@@ -2610,7 +2616,11 @@ impl QueryBuilder {
 
 /// Summary information returned after executing a query.
 #[derive(Debug, Default)]
-pub struct QueryResult {/* private fields */}
+pub struct QueryResult {
+    /// Work across all statements in this query.
+    pub stats: StatementStats,
+    /* private fields */
+}
 
 impl QueryResult {
     /// Return the last inserted row ID, if available.
@@ -3070,6 +3080,8 @@ impl SandboxQueryOptions {
 /// Tabular result returned by [`ReadOnlySandbox::query`] and [`fleet_query`].
 #[derive(Clone, Debug)]
 pub struct SandboxQueryResult {
+    /// Trusted diagnostics, including setup and work on all queried files.
+    pub stats: StatementStats,
     /// Column names in result order.
     pub columns: Vec<String>,
     /// Rows of SQLite values in column order.
@@ -3289,6 +3301,26 @@ pub struct SqliteRuntimeInfo {
     /// Compile options reported by the active SQLite runtime.
     pub compile_options: Vec<String>,
 }
+
+/// Work from SQLite statement counters. These diagnostics contain no SQL or
+/// bound values. They are estimates, not a replacement for a work budget.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct StatementStats {
+    /// Virtual machine instructions executed.
+    pub vm_steps: u64,
+    /// Forward steps during full table scans.
+    pub fullscan_steps: u64,
+    /// Sort operations.
+    pub sorts: u64,
+    /// Rows inserted into automatic indexes.
+    pub autoindex_rows: u64,
+    /// Automatic recompilations of prepared statements.
+    pub reprepares: u64,
+    /// Largest estimated statement memory at the end of an execution, in bytes.
+    pub memory_bytes: u64,
+}
+
+impl AddAssign for StatementStats {}
 
 /// Refer to [SQLite documentation] for the meaning of various synchronous settings.
 ///

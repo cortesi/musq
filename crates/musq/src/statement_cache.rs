@@ -1,3 +1,8 @@
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+
 use hashlink::lru_cache::LruCache;
 
 use crate::{Result, sqlite::statement::CompoundStatement};
@@ -11,6 +16,8 @@ pub const DEFAULT_CAPACITY: usize = 1024;
 pub struct StatementCache {
     /// LRU cache keyed by SQL string.
     inner: LruCache<String, CompoundStatement>,
+    /// Publish size when the cache changes, before a stream can yield a row.
+    pub(crate) size: Arc<AtomicUsize>,
 }
 
 impl StatementCache {
@@ -18,6 +25,7 @@ impl StatementCache {
     pub fn new(capacity: usize) -> Self {
         Self {
             inner: LruCache::new(capacity),
+            size: Arc::default(),
         }
     }
 
@@ -27,6 +35,7 @@ impl StatementCache {
         if !exists {
             let statement = CompoundStatement::new(query)?;
             self.inner.insert(query.to_owned(), statement);
+            self.size.store(self.inner.len(), Ordering::Release);
         }
         let statement = self
             .inner
@@ -40,21 +49,19 @@ impl StatementCache {
         Ok(statement)
     }
 
-    /// The number of statements in the cache.
-    pub fn len(&self) -> usize {
-        self.inner.len()
-    }
-
     /// Clear all cached statements from the cache.
     pub fn clear(&mut self) {
         self.inner.clear();
+        self.size.store(0, Ordering::Release);
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use futures_util::TryStreamExt;
+
     use super::*;
-    use crate::{Connection, Musq, query_as};
+    use crate::{Connection, Musq, query, query_as};
 
     #[tokio::test]
     async fn test_cached_statement_reused_with_different_args() -> anyhow::Result<()> {
@@ -73,6 +80,19 @@ mod tests {
         conn.clear_cached_statements().await?;
         assert_eq!(conn.cached_statements_size(), 0);
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cache_size_is_current_before_the_first_row_arrives() -> anyhow::Result<()> {
+        let conn = Connection::connect_with(&Musq::new().row_buffer_size(1)).await?;
+        let initial = conn.cached_statements_size();
+        let mut rows = query("VALUES (1),(2),(3)").fetch(&conn);
+        assert!(rows.try_next().await?.is_some());
+        // The worker cannot have sent the final row on a one-slot channel.
+        assert_eq!(conn.cached_statements_size(), initial + 1);
+        drop(rows);
+        conn.close().await?;
         Ok(())
     }
 

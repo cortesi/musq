@@ -229,7 +229,8 @@ impl EstablishParams {
             handle,
             statements: StatementCache::new(self.statement_cache_capacity),
             transaction_depth: 0,
-            log_settings: self.log_settings,
+            log_settings: self.sandbox_limits.is_none().then_some(self.log_settings),
+            stats: Default::default(),
         })
     }
 }

@@ -91,9 +91,9 @@ impl Drop for ConnectionHandle {
             && let Err(e) = unsafe { ffi::close(self.ptr.as_ptr()) }
         {
             // This should only happen if SQLite has leaked handles internally
-            // or we misused the API. Log the error and the connection pointer
+            // or we misused the API. Log the result codes
             // so that we can troubleshoot the issue if it happens in the wild.
-            tracing::error!(db_ptr = ?self.ptr, "sqlite3_close failed: {}", e);
+            tracing::error!(codes = ?e.codes(), "sqlite3_close failed");
         }
     }
 }
