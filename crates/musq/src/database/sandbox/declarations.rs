@@ -437,7 +437,10 @@ pub(super) async fn functions(
             if seen.insert(key, 1).is_some() {
                 return Err(rejected("conflicting function registration"));
             }
-            (f.install)(conn, sql_hint).await?;
+            let work = conn.sandbox_work()?;
+            work.check()?;
+            (f.install)(conn, sql_hint, &work).await?;
+            work.check()?;
         }
     }
     if registry(conn).await? != seen {

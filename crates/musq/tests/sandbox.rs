@@ -57,7 +57,7 @@ mod tests {
                 .with_temp_view("CREATE TEMP VIEW v_a_items AS SELECT id, name FROM main.a_items;")
                 .with_allowed_view("v_a_items")
                 .with_allowed_function("a_secret_lookup")
-                .with_prepare_hook(|conn, sql| {
+                .with_prepare_hook(|conn, sql, _work| {
                     let needed = sql.to_ascii_lowercase().contains("a_secret_lookup");
                     Box::pin(async move {
                         let map: Arc<HashMap<i64, String>> = if needed {
@@ -131,7 +131,7 @@ mod tests {
                         direct_only: true,
                         innocuous: false,
                     },
-                    |args| {
+                    |args, _work| {
                         let text = args[0].text().unwrap_or("");
                         Ok(Value::Text {
                             value: Text::new(format!("{}!", text.to_ascii_uppercase())),
@@ -877,12 +877,15 @@ mod tests {
         assert!(matches!(denied, Error::Sandbox(SandboxError::Denied(_))));
 
         // Catalog lists only retained views and refuses excluded views.
-        let tables = sandbox.tables().await?;
+        let tables = sandbox.tables(&SandboxQueryOptions::new()).await?;
         let names: Vec<&str> = tables.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(names, ["v_a_items", "v_b_tags"]);
         assert_eq!(tables[0].description.as_deref(), Some("Public items"));
 
-        let schema_err = sandbox.schema("v_wf_runs").await.unwrap_err();
+        let schema_err = sandbox
+            .schema("v_wf_runs", &SandboxQueryOptions::new())
+            .await
+            .unwrap_err();
         assert!(matches!(
             schema_err,
             Error::Sandbox(SandboxError::Rejected(_))
@@ -1075,13 +1078,13 @@ mod tests {
             let result = sandbox.query(sql, &SandboxBindings::None, &opts).await;
             assert!(result.is_err(), "{sql}: {result:?}");
         }
-        let selected = sandbox.selection().await?;
+        let selected = sandbox.selection(&SandboxQueryOptions::new()).await?;
         assert_eq!(selected.base_tables(), ["a_items"]);
         let all = ReadOnlySandbox::from_surface(&path, false, full);
-        assert!(all.selection().await? != selected);
+        assert!(all.selection(&SandboxQueryOptions::new()).await? != selected);
         let other =
             ReadOnlySandbox::from_surface(&path, false, build(integer(1))?.select(&["a_items"])?);
-        assert!(other.selection().await? != selected);
+        assert!(other.selection(&SandboxQueryOptions::new()).await? != selected);
         db.close().await?;
         Ok(())
     }
@@ -1100,11 +1103,17 @@ mod tests {
         let sandbox = ReadOnlySandbox::from_surface(&path, false, surface);
         assert!(!sandbox.allowed_functions().iter().any(|n| n == "chosen_id"));
         assert_eq!(
-            sandbox.selection().await?.base_tables(),
+            sandbox
+                .selection(&SandboxQueryOptions::new())
+                .await?
+                .base_tables(),
             ["a_items", "b_tags"]
         );
-        assert_eq!(sandbox.tables().await?.len(), 1);
-        let ddl = sandbox.schema("joined").await?.sql;
+        assert_eq!(sandbox.tables(&SandboxQueryOptions::new()).await?.len(), 1);
+        let ddl = sandbox
+            .schema("joined", &SandboxQueryOptions::new())
+            .await?
+            .sql;
         assert!(!ddl.contains("permitted") && !ddl.contains("chosen_id"));
         let opts = SandboxQueryOptions::new();
         let rows = sandbox
@@ -1169,7 +1178,7 @@ mod tests {
                 )
                 .await;
             assert!(result.is_err(), "{sql}: {result:?}");
-            assert!(sandbox.tables().await.is_err());
+            assert!(sandbox.tables(&SandboxQueryOptions::new()).await.is_err());
         }
         db.close().await?;
         Ok(())
@@ -1225,7 +1234,7 @@ mod tests {
         let writer = db.clone();
         let surface = QuerySurface::new()
             .with_allowed_view("visible")
-            .with_resolver(move |conn| {
+            .with_resolver(move |conn, _work| {
                 let writer = writer.clone();
                 Box::pin(async move {
                     assert!(!conn.is_autocommit().await?);
@@ -1273,11 +1282,11 @@ mod tests {
         let other = QuerySurface::builder()
             .table("b_tags")
             .all_columns()
-            .public_function_hook("other", |_, _| panic!("excluded hook ran"))
+            .public_function_hook("other", |_, _, _| panic!("excluded hook ran"))
             .build()?;
         let surface = QuerySurface::union([&core, &other]).select(&["a_items"])?;
         let sandbox = ReadOnlySandbox::from_surface(&path, false, surface);
-        let selection = sandbox.selection().await?;
+        let selection = sandbox.selection(&SandboxQueryOptions::new()).await?;
         assert!(
             !selection
                 .public_functions()
@@ -1293,19 +1302,19 @@ mod tests {
         let flags = FunctionFlags::default();
         assert!(
             QuerySurface::builder()
-                .public_function("f", 0, flags, |_| Ok(integer(0)))
-                .private_function("F", 1, flags, |_| Ok(integer(1)))
+                .public_function("f", 0, flags, |_, _| Ok(integer(0)))
+                .private_function("F", 1, flags, |_, _| Ok(integer(1)))
                 .build()
                 .is_err()
         );
         let conflict = QuerySurface::builder()
             .table("a_items")
             .all_columns()
-            .public_function("length", 0, flags, |_| Ok(integer(0)))
+            .public_function("length", 0, flags, |_, _| Ok(integer(0)))
             .build()?;
         assert!(
             ReadOnlySandbox::from_surface(&path, false, conflict)
-                .selection()
+                .selection(&SandboxQueryOptions::new())
                 .await
                 .is_err()
         );
@@ -1552,7 +1561,7 @@ mod tests {
 
         let sandbox = ReadOnlySandbox::from_surface(db.path(), false, surface);
 
-        let tables = sandbox.tables().await?;
+        let tables = sandbox.tables(&SandboxQueryOptions::new()).await?;
         assert_eq!(
             tables,
             vec![
@@ -1574,7 +1583,9 @@ mod tests {
             ]
         );
 
-        let items_schema = sandbox.schema("V_A_ITEMS").await?;
+        let items_schema = sandbox
+            .schema("V_A_ITEMS", &SandboxQueryOptions::new())
+            .await?;
         assert_eq!(items_schema.name, "v_a_items");
         assert_eq!(
             items_schema.description.as_deref(),
@@ -1598,7 +1609,9 @@ mod tests {
             ]
         );
 
-        let computed_schema = sandbox.schema("v_computed").await?;
+        let computed_schema = sandbox
+            .schema("v_computed", &SandboxQueryOptions::new())
+            .await?;
         assert_eq!(
             computed_schema.columns,
             vec![
@@ -1639,7 +1652,10 @@ mod tests {
             "_musq_modules",
             "v_missing",
         ] {
-            let err = sandbox.schema(forbidden).await.unwrap_err();
+            let err = sandbox
+                .schema(forbidden, &SandboxQueryOptions::new())
+                .await
+                .unwrap_err();
             assert!(
                 matches!(err, Error::Sandbox(SandboxError::Rejected(_))),
                 "expected SandboxError::Rejected for catalog schema `{forbidden}`, got {err:?}"
@@ -1648,7 +1664,12 @@ mod tests {
 
         // Empty surface returns no tables.
         let empty_sandbox = ReadOnlySandbox::from_surface(db.path(), false, QuerySurface::new());
-        assert!(empty_sandbox.tables().await?.is_empty());
+        assert!(
+            empty_sandbox
+                .tables(&SandboxQueryOptions::new())
+                .await?
+                .is_empty()
+        );
 
         // Allowlisted view without backing TEMP VIEW DDL is rejected.
         let missing_ddl = ReadOnlySandbox::from_surface(
@@ -1656,9 +1677,17 @@ mod tests {
             false,
             QuerySurface::new().with_allowed_view("v_ghost"),
         );
-        assert!(missing_ddl.tables().await.is_err());
+        assert!(
+            missing_ddl
+                .tables(&SandboxQueryOptions::new())
+                .await
+                .is_err()
+        );
         assert!(matches!(
-            missing_ddl.schema("v_ghost").await.unwrap_err(),
+            missing_ddl
+                .schema("v_ghost", &SandboxQueryOptions::new())
+                .await
+                .unwrap_err(),
             Error::Sandbox(SandboxError::Rejected(_))
         ));
 
@@ -2115,16 +2144,16 @@ mod tests {
         })
         .await?;
         // A hook of the surface leaves a TEMP table that no view shows.
-        let surface = db
-            .query_surface(&[ModA::ID, ModB::ID])?
-            .with_prepare_hook(|conn, _sql| {
-                Box::pin(async move {
-                    query("CREATE TEMP TABLE t_private AS SELECT 'decoded-temp' AS payload")
-                        .execute(&*conn)
-                        .await?;
-                    Ok(())
-                })
-            });
+        let surface =
+            db.query_surface(&[ModA::ID, ModB::ID])?
+                .with_prepare_hook(|conn, _sql, _work| {
+                    Box::pin(async move {
+                        query("CREATE TEMP TABLE t_private AS SELECT 'decoded-temp' AS payload")
+                            .execute(&*conn)
+                            .await?;
+                        Ok(())
+                    })
+                });
         let sandbox = ReadOnlySandbox::from_surface(db.path(), false, surface);
         let empty = SandboxBindings::None;
         let opts = SandboxQueryOptions::new();

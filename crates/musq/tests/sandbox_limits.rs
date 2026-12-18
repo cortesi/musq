@@ -43,8 +43,15 @@ mod tests {
             .with_allowed_view("exposed");
         let sandbox = ReadOnlySandbox::from_surface(&path, false, surface)
             .limits(SandboxLimits::ordinary_file());
-        assert_eq!(sandbox.tables().await?.len(), 1);
-        assert_eq!(sandbox.schema("exposed").await?.columns.len(), 1);
+        assert_eq!(sandbox.tables(&SandboxQueryOptions::new()).await?.len(), 1);
+        assert_eq!(
+            sandbox
+                .schema("exposed", &SandboxQueryOptions::new())
+                .await?
+                .columns
+                .len(),
+            1
+        );
         let result = sandbox
             .query(
                 "SELECT value FROM exposed ORDER BY value",
@@ -77,16 +84,28 @@ mod tests {
         let sandbox = ReadOnlySandbox::from_surface(&path, false, surface).limits(limits);
         let sql = "SELECT n FROM exposed";
         let opts = SandboxQueryOptions::new();
-        sandbox.tables().await?;
-        sandbox.schema("exposed").await?;
+        sandbox.tables(&SandboxQueryOptions::new()).await?;
+        sandbox
+            .schema("exposed", &SandboxQueryOptions::new())
+            .await?;
         sandbox.query(sql, &SandboxBindings::None, &opts).await?;
         let lower = SandboxLimits {
             schema_objects: 2,
             ..limits
         };
         let restricted = sandbox.limits(lower);
-        assert!(restricted.tables().await.is_err());
-        assert!(restricted.schema("exposed").await.is_err());
+        assert!(
+            restricted
+                .tables(&SandboxQueryOptions::new())
+                .await
+                .is_err()
+        );
+        assert!(
+            restricted
+                .schema("exposed", &SandboxQueryOptions::new())
+                .await
+                .is_err()
+        );
         assert!(
             restricted
                 .query(sql, &SandboxBindings::None, &opts)

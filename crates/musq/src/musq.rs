@@ -121,6 +121,8 @@ pub struct Musq {
 
     /// Apply the host's sandbox policy before SQLite can read the schema.
     pub(crate) sandbox_limits: Option<SandboxLimits>,
+    /// Budget shared by the worker and the host during a sandbox operation.
+    pub(crate) sandbox_work: Option<crate::SandboxWork>,
     /// SQLite parser stack depth limit.
     pub(crate) parser_depth_limit: Option<u32>,
 
@@ -233,6 +235,7 @@ impl Musq {
             row_channel_size: 50,
             statement_cache_capacity: DEFAULT_CAPACITY,
             sandbox_limits: None,
+            sandbox_work: None,
             parser_depth_limit: None,
             optimize_on_close: false,
             pool_acquire_timeout: Duration::from_secs(30),
@@ -526,6 +529,12 @@ impl Musq {
         self.defensive(true).trusted_schema(false)
     }
 
+    /// Carry one operation through initial pragmas and all subsequent commands.
+    pub(crate) fn sandbox_work(mut self, work: &crate::SandboxWork) -> Self {
+        self.sandbox_work = Some(work.clone());
+        self
+    }
+
     /// Cancel a statement that runs longer than `timeout`.
     ///
     /// Musq uses `sqlite3_progress_handler` on the worker thread. The
@@ -621,6 +630,9 @@ impl Musq {
     /// Establish a connection using the current options.
     pub(crate) async fn connect(&self) -> Result<Connection> {
         let conn = Connection::establish(self).await?;
+        if let Some(work) = &self.sandbox_work {
+            work.attach(conn.interrupt_handle())?;
+        }
         // Execute PRAGMAs
         conn.execute(crate::query(&self.pragma_string())).await?;
         Ok(conn)

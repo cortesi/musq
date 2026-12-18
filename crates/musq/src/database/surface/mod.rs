@@ -8,7 +8,7 @@ use std::{
 
 use futures_core::future::BoxFuture;
 
-use crate::{Connection, FunctionFlags, Result, SchemaCatalog, Value};
+use crate::{Connection, FunctionFlags, Result, SandboxWork, SchemaCatalog, Value};
 
 /// Trusted definitions grouped by module.
 mod builder;
@@ -17,7 +17,11 @@ pub use builder::{QuerySurfaceBuilder, Scope, TableBuilder};
 
 /// Produce the complete surface for one pinned snapshot.
 type Resolver = Arc<
-    dyn for<'a> Fn(&'a Connection, &'a SchemaCatalog) -> BoxFuture<'a, Result<QuerySurface>>
+    dyn for<'a> Fn(
+            &'a Connection,
+            &'a SchemaCatalog,
+            &'a SandboxWork,
+        ) -> BoxFuture<'a, Result<QuerySurface>>
         + Send
         + Sync,
 >;
@@ -28,9 +32,14 @@ type Resolver = Arc<
 ///
 /// The hook receives the mutable [`Connection`] (opened read-only with full
 /// access to base tables before the authorizer is attached) and the SQL text
-/// of the incoming query.
-pub type SandboxPrepareHook =
-    Arc<dyn for<'a> Fn(&'a mut Connection, &'a str) -> BoxFuture<'a, Result<()>> + Send + Sync>;
+/// of the incoming query. The final argument is the operation budget.
+/// Check it between bounded units of work. Charge any additional I/O,
+/// decoding and scratch memory before using them.
+pub type SandboxPrepareHook = Arc<
+    dyn for<'a> Fn(&'a mut Connection, &'a str, &'a SandboxWork) -> BoxFuture<'a, Result<()>>
+        + Send
+        + Sync,
+>;
 
 /// Optional host-supplied documentation for one allowlisted sandbox view and
 /// its projected columns.
@@ -97,15 +106,22 @@ impl QuerySurface {
     #[must_use]
     pub fn with_resolver<F>(self, resolver: F) -> Self
     where
-        F: for<'a> Fn(&'a Connection) -> BoxFuture<'a, Result<Self>> + Send + Sync + 'static,
+        F: for<'a> Fn(&'a Connection, &'a SandboxWork) -> BoxFuture<'a, Result<Self>>
+            + Send
+            + Sync
+            + 'static,
     {
-        self.with_catalog_resolver(move |conn, _| resolver(conn))
+        self.with_catalog_resolver(move |conn, _, work| resolver(conn, work))
     }
 
     /// Use the same pinned inventory for file discovery and ownership checks.
     pub(super) fn with_catalog_resolver<F>(mut self, resolver: F) -> Self
     where
-        F: for<'a> Fn(&'a Connection, &'a SchemaCatalog) -> BoxFuture<'a, Result<Self>>
+        F: for<'a> Fn(
+                &'a Connection,
+                &'a SchemaCatalog,
+                &'a SandboxWork,
+            ) -> BoxFuture<'a, Result<Self>>
             + Send
             + Sync
             + 'static,
@@ -149,7 +165,10 @@ impl QuerySurface {
         let mut surface = match self.resolvers.as_slice() {
             [] => self.clone(),
             [resolver] => {
-                let complete = resolver(conn, &catalog).await?;
+                let work = conn.sandbox_work()?;
+                work.check()?;
+                let complete = resolver(conn, &catalog, &work).await?;
+                work.check()?;
                 if !complete.resolvers.is_empty() {
                     return Err(invalid("recursive surface resolver"));
                 }
@@ -314,7 +333,7 @@ impl QuerySurface {
     #[must_use]
     pub fn with_prepare_hook<F>(mut self, hook: F) -> Self
     where
-        F: for<'a> Fn(&'a mut Connection, &'a str) -> BoxFuture<'a, Result<()>>
+        F: for<'a> Fn(&'a mut Connection, &'a str, &'a SandboxWork) -> BoxFuture<'a, Result<()>>
             + Send
             + Sync
             + 'static,
@@ -334,16 +353,17 @@ impl QuerySurface {
         func: F,
     ) -> Self
     where
-        F: Fn(&[Value]) -> Result<Value> + Send + Sync + 'static,
+        F: Fn(&[Value], &SandboxWork) -> Result<Value> + Send + Sync + 'static,
     {
         let fn_name = name.into();
         push_unique_ascii_ci(&mut self.allowed_functions, fn_name.clone());
         let shared = Arc::new(func);
-        self.prepare_hooks.push(Arc::new(move |conn, _sql| {
+        self.prepare_hooks.push(Arc::new(move |conn, _sql, work| {
+            let work = work.clone();
             let fn_name = fn_name.clone();
             let shared = Arc::clone(&shared);
             Box::pin(async move {
-                conn.register_function(&fn_name, n_args, flags, move |args| shared(args))
+                conn.register_function(&fn_name, n_args, flags, move |args| shared(args, &work))
                     .await
             })
         }));

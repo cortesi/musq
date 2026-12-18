@@ -53,29 +53,32 @@ pub struct SandboxLimits {
 
 impl Default for SandboxLimits {
     fn default() -> Self {
-        Self {
-            schema_objects: 1024,
-            trigger_steps: 8,
-            columns: 256,
-            parser_depth: 256,
-            ctes: 64,
-            variables: 256,
-            function_args: 64,
-            like_pattern_bytes: 4096,
-            vdbe_ops: 32_768,
-        }
+        Self::APPLICATION
     }
 }
 
 impl SandboxLimits {
+    /// Limits for known application schemas.
+    const APPLICATION: Self = Self {
+        schema_objects: 1024,
+        trigger_steps: 8,
+        columns: 256,
+        parser_depth: 256,
+        ctes: 64,
+        variables: 256,
+        function_args: 64,
+        like_pattern_bytes: 4096,
+        vdbe_ops: 32_768,
+    };
+
     /// Limit each schema to 512 objects and each trigger to four steps.
     /// Keep the application profile's other limits.
     #[must_use]
-    pub fn ordinary_file() -> Self {
+    pub const fn ordinary_file() -> Self {
         Self {
             schema_objects: 512,
             trigger_steps: 4,
-            ..Self::default()
+            ..Self::APPLICATION
         }
     }
 

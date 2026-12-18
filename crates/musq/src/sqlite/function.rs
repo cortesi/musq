@@ -17,7 +17,9 @@ use libsqlite3_sys::{
     sqlite3_value,
 };
 
-use crate::{Result, Text, Value, error::Error, sqlite::error::SqliteError};
+use crate::{
+    Result, SandboxWork, Text, Value, WorkResource, error::Error, sqlite::error::SqliteError,
+};
 
 /// Flags for a user-defined scalar function.
 ///
@@ -77,6 +79,8 @@ pub struct RegisteredFunction {
     flags: FunctionFlags,
     /// Rust implementation.
     func: Arc<ScalarFn>,
+    /// Reserve arguments before copying SQLite values into Rust.
+    work: Option<SandboxWork>,
 }
 
 impl Debug for RegisteredFunction {
@@ -100,7 +104,14 @@ impl RegisteredFunction {
             n_args,
             flags,
             func: Arc::new(func),
+            work: None,
         }
+    }
+
+    /// Apply a sandbox budget to a connection-local registration.
+    pub(crate) fn with_work(mut self, work: Option<SandboxWork>) -> Self {
+        self.work = work;
+        self
     }
 }
 
@@ -154,7 +165,7 @@ pub unsafe fn register_all(
     Ok(())
 }
 
-/// Register one scalar function. SQLite owns a clone of the `Arc` until close.
+/// Register one scalar function. SQLite owns the registration until close.
 ///
 /// # Safety
 /// - `db` must be a valid pointer to an open SQLite connection.
@@ -165,7 +176,7 @@ pub unsafe fn register_function(db: *mut sqlite3, function: &RegisteredFunction)
             function.name
         ))
     })?;
-    let app = Box::into_raw(Box::new(Arc::clone(&function.func)));
+    let app = Box::into_raw(Box::new(function.clone()));
     // SAFETY: caller guarantees `db` is live; `name` is NUL-terminated; SQLite
     // takes ownership of `app` and always invokes `destroy_scalar` when the
     // function is removed, the connection closes, or registration fails.
@@ -222,10 +233,10 @@ unsafe fn register_collation(db: *mut sqlite3, collation: &RegisteredCollation) 
     Ok(())
 }
 
-/// Drop the boxed scalar `Arc` when SQLite unregisters the function.
+/// Drop the boxed registration when SQLite unregisters the function.
 unsafe extern "C" fn destroy_scalar(p: *mut c_void) {
     if !p.is_null() {
-        drop(unsafe { Box::from_raw(p.cast::<Arc<ScalarFn>>()) });
+        drop(unsafe { Box::from_raw(p.cast::<RegisteredFunction>()) });
     }
 }
 
@@ -243,9 +254,45 @@ unsafe extern "C" fn scalar_entry(
     argv: *mut *mut sqlite3_value,
 ) {
     let outcome = catch_unwind(AssertUnwindSafe(|| {
-        let func = unsafe { &*(ffi_sys::sqlite3_user_data(ctx) as *const Arc<ScalarFn>) };
-        let args = unsafe { values_from_argv(argc, argv) };
-        func(&args)
+        // SAFETY: register_function stores a boxed registration until
+        // SQLite calls destroy_scalar. The arguments live for this call.
+        let entry = unsafe { &*ffi_sys::sqlite3_user_data(ctx).cast::<RegisteredFunction>() };
+        let ptrs = if argc > 0 {
+            unsafe { slice::from_raw_parts(argv, argc as usize) }
+        } else {
+            &[]
+        };
+        let _reservation = if let Some(work) = &entry.work {
+            work.check()?;
+            // SAFETY: SQLite supplied argc live values for this invocation.
+            let bytes = unsafe { input_size(ptrs, work) }?;
+            work.charge_input(bytes)?;
+            let total = (ptrs.len() as u64)
+                .checked_mul(size_of::<Value>() as u64)
+                .and_then(|slots| slots.checked_add(bytes))
+                .ok_or_else(|| work.fail(WorkResource::MemoryBytes))?;
+            Some(work.reserve(total)?)
+        } else {
+            None
+        };
+        let args = ptrs
+            .iter()
+            .map(|ptr| unsafe { value_from_sqlite(*ptr) })
+            .collect::<Vec<_>>();
+        if let Some(work) = &entry.work {
+            work.check()?;
+        }
+        let value = (entry.func)(&args)?;
+        if let Some(work) = &entry.work {
+            let bytes = match &value {
+                Value::Null { .. } => 0,
+                Value::Integer { .. } | Value::Double { .. } => 8,
+                Value::Text { value, .. } => value.as_bytes().len() as u64,
+                Value::Blob { value, .. } => value.len() as u64,
+            };
+            work.charge_output(bytes)?;
+        }
+        Ok::<_, Error>(value)
     }));
     match outcome {
         Ok(Ok(value)) => unsafe { result_value(ctx, &value) },
@@ -279,17 +326,27 @@ unsafe extern "C" fn collation_entry(
     }
 }
 
-/// Read function arguments from SQLite value pointers.
-unsafe fn values_from_argv(argc: c_int, argv: *mut *mut sqlite3_value) -> Vec<Value> {
-    let n = usize::try_from(argc).unwrap_or(0);
-    let ptrs = if n == 0 {
-        &[]
-    } else {
-        unsafe { slice::from_raw_parts(argv, n) }
-    };
-    ptrs.iter()
-        .map(|ptr| unsafe { value_from_sqlite(*ptr) })
-        .collect()
+/// Count the payload before copying any argument into a Rust value.
+///
+/// # Safety
+/// Each pointer must be a live argument of this SQLite callback.
+unsafe fn input_size(ptrs: &[*mut sqlite3_value], work: &SandboxWork) -> Result<u64> {
+    let mut bytes = 0_u64;
+    for &ptr in ptrs {
+        // SAFETY: all arguments are valid until this callback returns.
+        let size = match unsafe { ffi_sys::sqlite3_value_type(ptr) } {
+            SQLITE_INTEGER | SQLITE_FLOAT => 8,
+            SQLITE_TEXT | SQLITE_BLOB => {
+                let n = unsafe { ffi_sys::sqlite3_value_bytes(ptr) };
+                u64::try_from(n).map_err(|_| work.fail(WorkResource::InputBytes))?
+            }
+            _ => 0,
+        };
+        bytes = bytes
+            .checked_add(size)
+            .ok_or_else(|| work.fail(WorkResource::InputBytes))?;
+    }
+    Ok(bytes)
 }
 
 /// Convert one `sqlite3_value` to [`Value`].

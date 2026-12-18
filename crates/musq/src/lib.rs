@@ -71,6 +71,7 @@ mod statement_cache;
 mod transaction;
 /// Value collection helpers.
 mod values;
+mod work;
 /// Built-in type adapters.
 #[macro_use]
 pub mod types;
@@ -118,6 +119,10 @@ pub use crate::{
     },
     transaction::{Transaction, TransactionBehavior, TxnState},
     values::{IntoValuesEntry, Values, ValuesEntry},
+    work::{
+        CachedBytes, SandboxCancellation, SandboxWork, SandboxWorkCounters, SandboxWorkLimits,
+        WorkReservation, WorkResource,
+    },
 };
 
 #[macro_export]
