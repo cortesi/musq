@@ -16,8 +16,9 @@ mod tests {
     use musq::{
         ActionCode, BindingError, Connection, Database, DatabaseOptions, Error, FunctionFlags,
         Module, Musq, QuerySurface, ReadOnlySandbox, Result, SandboxBindings, SandboxColumnInfo,
-        SandboxError, SandboxQueryOptions, SandboxTableInfo, Text, Transaction, Value,
-        ensure_no_live_wal, fleet_query, query, query_as,
+        SandboxError, SandboxFailureKind, SandboxQueryOptions, SandboxRejection, SandboxStage,
+        SandboxTableInfo, Text, Transaction, Value, ensure_no_live_wal, fleet_query, query,
+        query_as,
     };
     use tempfile::tempdir;
 
@@ -562,8 +563,8 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            matches!(limit_err, Error::Sandbox(SandboxError::LimitExceeded(_))),
-            "expected LimitExceeded, got {limit_err:?}"
+            matches!(&limit_err, Error::Sandbox(SandboxError::Sqlite(failure)) if failure.kind == SandboxFailureKind::Resource),
+            "expected resource failure, got {limit_err:?}"
         );
 
         // Statement timeout enforcement via recursive CTE.
@@ -2079,8 +2080,9 @@ mod tests {
             assert!(
                 matches!(
                     &outcome,
-                    Err(Error::Sandbox(SandboxError::Rejected(reason)))
-                        if reason.contains("multi-statement")
+                    Err(Error::Sandbox(SandboxError::Rejected(
+                        SandboxRejection::Multiple
+                    )))
                 ),
                 "`{sql}` gave {outcome:?}"
             );
@@ -2361,12 +2363,10 @@ mod tests {
         match err {
             Error::Sandbox(SandboxError::Denied(denial)) => {
                 assert_eq!(denial.action, ActionCode::Read);
-                assert_eq!(denial.db_name.as_deref(), Some("main"));
-                assert_eq!(denial.table_name.as_deref(), Some("a_secrets"));
-                assert_eq!(denial.column_name.as_deref(), Some("payload"));
-                assert_eq!(denial.function_name, None);
                 assert!(!denial.is_write_or_admin());
-                assert!(!denial.message.is_empty());
+                assert_eq!(denial.stage, SandboxStage::Prepare);
+                assert!(denial.primary.is_some());
+                assert!(!format!("{denial:?}").contains("a_secrets"));
             }
             other => panic!("expected SandboxError::Denied, got {other:?}"),
         }
@@ -2383,10 +2383,6 @@ mod tests {
         match err {
             Error::Sandbox(SandboxError::Denied(denial)) => {
                 assert_eq!(denial.action, ActionCode::Read);
-                assert_eq!(denial.db_name, None);
-                assert_eq!(denial.table_name.as_deref(), Some("a_secrets"));
-                assert_eq!(denial.column_name, None);
-                assert_eq!(denial.function_name, None);
                 assert!(!denial.is_write_or_admin());
             }
             other => panic!("expected SandboxError::Denied, got {other:?}"),
@@ -2399,8 +2395,6 @@ mod tests {
         match err {
             Error::Sandbox(SandboxError::Denied(denial)) => {
                 assert_eq!(denial.action, ActionCode::Function);
-                assert_eq!(denial.function_name.as_deref(), Some("sqlite_version"));
-                assert_eq!(denial.table_name, None);
                 assert!(!denial.is_write_or_admin());
             }
             other => panic!("expected SandboxError::Denied, got {other:?}"),
@@ -2413,7 +2407,6 @@ mod tests {
         match err {
             Error::Sandbox(SandboxError::Denied(denial)) => {
                 assert_eq!(denial.action, ActionCode::Delete);
-                assert_eq!(denial.table_name.as_deref(), Some("a_items"));
                 assert!(denial.is_write_or_admin());
             }
             other => panic!("expected SandboxError::Denied, got {other:?}"),

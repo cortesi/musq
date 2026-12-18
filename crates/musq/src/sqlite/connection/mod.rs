@@ -22,8 +22,8 @@ pub use worker::InterruptHandle;
 use worker::Prepared;
 
 use crate::{
-    ActionCode, AuthResult, FunctionFlags, QueryResult, Result, Row, SandboxBindings, UpdateEvent,
-    Value,
+    ActionCode, AuthResult, FunctionFlags, QueryResult, Result, Row, SandboxBindings,
+    StatementStats, UpdateEvent, Value,
     error::Error,
     executor::Execute,
     logger::LogSettings,
@@ -119,8 +119,11 @@ pub struct ConnectionState {
     /// Cached prepared statements.
     pub(crate) statements: StatementCache,
 
-    /// Logging configuration.
-    log_settings: LogSettings,
+    /// Suppress musq statement and slow query logs throughout sandbox setup and
+    /// use.
+    log_settings: Option<LogSettings>,
+    /// Work from prepared statements on this connection.
+    stats: StatementStats,
 }
 
 impl Debug for Connection {
@@ -451,6 +454,14 @@ impl Connection {
         Ok(IntegrityReport { messages })
     }
 
+    /// Return cumulative work for prepared statements executed by this worker.
+    ///
+    /// Includes setup, failed steps and streams dropped before completion.
+    /// Drop or drain the active stream before awaiting this worker command.
+    pub async fn statement_stats(&self) -> Result<StatementStats> {
+        self.worker.statement_stats().await
+    }
+
     /// Return a per-connection SQLite status counter.
     ///
     /// If `reset_highwater` is true, SQLite resets the high-water mark after
@@ -651,6 +662,7 @@ impl Connection {
         self.execute_many(query)
             .try_fold(QueryResult::default(), |mut acc, qr| async move {
                 acc.changes += qr.changes;
+                acc.stats += qr.stats;
                 acc.last_insert_rowid = qr.last_insert_rowid;
                 Ok(acc)
             })

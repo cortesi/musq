@@ -11,10 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use tokio::{
-    sync::{Notify, watch},
-    time::sleep_until,
-};
+use tokio::{sync::watch, time::sleep_until};
 
 use crate::{Error, InterruptHandle, Result, SandboxError, SandboxQueryOptions};
 
@@ -33,7 +30,10 @@ pub struct SandboxWorkLimits {
     pub memory_bytes: u64,
     /// Live cache key and value bytes, plus entry charges. Default is 4 MiB.
     pub cache_bytes: u64,
-    /// Private SQLite temporary storage. Default is 64 MiB.
+    /// Backing storage for temporary tables, journals, transient indexes
+    /// and sorts. Each file consumes a whole 4 KiB block for a partial page.
+    /// This excludes SQLite's own page caches, statement buffers and
+    /// in-memory sort runs. Default is 64 MiB.
     pub temp_bytes: u64,
 }
 
@@ -153,6 +153,8 @@ pub struct SandboxWorkCounters {
     pub output_bytes: u64,
     /// Scratch bytes currently reserved.
     pub memory_bytes: u64,
+    /// Temporary storage currently reserved, in whole blocks.
+    pub temp_bytes: u64,
     /// Cache bytes currently reserved.
     pub cache_bytes: u64,
 }
@@ -183,8 +185,6 @@ struct Budget {
     cancellation: SandboxCancellation,
     /// Cause of the first terminal refusal.
     stop: OnceLock<Stop>,
-    /// Wake the sole waiter even when a hook has caught a refusal and stalled.
-    stopped: Notify,
     /// Handle of the active file. A fleet opens one file at a time.
     interrupt: Mutex<Option<InterruptHandle>>,
     /// SQLite progress callbacks.
@@ -195,6 +195,8 @@ struct Budget {
     output: AtomicU64,
     /// Live scratch reservations.
     memory: Arc<AtomicU64>,
+    /// Shared backing storage for anonymous SQLite files.
+    temp: AtomicU64,
     /// Live cache reservations.
     retained: Arc<AtomicU64>,
     /// Query-local values. Clear before changing source or statement.
@@ -230,12 +232,12 @@ impl SandboxWork {
             timeout: options.timeout,
             cancellation: options.cancellation.clone().unwrap_or_default(),
             stop: OnceLock::new(),
-            stopped: Notify::new(),
             interrupt: Mutex::default(),
             vm: AtomicU64::default(),
             input: AtomicU64::default(),
             output: AtomicU64::default(),
             memory: Arc::default(),
+            temp: AtomicU64::default(),
             retained: Arc::default(),
             cache: Mutex::default(),
         }))
@@ -255,6 +257,7 @@ impl SandboxWork {
             input_bytes: self.0.input.load(Ordering::Relaxed),
             output_bytes: self.0.output.load(Ordering::Relaxed),
             memory_bytes: self.0.memory.load(Ordering::Relaxed),
+            temp_bytes: self.0.temp.load(Ordering::Relaxed),
             cache_bytes: self.0.retained.load(Ordering::Relaxed),
         }
     }
@@ -288,10 +291,7 @@ impl SandboxWork {
 
     /// Keep a failure sticky even if a callback catches the returned error.
     fn stop(&self, cause: Stop) -> Error {
-        if self.0.stop.set(cause).is_ok() {
-            self.0.stopped.notify_one();
-        }
-        match *self.0.stop.get().unwrap_or(&cause) {
+        match *self.0.stop.get_or_init(|| cause) {
             Stop::Cancelled => SandboxError::Cancelled,
             Stop::Timeout => return timeout_error(self.0.timeout),
             Stop::Exhausted(resource) => SandboxError::Work(resource),
@@ -303,6 +303,29 @@ impl SandboxWork {
     /// error or waking arbitrary Rust code through a C stack frame.
     pub(crate) fn exhaust(&self, resource: WorkResource) {
         self.0.stop.get_or_init(|| Stop::Exhausted(resource));
+    }
+
+    /// Charge backing storage before an xWrite or xTruncate. The VFS
+    /// cannot construct an error or wake user code in the SQLite callback.
+    pub(crate) fn acquire_temp(&self, bytes: u64) -> bool {
+        let limit = self.0.limits.temp_bytes;
+        if self
+            .0
+            .temp
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                used.checked_add(bytes).filter(|next| *next <= limit)
+            })
+            .is_err()
+        {
+            self.exhaust(WorkResource::TempBytes);
+            return false;
+        }
+        true
+    }
+
+    /// Release the charge after shrinking or closing a temporary file.
+    pub(crate) fn release_temp(&self, bytes: u64) {
+        self.0.temp.fetch_sub(bytes, Ordering::Relaxed);
     }
 
     /// Refuse a failed reservation.
@@ -352,12 +375,39 @@ impl SandboxWork {
         limit: u64,
         resource: WorkResource,
     ) -> Result<()> {
+        if self.try_charge(used, bytes, limit)? {
+            Ok(())
+        } else {
+            Err(self.fail(resource))
+        }
+    }
+
+    /// A failed optional charge leaves the counter and the operation intact.
+    fn try_charge(&self, used: &AtomicU64, bytes: u64, limit: u64) -> Result<bool> {
         self.check()?;
-        used.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-            n.checked_add(bytes).filter(|v| *v <= limit)
-        })
-        .map(|_| ())
-        .map_err(|_| self.fail(resource))
+        Ok(used
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                n.checked_add(bytes).filter(|v| *v <= limit)
+            })
+            .is_ok())
+    }
+
+    /// Reserve space for a host-owned cache entry without copying its data.
+    /// Include keys, values, indexes and overhead in `bytes`. Keep the guard
+    /// with the entry. A full cache returns `None`, so the callback can
+    /// continue without retaining the result. Cancellation and prior work
+    /// refusals still return errors.
+    ///
+    /// This shares the allowance of [`Self::cache`]. Use one method per entry.
+    /// To retain a scratch buffer, replace its scratch guard with this guard.
+    pub fn try_reserve_cache(&self, bytes: u64) -> Result<Option<WorkReservation>> {
+        if !self.try_charge(&self.0.retained, bytes, self.limits().cache_bytes)? {
+            return Ok(None);
+        }
+        Ok(Some(WorkReservation {
+            used: self.0.retained.clone(),
+            bytes,
+        }))
     }
 
     /// Return an immutable cached value by a host-scoped key.
@@ -380,16 +430,9 @@ impl SandboxWork {
             .checked_add(value.len() as u64)
             .and_then(|n| n.checked_add(128))
             .ok_or_else(|| self.fail(WorkResource::CacheBytes))?;
-        self.charge(
-            &self.0.retained,
-            bytes,
-            self.limits().cache_bytes,
-            WorkResource::CacheBytes,
-        )?;
-        let reservation = WorkReservation {
-            used: self.0.retained.clone(),
-            bytes,
-        };
+        let reservation = self
+            .try_reserve_cache(bytes)?
+            .ok_or_else(|| self.fail(WorkResource::CacheBytes))?;
         let entry = CachedBytes(Arc::new(Entry {
             value: value.into(),
             _reservation: reservation,
@@ -453,11 +496,12 @@ impl SandboxWork {
                 None => pending().await,
             }
         };
+        // A resource refusal stays sticky while the task closes its worker.
+        // Only cancellation or the deadline can cut this wait short.
         let result = tokio::select! {
             biased;
             _ = self.0.cancellation.cancelled() => return Err(self.stop(Stop::Cancelled)),
             () = timeout => return Err(self.stop(Stop::Timeout)),
-            () = self.0.stopped.notified() => return Err(self.stop(Stop::Cancelled)),
             result = task => result,
         };
         self.check()?;
@@ -547,8 +591,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_caught_failure_wakes_a_stalled_waiter() -> anyhow::Result<()> {
-        let work = SandboxWork::new(&SandboxQueryOptions::new());
+    async fn a_stalled_waiter_keeps_the_first_refusal_at_the_deadline() -> anyhow::Result<()> {
+        // The deadline bounds a hook that ignores its refusal. A cooperative
+        // hook gets time to release its resources and close the connection.
+        let work = SandboxWork::new(&SandboxQueryOptions::new().timeout(Duration::from_millis(50)));
         let task = work.run(async {
             assert!(work.charge_output(u64::MAX).is_err());
             pending::<Result<()>>().await
@@ -559,6 +605,35 @@ mod tests {
             Err(Error::Sandbox(SandboxError::Work(
                 WorkResource::OutputBytes
             )))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn optional_cache_reservations_share_space_and_can_miss() -> anyhow::Result<()> {
+        let token = SandboxCancellation::new();
+        let options = SandboxQueryOptions::new()
+            .cancellation(token.clone())
+            .work_limits(SandboxWorkLimits {
+                cache_bytes: 134,
+                ..SandboxWorkLimits::default()
+            });
+        let work = SandboxWork::new(&options);
+        work.cache(b"k", b"v")?;
+        assert!(work.try_reserve_cache(u64::MAX)?.is_none());
+        let guard = work.try_reserve_cache(4)?.expect("exact fit");
+        assert_eq!(work.counters().cache_bytes, 134);
+        assert_eq!(work.counters().memory_bytes, 0);
+        assert!(work.try_reserve_cache(1)?.is_none());
+        work.check()?;
+        drop(guard);
+        assert_eq!(work.counters().cache_bytes, 130);
+        work.clear_cache();
+        assert_eq!(work.counters().cache_bytes, 0);
+        token.cancel();
+        assert!(matches!(
+            work.try_reserve_cache(1),
+            Err(Error::Sandbox(SandboxError::Cancelled))
         ));
         Ok(())
     }

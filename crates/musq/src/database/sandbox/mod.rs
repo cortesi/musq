@@ -13,14 +13,17 @@ use futures_util::TryStreamExt;
 #[cfg(feature = "json")]
 use serde_json::{Number as JsonNumber, Value as JsonValue};
 
-use super::{Database, SchemaCatalog, ensure_no_live_wal, surface::QuerySurface};
+use super::{
+    Database, SchemaCatalog, catalog::CatalogSource, ensure_no_live_wal, surface::QuerySurface,
+};
 #[cfg(test)]
 use crate::work::format_timeout_seconds;
 use crate::{
     ActionCode, AuthResult, BindingError, Connection, Error, Musq, Result, SandboxBindings,
-    SandboxCancellation, SandboxDenial, SandboxError, SandboxLimits, SandboxWork,
-    SandboxWorkLimits, SqlTokenKind, SqliteLimit, Text, TransactionBehavior, Value,
-    bindings::Style, error::PrimaryErrCode, limits, query, query_as, quote_identifier, sql_tokens,
+    SandboxCancellation, SandboxDenial, SandboxError, SandboxFailure, SandboxFailureKind,
+    SandboxLimits, SandboxRejection, SandboxStage, SandboxWork, SandboxWorkLimits, SqlTokenKind,
+    SqliteLimit, StatementStats, Text, TransactionBehavior, Value, bindings::Style,
+    error::PrimaryErrCode, limits, query, query_as, quote_identifier, sql_tokens,
     work::timeout_error,
 };
 
@@ -145,6 +148,9 @@ pub struct SandboxQueryOptions {
     pub limit_expr_depth: u32,
     /// `SQLITE_LIMIT_COMPOUND_SELECT` cap.
     pub limit_compound_select: u32,
+    /// Optional lower cap on compiled instructions for each caller statement.
+    /// Setup retains the connection limit in [`SandboxLimits::vdbe_ops`].
+    pub limit_vdbe_ops: Option<u32>,
     /// SQLite `PRAGMA cache_size` value (negative = KiB; default `-8192`).
     pub cache_size_kib: i32,
     /// Open connections with SQLite `immutable=1` in [`fleet_query`].
@@ -174,6 +180,7 @@ impl SandboxQueryOptions {
             limit_sql_length: limits::SQL_BYTES,
             limit_expr_depth: limits::EXPR_DEPTH,
             limit_compound_select: limits::COMPOUND_TERMS,
+            limit_vdbe_ops: None,
             cache_size_kib: -8192,
             immutable: false,
             fleet_limits: SandboxLimits::ordinary_file(),
@@ -243,6 +250,13 @@ impl SandboxQueryOptions {
         self
     }
 
+    /// Lower `SQLITE_LIMIT_VDBE_OP` for both passes of the caller statement.
+    #[must_use]
+    pub const fn limit_vdbe_ops(mut self, limit: u32) -> Self {
+        self.limit_vdbe_ops = Some(limit);
+        self
+    }
+
     /// Set the limits on each [`fleet_query`] connection. Use
     /// [`SandboxLimits::default`] for known application schemas.
     #[must_use]
@@ -262,6 +276,10 @@ impl SandboxQueryOptions {
 /// Tabular result returned by [`ReadOnlySandbox::query`] and [`fleet_query`].
 #[derive(Debug, Clone)]
 pub struct SandboxQueryResult {
+    /// Host diagnostics for setup and all queried files. Never return these
+    /// counters to the SQL author. They can reveal private row counts and
+    /// schema details.
+    pub stats: StatementStats,
     /// Column names in result order.
     pub columns: Vec<String>,
     /// Rows of SQLite values in column order.
@@ -330,6 +348,10 @@ pub struct SandboxTableSchema {
 /// `TEMP` views, pre-authorizer `prepare_hooks`, and a strict SQLite
 /// authorizer blocking `_musq_modules`, `sqlite_*` catalog tables, unexposed
 /// base tables, writes, PRAGMAs, and `ATTACH`.
+///
+/// Musq suppresses statement logs and SQLite compiler error logs. Hosts must
+/// leave the process-wide SQLite log callback disabled. Runtime errors and
+/// automatic index warnings can contain SQL text or private object names.
 #[derive(Debug, Clone)]
 pub struct ReadOnlySandbox {
     /// Target database file path.
@@ -370,15 +392,21 @@ impl ReadOnlySandbox {
         let work = SandboxWork::new(options);
         work.run(async {
             let mut conn = sandbox.open_conn(options, &work).await?;
-            let mut tx = conn.begin_with(TransactionBehavior::Deferred).await?;
-            let catalog = SchemaCatalog::read(&mut tx).await?;
-            tx.rollback().await?;
+            let outcome = async {
+                let tx = conn.begin_with(TransactionBehavior::Deferred).await?;
+                let catalog = SchemaCatalog::read_pinned(&tx, CatalogSource::File).await?;
+                tx.rollback().await?;
+                Result::Ok(catalog)
+            }
+            .await;
             conn.close().await?;
+            let catalog = outcome?;
             work.check()?;
             sandbox.surface = catalog.file_surface(selection.as_deref())?;
             Ok(sandbox)
         })
         .await
+        .map_err(|err| redact_sqlite(err, SandboxStage::Setup, None))
     }
 
     /// Create a [`ReadOnlySandbox`] for `path` using an explicit
@@ -421,6 +449,7 @@ impl ReadOnlySandbox {
             outcome
         })
         .await
+        .map_err(|err| redact_sqlite(err, SandboxStage::Setup, None))
     }
 
     /// Return the target database path.
@@ -476,11 +505,12 @@ impl ReadOnlySandbox {
             .sandbox_work(work)
             .statement_timeout(options.timeout)
             .busy_timeout(work.remaining().min(DEFAULT_BUSY_TIMEOUT))
-            .pragma("temp_store", "FILE")
             .pragma("cache_size", &options.cache_size_kib.to_string())
             .pragma("mmap_size", "0");
 
-        Connection::connect_with(&musq_opts).await
+        Connection::connect_with(&musq_opts)
+            .await
+            .map_err(|err| redact_sqlite(err, SandboxStage::Open, None))
     }
 
     /// Execute one bounded read-only SQL statement inside the sandbox.
@@ -514,7 +544,10 @@ impl ReadOnlySandbox {
         };
         // Bound the token scan and trusted setup before SQLite prepares SQL.
         if sql.len() > StatementLimits::of(options).sql_length as usize {
-            return Err(rejected("SQL exceeds the sandbox byte limit"));
+            return Err(SandboxError::LimitExceeded(
+                "SQL exceeds the sandbox byte limit".to_owned(),
+            )
+            .into());
         }
         validate_single_statement(sql)?;
         let conn = self.open_conn(options, work).await?;
@@ -534,12 +567,16 @@ impl ReadOnlySandbox {
             }
 
             let mut conn = self.open_conn(options, &work).await?;
-            let surface = self.surface.resolve(&conn).await?;
-            let outcome = introspect_allowed_tables(&mut conn, &surface).await;
+            let outcome = async {
+                let surface = self.surface.resolve(&conn).await?;
+                introspect_allowed_tables(&mut conn, &surface).await
+            }
+            .await;
             conn.close().await?;
             outcome
         })
         .await
+        .map_err(|err| redact_sqlite(err, SandboxStage::Setup, None))
     }
 
     /// Return detailed schema metadata for one allowlisted view named `name`.
@@ -560,18 +597,20 @@ impl ReadOnlySandbox {
                 .iter()
                 .find(|view| view.eq_ignore_ascii_case(name))
             else {
-                return Err(rejected(format!(
-                    "view `{name}` is not exposed by this sandbox"
-                )));
+                return Err(rejected(SandboxRejection::UnknownRelation));
             };
 
             let mut conn = self.open_conn(options, &work).await?;
-            let surface = self.surface.resolve(&conn).await?;
-            let outcome = introspect_allowed_schema(&mut conn, &surface, allowed_name).await;
+            let outcome = async {
+                let surface = self.surface.resolve(&conn).await?;
+                introspect_allowed_schema(&mut conn, &surface, allowed_name).await
+            }
+            .await;
             conn.close().await?;
             outcome
         })
         .await
+        .map_err(|err| redact_sqlite(err, SandboxStage::Setup, None))
     }
 }
 
@@ -606,9 +645,10 @@ async fn fleet_with_work<P: AsRef<Path>>(
     work: &SandboxWork,
 ) -> Result<SandboxQueryResult> {
     if paths.is_empty() {
-        return Err(rejected("a fleet query requires at least one file"));
+        return Err(rejected(SandboxRejection::EmptyFleet));
     }
 
+    let mut stats = StatementStats::default();
     let mut merged_columns: Option<Vec<String>> = None;
     let mut merged = CappedRows::new(options);
 
@@ -639,6 +679,7 @@ async fn fleet_with_work<P: AsRef<Path>>(
             .query_with_work(sql, params, &per_file_opts, work)
             .await?;
 
+        stats += partial.stats;
         if merged_columns.is_none() && !partial.columns.is_empty() {
             let mut cols = Vec::with_capacity(partial.columns.len() + 1);
             cols.push("source_file".to_owned());
@@ -661,6 +702,7 @@ async fn fleet_with_work<P: AsRef<Path>>(
     }
 
     Ok(SandboxQueryResult {
+        stats,
         columns: merged_columns.unwrap_or_default(),
         rows: merged.rows,
         truncated: merged.truncated,
@@ -678,11 +720,11 @@ pub fn validate_single_statement(sql: &str) -> Result<()> {
     for token in sql_tokens(sql) {
         let token = token?;
         if ended {
-            return Err(rejected("multi-statement SQL is not allowed"));
+            return Err(rejected(SandboxRejection::Multiple));
         }
         if token.text == ";" {
             if !saw_token {
-                return Err(rejected("empty SQL statement"));
+                return Err(rejected(SandboxRejection::Empty));
             }
             ended = true;
         }
@@ -695,7 +737,7 @@ pub fn validate_single_statement(sql: &str) -> Result<()> {
         saw_token = true;
     }
     if !saw_token {
-        return Err(rejected("empty SQL statement"));
+        return Err(rejected(SandboxRejection::Empty));
     }
     Ok(())
 }
@@ -810,7 +852,7 @@ struct AuthorizerPolicy {
     /// empty-column probes (`db_name == None && arg2 == ""`).
     readable_cte_names: Vec<String>,
     /// First authorizer denial observed during the active statement prepare.
-    denied: Arc<Mutex<Option<SandboxDenial>>>,
+    denied: Arc<Mutex<Option<ActionCode>>>,
 }
 
 impl AuthorizerPolicy {
@@ -820,7 +862,7 @@ impl AuthorizerPolicy {
         surface: &QuerySurface,
         cte_defs: &[CteDef],
         main_tables: &[String],
-        denied: Arc<Mutex<Option<SandboxDenial>>>,
+        denied: Arc<Mutex<Option<ActionCode>>>,
         pass: Pass,
     ) -> Self {
         let allowed_views = surface
@@ -883,24 +925,12 @@ impl AuthorizerPolicy {
             _ => AuthResult::Deny,
         };
         if decision == AuthResult::Deny {
-            self.record_denial(action, arg1, arg2, db_name);
+            self.denied
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_or_insert(action);
         }
         decision
-    }
-
-    /// Capture structured metadata for the first denied authorizer callback.
-    fn record_denial(
-        &self,
-        action: ActionCode,
-        arg1: Option<&str>,
-        arg2: Option<&str>,
-        db_name: Option<&str>,
-    ) {
-        let mut guard = self.denied.lock().unwrap_or_else(PoisonError::into_inner);
-        if guard.is_some() {
-            return;
-        }
-        *guard = Some(build_sandbox_denial(action, arg1, arg2, db_name));
     }
 
     /// Evaluate a `SQLITE_READ` callback, unconditionally denying
@@ -1145,11 +1175,7 @@ async fn introspect_allowed_schema(
     install_surface_views(conn, surface).await?;
     introspect_view_schema(conn, surface, allowed_name)
         .await?
-        .ok_or_else(|| {
-            rejected(format!(
-                "allowlisted view `{allowed_name}` does not exist in temp schema"
-            ))
-        })
+        .ok_or_else(|| rejected(SandboxRejection::UnknownRelation))
 }
 
 /// Read `temp.sqlite_schema` and `PRAGMA temp.table_info(...)` for one
@@ -1342,21 +1368,17 @@ fn check_stub_shapes(views: &[ViewShape], stubs: &[ViewShape]) -> Result<()> {
     if stubs.iter().all(|stub| stub.columns.is_some()) && outline(views) == outline(stubs) {
         Ok(())
     } else {
-        Err(rejected(
-            "a stub of a sandbox view does not have the columns of its view",
-        ))
+        Err(rejected(SandboxRejection::Surface))
     }
 }
 
 /// Return the statement that creates a `TEMP` view again from its text in
 /// `temp.sqlite_schema`, which SQLite starts with `CREATE VIEW` and the name.
 fn temp_view_ddl(view: &ViewShape) -> Result<String> {
-    let definition = view.sql.strip_prefix("CREATE VIEW ").ok_or_else(|| {
-        rejected(format!(
-            "the stored text of sandbox view `{}` does not start with `CREATE VIEW`",
-            view.name
-        ))
-    })?;
+    let definition = view
+        .sql
+        .strip_prefix("CREATE VIEW ")
+        .ok_or_else(|| rejected(SandboxRejection::Surface))?;
     // The line break ends a line comment at the end of the text.
     Ok(format!("CREATE TEMP VIEW {definition}\n;\n"))
 }
@@ -1380,9 +1402,7 @@ async fn restore_views(
     if temp_view_texts(conn).await? == before {
         Ok(())
     } else {
-        Err(rejected(
-            "the sandbox views are not the same after the names pass",
-        ))
+        Err(rejected(SandboxRejection::Surface))
     }
 }
 
@@ -1397,6 +1417,8 @@ struct StatementLimits {
     expr_depth: u32,
     /// `SQLITE_LIMIT_COMPOUND_SELECT`.
     compound_select: u32,
+    /// Optional `SQLITE_LIMIT_VDBE_OP`.
+    vdbe_ops: Option<u32>,
 }
 
 impl StatementLimits {
@@ -1407,7 +1429,17 @@ impl StatementLimits {
             sql_length: options.limit_sql_length.min(limits::SQL_BYTES),
             expr_depth: options.limit_expr_depth.min(limits::EXPR_DEPTH),
             compound_select: options.limit_compound_select.min(limits::COMPOUND_TERMS),
+            vdbe_ops: options.limit_vdbe_ops,
         }
+    }
+
+    /// Each file can have its own instruction ceiling. Never raise it for
+    /// caller SQL, even when the request asks for a greater allowance.
+    async fn tighten(mut self, conn: &Connection) -> Result<Self> {
+        if let Some(cap) = &mut self.vdbe_ops {
+            *cap = (*cap).min(conn.limit(SqliteLimit::VdbeOp).await?);
+        }
+        self.set(conn).await
     }
 
     /// Swap in the statement caps for either pass. A failed swap invalidates
@@ -1418,7 +1450,10 @@ impl StatementLimits {
             (SqliteLimit::SqlLength, &mut self.sql_length),
             (SqliteLimit::ExprDepth, &mut self.expr_depth),
             (SqliteLimit::CompoundSelect, &mut self.compound_select),
-        ] {
+        ]
+        .into_iter()
+        .chain(self.vdbe_ops.as_mut().map(|cap| (SqliteLimit::VdbeOp, cap)))
+        {
             if *cap == 0 {
                 return Err(Error::Configuration(format!(
                     "sandbox limit {kind:?} must be positive"
@@ -1448,7 +1483,7 @@ async fn compile_one_statement(
     conn: &Connection,
     policy: AuthorizerPolicy,
     sql: &str,
-    last_denial: &Arc<Mutex<Option<SandboxDenial>>>,
+    last_denial: &Arc<Mutex<Option<ActionCode>>>,
     deadline: QueryDeadline,
 ) -> Result<Result<Vec<String>>> {
     deadline.check()?;
@@ -1459,7 +1494,8 @@ async fn compile_one_statement(
     clear_denial(last_denial);
     Ok(match conn.prepare_described(sql).await {
         Ok(prepared) if prepared.statements == 1 => Ok(prepared.columns),
-        Ok(_) => Err(rejected("multi-statement SQL is not allowed")),
+        Ok(prepared) if prepared.statements == 0 => Err(rejected(SandboxRejection::Empty)),
+        Ok(_) => Err(rejected(SandboxRejection::Multiple)),
         Err(err) => Err(err),
     })
 }
@@ -1478,13 +1514,13 @@ async fn try_names_pass(
     conn: &Connection,
     policy: AuthorizerPolicy,
     sql: &str,
-    last_denial: &Arc<Mutex<Option<SandboxDenial>>>,
+    last_denial: &Arc<Mutex<Option<ActionCode>>>,
     options: &SandboxQueryOptions,
     deadline: QueryDeadline,
     views: &[ViewShape],
 ) -> Result<Result<()>> {
     replace_views_with_stubs(conn, views).await?;
-    let setup = StatementLimits::of(options).set(conn).await?;
+    let setup = StatementLimits::of(options).tighten(conn).await?;
     let compiled = compile_one_statement(conn, policy, sql, last_denial, deadline).await;
     conn.clear_authorizer().await?;
     setup.set(conn).await?;
@@ -1518,7 +1554,7 @@ async fn check_names(
     conn: &Connection,
     policy: &impl Fn(Pass) -> AuthorizerPolicy,
     sql: &str,
-    last_denial: &Arc<Mutex<Option<SandboxDenial>>>,
+    last_denial: &Arc<Mutex<Option<ActionCode>>>,
     options: &SandboxQueryOptions,
     deadline: QueryDeadline,
 ) -> Result<()> {
@@ -1550,7 +1586,9 @@ async fn check_names(
     }
     // A refusal leaves the stubs and the read transaction: the caller closes
     // the connection on each error.
-    names_pass.map_err(|err| map_sandbox_error(err, last_denial, deadline))?;
+    names_pass.map_err(|err| {
+        map_sandbox_error(err, last_denial, deadline, SandboxStage::Prepare, Some(sql))
+    })?;
     restore_views(conn, &stubbed, &before).await
 }
 
@@ -1570,7 +1608,8 @@ async fn execute_on_sandbox_conn(
     let outcome = query_in_two_passes(&mut conn, surface, sql, params, options, deadline).await;
     // The deadline can also interrupt a trusted step. An interruption before
     // the deadline has another cause, and stays as it is.
-    let outcome = outcome.map_err(|err| map_interruption(err, deadline));
+    let outcome = outcome
+        .map_err(|err| redact_sqlite(map_interruption(err, deadline), SandboxStage::Setup, None));
     // The close waits for the worker, which can read ahead of the last row.
     conn.close().await.ok();
     outcome.and_then(|result| deadline.check().map(|()| result))
@@ -1634,7 +1673,7 @@ async fn query_in_two_passes(
 ) -> Result<SandboxQueryResult> {
     conn.set_deadline(deadline.at).await?;
     deadline.check()?;
-    let last_denial: Arc<Mutex<Option<SandboxDenial>>> = Arc::new(Mutex::new(None));
+    let last_denial: Arc<Mutex<Option<ActionCode>>> = Arc::new(Mutex::new(None));
 
     // The trusted steps change the `TEMP` schema with `query_only` off. From
     // their end `query_only` is on, also when one of them fails. The failure
@@ -1647,11 +1686,9 @@ async fn query_in_two_passes(
     restored?;
 
     if conn.is_autocommit().await? {
-        return Err(rejected(
-            "the read transaction of the sandbox query ended before the run",
-        ));
+        return Err(rejected(SandboxRejection::Surface));
     }
-    StatementLimits::of(options).set(conn).await?;
+    StatementLimits::of(options).tighten(conn).await?;
     let policy = AuthorizerPolicy::from_surface_for_query(
         surface,
         &cte_defs,
@@ -1661,17 +1698,17 @@ async fn query_in_two_passes(
     );
     let columns = compile_one_statement(conn, policy, sql, &last_denial, deadline)
         .await?
-        .map_err(|err| map_sandbox_error(err, &last_denial, deadline))?;
+        .map_err(|err| {
+            map_sandbox_error(err, &last_denial, deadline, SandboxStage::Prepare, None)
+        })?;
 
     clear_denial(&last_denial);
     let mut stream = conn.fetch_sandbox(sql, params);
     let mut capped = CappedRows::new(options);
 
-    while let Some(row) = stream
-        .try_next()
-        .await
-        .map_err(|err| map_sandbox_error(err, &last_denial, deadline))?
-    {
+    while let Some(row) = stream.try_next().await.map_err(|err| {
+        map_sandbox_error(err, &last_denial, deadline, SandboxStage::Execute, None)
+    })? {
         deadline.check()?;
         if capped.full() {
             break;
@@ -1685,7 +1722,11 @@ async fn query_in_two_passes(
     }
     deadline.check()?;
 
+    // Release the row channel before asking the worker to report final
+    // counters.
+    drop(stream);
     Ok(SandboxQueryResult {
+        stats: conn.statement_stats().await?,
         columns,
         rows: capped.rows,
         truncated: capped.truncated,
@@ -1702,7 +1743,7 @@ async fn check_statement(
     conn: &mut Connection,
     surface: &QuerySurface,
     sql: &str,
-    last_denial: &Arc<Mutex<Option<SandboxDenial>>>,
+    last_denial: &Arc<Mutex<Option<ActionCode>>>,
     options: &SandboxQueryOptions,
     deadline: QueryDeadline,
 ) -> Result<(SandboxSchemaNames, Vec<CteDef>)> {
@@ -1775,23 +1816,12 @@ fn reject_colliding_cte_names(
     temp_views: &[String],
 ) -> Result<()> {
     for def in cte_defs {
-        if contains_ascii_ci(allowed_views, &def.name) || contains_ascii_ci(temp_views, &def.name) {
-            return Err(rejected(format!(
-                "CTE `{}` collides with a sandbox view",
-                def.name
-            )));
-        }
-        if is_forbidden_catalog_table(&def.name) {
-            return Err(rejected(format!(
-                "CTE `{}` collides with a forbidden catalog table",
-                def.name
-            )));
-        }
-        if is_builtin_table_function(&def.name) {
-            return Err(rejected(format!(
-                "CTE `{}` collides with a built-in table function",
-                def.name
-            )));
+        if contains_ascii_ci(allowed_views, &def.name)
+            || contains_ascii_ci(temp_views, &def.name)
+            || is_forbidden_catalog_table(&def.name)
+            || is_builtin_table_function(&def.name)
+        {
+            return Err(rejected(SandboxRejection::CteCollision));
         }
     }
     Ok(())
@@ -1813,15 +1843,10 @@ async fn reject_colliding_main_objects(
             .await?;
     let mut main_tables = Vec::new();
     for (obj_type, obj_name) in main_objects {
-        if obj_type == "view" && contains_ascii_ci(allowed_views, &obj_name) {
-            return Err(rejected(format!(
-                "main schema contains view `{obj_name}` colliding with sandbox TEMP view"
-            )));
-        }
-        if is_builtin_table_function(&obj_name) {
-            return Err(rejected(format!(
-                "main schema contains {obj_type} `{obj_name}` colliding with built-in table function"
-            )));
+        if (obj_type == "view" && contains_ascii_ci(allowed_views, &obj_name))
+            || is_builtin_table_function(&obj_name)
+        {
+            return Err(rejected(SandboxRejection::Surface));
         }
         if obj_type == "table" {
             main_tables.push(obj_name);
@@ -1830,97 +1855,87 @@ async fn reject_colliding_main_objects(
     Ok(main_tables)
 }
 
-/// Convert an optional non-empty SQLite authorizer string into an owned
-/// [`String`].
-fn non_empty_str(value: Option<&str>) -> Option<String> {
-    value.filter(|s| !s.is_empty()).map(ToOwned::to_owned)
-}
-
-/// Build a [`SandboxDenial`] from one denied SQLite authorizer callback.
-fn build_sandbox_denial(
-    action: ActionCode,
-    arg1: Option<&str>,
-    arg2: Option<&str>,
-    db_name: Option<&str>,
-) -> SandboxDenial {
-    let (table_name, column_name, function_name) = match action {
-        ActionCode::Function => (None, None, non_empty_str(arg2)),
-        ActionCode::Read | ActionCode::Update => (non_empty_str(arg1), non_empty_str(arg2), None),
-        ActionCode::CreateIndex
-        | ActionCode::DropIndex
-        | ActionCode::CreateTempIndex
-        | ActionCode::DropTempIndex
-        | ActionCode::CreateTrigger
-        | ActionCode::DropTrigger
-        | ActionCode::CreateTempTrigger
-        | ActionCode::DropTempTrigger => (non_empty_str(arg2), None, None),
-        ActionCode::Insert
-        | ActionCode::Delete
-        | ActionCode::CreateTable
-        | ActionCode::DropTable
-        | ActionCode::CreateTempTable
-        | ActionCode::DropTempTable
-        | ActionCode::CreateView
-        | ActionCode::DropView
-        | ActionCode::CreateTempView
-        | ActionCode::DropTempView
-        | ActionCode::AlterTable
-        | ActionCode::Analyze
-        | ActionCode::Reindex
-        | ActionCode::CreateVtable
-        | ActionCode::DropVtable
-        | ActionCode::Copy => (non_empty_str(arg1), None, None),
-        ActionCode::Pragma
-        | ActionCode::Attach
-        | ActionCode::Detach
-        | ActionCode::Transaction
-        | ActionCode::Savepoint
-        | ActionCode::Select
-        | ActionCode::Recursive
-        | ActionCode::Unknown(_) => (None, None, None),
-    };
-    SandboxDenial {
-        action,
-        db_name: non_empty_str(db_name),
-        table_name,
-        column_name,
-        function_name,
-        message: String::new(),
-    }
-}
-
 /// Reset any previously captured authorizer denial before preparing SQL.
-fn clear_denial(slot: &Mutex<Option<SandboxDenial>>) {
+fn clear_denial(slot: &Mutex<Option<ActionCode>>) {
     *slot.lock().unwrap_or_else(PoisonError::into_inner) = None;
 }
 
-/// Take the captured authorizer denial, if any.
-fn take_denial(slot: &Mutex<Option<SandboxDenial>>) -> Option<SandboxDenial> {
-    slot.lock().unwrap_or_else(PoisonError::into_inner).take()
-}
-
-/// Map SQLite sandbox enforcement errors to typed [`SandboxError`] variants.
+/// Prefer a recorded denial. Function denials can return SQLITE_ERROR.
 fn map_sandbox_error(
     err: Error,
-    last_denial: &Mutex<Option<SandboxDenial>>,
+    last_denial: &Mutex<Option<ActionCode>>,
     deadline: QueryDeadline,
+    stage: SandboxStage,
+    caller: Option<&str>,
 ) -> Error {
-    if let Some(sqlite) = err.as_sqlite() {
-        if sqlite.primary == PrimaryErrCode::Auth || sqlite.message.contains("not authorized") {
-            if let Some(mut denial) = take_denial(last_denial) {
-                denial.message = sqlite.message.clone();
-                return Error::Sandbox(SandboxError::Denied(Box::new(denial)));
-            }
-            return rejected(sqlite.message.clone());
-        }
-        if sqlite.primary == PrimaryErrCode::TooBig
-            || sqlite.message.contains("too large")
-            || sqlite.message.contains("too many terms")
-        {
-            return Error::Sandbox(SandboxError::LimitExceeded(sqlite.message.clone()));
-        }
+    if let Some(sqlite) = err.as_sqlite()
+        && let Some(action) = last_denial
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    {
+        return SandboxError::Denied(Box::new(SandboxDenial {
+            action,
+            stage,
+            primary: Some(sqlite.primary),
+            extended: sqlite.extended,
+        }))
+        .into();
     }
-    map_interruption(err, deadline)
+    redact_sqlite(map_interruption(err, deadline), stage, caller)
+}
+
+/// Only the first pass prepares the unmodified caller text in isolation.
+/// Never forward SQL, object names or an offset from a trusted statement.
+fn redact_sqlite(err: Error, stage: SandboxStage, caller: Option<&str>) -> Error {
+    let Error::Sqlite(sqlite) = err else {
+        return err;
+    };
+    let kind = match sqlite.primary {
+        PrimaryErrCode::Auth | PrimaryErrCode::ReadOnly | PrimaryErrCode::Perm => {
+            SandboxFailureKind::Unauthorized
+        }
+        PrimaryErrCode::TooBig | PrimaryErrCode::NoMem | PrimaryErrCode::Full => {
+            SandboxFailureKind::Resource
+        }
+        PrimaryErrCode::Error if stage == SandboxStage::Prepare => prepare_failure(&sqlite.message),
+        _ => SandboxFailureKind::Other,
+    };
+    let offset = sqlite
+        .offset
+        .filter(|&pos| caller.is_some_and(|sql| pos < sql.len() && sql.is_char_boundary(pos)));
+    SandboxError::Sqlite(SandboxFailure {
+        stage,
+        kind,
+        primary: sqlite.primary,
+        extended: sqlite.extended,
+        offset,
+    })
+    .into()
+}
+
+/// SQLite uses SQLITE_ERROR for several unrelated prepare failures. These
+/// hints never authorize SQL or pass SQLite's message to a caller.
+fn prepare_failure(message: &str) -> SandboxFailureKind {
+    if message.starts_with("too many ")
+        || message.starts_with("Expression tree is too large")
+        || message.starts_with("parser stack overflow")
+    {
+        SandboxFailureKind::Resource
+    } else if message.starts_with("no such table: ") {
+        SandboxFailureKind::UnknownRelation
+    } else if message.starts_with("no such column: ") {
+        SandboxFailureKind::UnknownColumn
+    } else if message.starts_with("no such function: ") {
+        SandboxFailureKind::UnknownFunction
+    } else if message.ends_with(": syntax error")
+        || message == "incomplete input"
+        || message.starts_with("unrecognized token: ")
+    {
+        SandboxFailureKind::Syntax
+    } else {
+        SandboxFailureKind::Other
+    }
 }
 
 /// Return an interruption after the deadline as a timeout, and each other
@@ -1935,8 +1950,8 @@ fn map_interruption(err: Error, deadline: QueryDeadline) -> Error {
 }
 
 /// Return the error of a query that the sandbox rejects before SQLite runs it.
-fn rejected(message: impl Into<String>) -> Error {
-    Error::Sandbox(SandboxError::Rejected(message.into()))
+fn rejected(reason: SandboxRejection) -> Error {
+    Error::Sandbox(SandboxError::Rejected(reason))
 }
 
 /// Rows gathered under the row and byte caps of a query. The rows are a
@@ -2091,16 +2106,32 @@ mod tests {
 
     use super::{
         AuthorizerPolicy, CteDef, DEFAULT_SANDBOX_TIMEOUT, Pass, QueryDeadline, QuerySurface,
-        ReadOnlySandbox, SandboxQueryOptions, SandboxQueryResult, ViewShape, check_names,
-        check_stub_shapes, execute_on_sandbox_conn, format_timeout_seconds, inspect_statement,
-        introspect_allowed_tables, open_query_surface, query_in_two_passes,
+        ReadOnlySandbox, SandboxQueryOptions, SandboxQueryResult, StatementLimits, ViewShape,
+        check_names, check_stub_shapes, execute_on_sandbox_conn, format_timeout_seconds,
+        inspect_statement, introspect_allowed_tables, open_query_surface, query_in_two_passes,
         replace_views_with_stubs, restore_views, split_named_views, stubs_can_resolve,
         temp_view_texts, try_names_pass, validate_single_statement, view_shapes,
     };
     use crate::{
         ActionCode, AuthResult, Connection, Error, FunctionFlags, JournalMode, Musq,
-        SandboxBindings, SandboxError, SqliteError, Value, error::PrimaryErrCode, query,
+        SandboxBindings, SandboxError, SandboxRejection, SqliteError, SqliteLimit, Value,
+        error::PrimaryErrCode, query,
     };
+
+    #[tokio::test]
+    async fn statement_instruction_limit_can_only_lower_the_connection_cap() -> anyhow::Result<()> {
+        let conn = Connection::connect_with(&sandbox_musq()).await?;
+        conn.set_limit(SqliteLimit::VdbeOp, 800).await?;
+        for (requested, effective) in [(200, 200), (1000, 800)] {
+            let options = SandboxQueryOptions::new().limit_vdbe_ops(requested);
+            let setup = StatementLimits::of(&options).tighten(&conn).await?;
+            assert_eq!(conn.limit(SqliteLimit::VdbeOp).await?, effective);
+            setup.set(&conn).await?;
+            assert_eq!(conn.limit(SqliteLimit::VdbeOp).await?, 800);
+        }
+        conn.close().await?;
+        Ok(())
+    }
 
     #[test]
     fn a_timeout_formats_as_seconds_without_trailing_zeros() {
@@ -2823,7 +2854,7 @@ mod tests {
         let (names_pass, second_try) =
             names_pass_tries(&musq, &sql, &options, QueryDeadline::start(options.timeout)).await?;
         assert!(
-            matches!(&names_pass, Err(Error::Sqlite(error)) if error.primary == PrimaryErrCode::Interrupt),
+            matches!(&names_pass, Err(Error::Sandbox(SandboxError::Sqlite(error))) if error.primary == PrimaryErrCode::Interrupt),
             "{names_pass:?}"
         );
         assert!(!second_try);
@@ -3101,7 +3132,7 @@ mod tests {
             )
             .await;
             assert!(
-                matches!(&outcome, Err(Error::Sqlite(error)) if error.primary == PrimaryErrCode::Interrupt),
+                matches!(&outcome, Err(Error::Sandbox(SandboxError::Sqlite(error))) if error.primary == PrimaryErrCode::Interrupt),
                 "{in_hook}: {outcome:?}"
             );
         }
@@ -3134,9 +3165,7 @@ mod tests {
                 false,
             ),
             (
-                Error::Sandbox(SandboxError::Rejected(
-                    "multi-statement SQL is not allowed".to_owned(),
-                )),
+                Error::Sandbox(SandboxError::Rejected(SandboxRejection::Multiple)),
                 false,
             ),
         ] {
@@ -3166,8 +3195,9 @@ mod tests {
             .await;
             let refused = matches!(
                 &outcome,
-                Err(Error::Sandbox(SandboxError::Rejected(message)))
-                    if message.contains("multi-statement")
+                Err(Error::Sandbox(SandboxError::Rejected(
+                    SandboxRejection::Multiple | SandboxRejection::Empty
+                )))
             );
             assert_eq!(outcome.is_ok(), one, "`{sql}` gave {outcome:?}");
             assert_eq!(refused, !one, "`{sql}` gave {outcome:?}");

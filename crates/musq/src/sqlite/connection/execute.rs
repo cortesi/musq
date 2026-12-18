@@ -1,7 +1,7 @@
 use either::Either;
 
 use crate::{
-    QueryResult, Result, Row, SandboxBindings,
+    QueryResult, Result, Row, SandboxBindings, StatementStats,
     logger::QueryLogger,
     sqlite::{
         Arguments,
@@ -26,6 +26,10 @@ pub struct ExecuteIter<'a> {
     statement: &'a mut CompoundStatement,
     /// Query logger when statement or slow-statement logging is enabled.
     logger: Option<QueryLogger<'a>>,
+    /// Suppress SQLite compiler error logs for sandbox SQL.
+    quiet: bool,
+    /// Worker totals, including executions stopped by a receiver.
+    totals: &'a mut StatementStats,
     /// Bound arguments, if any.
     args: Bindings,
 
@@ -48,13 +52,15 @@ pub fn iter<'a>(
 
     let logger = conn
         .log_settings
-        .is_enabled()
-        .then(|| QueryLogger::new(query, conn.log_settings));
+        .filter(|settings| settings.is_enabled())
+        .map(|settings| QueryLogger::new(query, settings));
 
     Ok(ExecuteIter {
         handle: &mut conn.handle,
         statement,
         logger,
+        quiet: conn.log_settings.is_none(),
+        totals: &mut conn.stats,
         args,
         args_used: 0,
         goto_next: true,
@@ -75,7 +81,7 @@ impl Iterator for ExecuteIter<'_> {
 
     fn next(&mut self) -> Option<Self::Item> {
         let mut statement = if self.goto_next {
-            let statement = match self.statement.prepare_next(self.handle) {
+            let statement = match self.statement.prepare_next(self.handle, self.quiet) {
                 Ok(Some(statement)) => statement,
                 Ok(None) => return None,
                 Err(e) => return Some(Err(e)),
@@ -120,7 +126,10 @@ impl Iterator for ExecuteIter<'_> {
                     logger.inc_rows_affected(changes);
                 }
 
+                let stats = statement.handle.take_stats();
+                *self.totals += stats;
                 let done = QueryResult {
+                    stats,
                     changes,
                     last_insert_rowid,
                 };
@@ -136,6 +145,11 @@ impl Iterator for ExecuteIter<'_> {
 
 impl Drop for ExecuteIter<'_> {
     fn drop(&mut self) {
+        if !self.goto_next
+            && let Some(active) = self.statement.current()
+        {
+            *self.totals += active.handle.take_stats();
+        }
         self.statement.reset().ok();
     }
 }

@@ -95,7 +95,7 @@ pub use crate::{
     encode::Null,
     error::{
         BindingError, DecodeError, EncodeError, Error, ModuleError, Result, SandboxDenial,
-        SandboxError,
+        SandboxError, SandboxFailure, SandboxFailureKind, SandboxRejection, SandboxStage,
     },
     executor::Execute,
     expr::Expr,
@@ -108,7 +108,7 @@ pub use crate::{
         query_with, quote_identifier,
     },
     query_builder::QueryBuilder,
-    query_result::QueryResult,
+    query_result::{QueryResult, StatementStats},
     row::Row,
     sql_tokens::{SqlToken, SqlTokenKind, sql_tokens},
     sqlite::{

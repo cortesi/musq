@@ -22,7 +22,7 @@ use std::{
     hash::Hash,
     marker::Unpin,
     num::TryFromIntError,
-    ops::{AsyncFnOnce, Deref, DerefMut},
+    ops::{AddAssign, AsyncFnOnce, Deref, DerefMut},
     path::{Path, PathBuf},
     str::Utf8Error,
     sync::{Arc, PoisonError},
@@ -1058,6 +1058,12 @@ impl Connection {
     /// Set a per-connection SQLite runtime limit via `sqlite3_limit` and return
     /// its previous value.
     pub async fn set_limit(&self, kind: SqliteLimit, new_limit: u32) -> crate::Result<u32>;
+
+    /// Return cumulative work for prepared statements executed by this worker.
+    ///
+    /// Includes setup, failed steps and streams dropped before completion.
+    /// Drop or drain the active stream before awaiting this worker command.
+    pub async fn statement_stats(&self) -> crate::Result<StatementStats>;
 
     /// Execute the function inside a transaction.
     ///
@@ -2630,7 +2636,11 @@ impl QueryBuilder {
 
 /// Summary information returned after executing a query.
 #[derive(Debug, Default)]
-pub struct QueryResult {/* private fields */}
+pub struct QueryResult {
+    /// Work across all statements in this query.
+    pub stats: StatementStats,
+    /* private fields */
+}
 
 impl QueryResult {
     /// Return the last inserted row ID, if available.
@@ -2875,6 +2885,10 @@ impl QuerySurfaceBuilder {
 /// `TEMP` views, pre-authorizer `prepare_hooks`, and a strict SQLite
 /// authorizer blocking `_musq_modules`, `sqlite_*` catalog tables, unexposed
 /// base tables, writes, PRAGMAs, and `ATTACH`.
+///
+/// Musq suppresses statement logs and SQLite compiler error logs. Hosts must
+/// leave the process-wide SQLite log callback disabled. Runtime errors and
+/// automatic index warnings can contain SQL text or private object names.
 #[derive(Clone, Debug)]
 pub struct ReadOnlySandbox {/* private fields */}
 
@@ -3052,23 +3066,17 @@ pub struct SandboxColumnInfo {
     pub description: Option<String>,
 }
 
-/// Structured denial metadata recorded by [`crate::ReadOnlySandbox`] when the
-/// SQLite authorizer refuses an operation during statement preparation.
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// A denied action. SQLite's object names and message stay private.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SandboxDenial {
-    /// SQLite authorizer action code that was denied.
+    /// SQLite authorizer action.
     pub action: ActionCode,
-    /// Database name reported by SQLite (such as `"main"` or `"temp"`), if any.
-    pub db_name: Option<String>,
-    /// Denied table or view name reported by SQLite, if any.
-    pub table_name: Option<String>,
-    /// Denied column name reported by SQLite when non-empty, if any.
-    pub column_name: Option<String>,
-    /// Denied SQL function name reported by SQLite on [`ActionCode::Function`],
-    /// if any.
-    pub function_name: Option<String>,
-    /// SQLite error message reported when preparation aborted.
-    pub message: String,
+    /// Stage that attempted the operation.
+    pub stage: SandboxStage,
+    /// SQLite result code, if SQLite made the decision.
+    pub primary: Option<PrimaryErrCode>,
+    /// Extended result code, if any.
+    pub extended: Option<ExtendedErrCode>,
 }
 
 impl SandboxDenial {
@@ -3087,9 +3095,12 @@ pub enum SandboxError {
     /// single-statement validation, CTE collision checks, or view allowlist
     /// lookup).
     #[error("sandbox query rejected: {0}")]
-    Rejected(String),
-    /// Query was denied by the SQLite authorizer during statement preparation.
-    #[error("sandbox query denied: {}", .0.message)]
+    Rejected(SandboxRejection),
+    /// A SQLite failure without the SQL or internal database details.
+    #[error(transparent)]
+    Sqlite(SandboxFailure),
+    /// The SQLite authorizer refused an operation.
+    #[error("sandbox query denied: {:?} during {:?}", .0.action, .0.stage)]
     Denied(Box<SandboxDenial>),
     /// The host cancelled the operation.
     #[error("sandbox operation cancelled")]
@@ -3109,6 +3120,50 @@ pub enum SandboxError {
     /// Query parameter could not be bound.
     #[error("invalid sandbox query parameter: {0}")]
     InvalidParameter(String),
+}
+
+/// Safe SQLite diagnostics for a sandbox operation.
+#[derive(Clone, Copy, Debug, Display, Eq, PartialEq, std::error::Error)]
+#[error("{kind} during {stage:?} ({primary})")]
+pub struct SandboxFailure {
+    /// Stage in which SQLite reported this error.
+    pub stage: SandboxStage,
+    /// Failure category.
+    pub kind: SandboxFailureKind,
+    /// SQLite primary result code.
+    pub primary: PrimaryErrCode,
+    /// Extended result code, if any.
+    pub extended: Option<ExtendedErrCode>,
+    /// Zero-based byte offset into caller SQL when the origin is known.
+    pub offset: Option<usize>,
+}
+
+/// The cause of a SQLite failure, without SQL or private object names.
+#[derive(Clone, Copy, Debug, Display, Eq, PartialEq, std::error::Error)]
+#[non_exhaustive]
+pub enum SandboxFailureKind {
+    /// SQLite could not parse the statement.
+    #[error("invalid SQL syntax")]
+    Syntax,
+    /// SQLite could not resolve a column name.
+    #[error("unknown column")]
+    UnknownColumn,
+    /// SQLite could not resolve a function name.
+    #[error("unknown function")]
+    UnknownFunction,
+    /// A relation does not exist or is unavailable.
+    #[error("unavailable relation")]
+    UnknownRelation,
+    /// SQLite denied access without a recorded authorizer action.
+    #[error("access denied")]
+    Unauthorized,
+    /// SQLite reported a resource failure. A prepare-time SQLITE_NOMEM
+    /// can indicate either memory exhaustion or a program that is too large.
+    #[error("resource exhausted or program too large")]
+    Resource,
+    /// The code does not establish a more specific cause.
+    #[error("SQLite failure")]
+    Other,
 }
 
 /// SQLite limits for every connection of a [`crate::ReadOnlySandbox`].
@@ -3197,6 +3252,9 @@ pub struct SandboxQueryOptions {
     pub limit_expr_depth: u32,
     /// `SQLITE_LIMIT_COMPOUND_SELECT` cap.
     pub limit_compound_select: u32,
+    /// Optional lower cap on compiled instructions for each caller statement.
+    /// Setup retains the connection limit in [`SandboxLimits::vdbe_ops`].
+    pub limit_vdbe_ops: Option<u32>,
     /// SQLite `PRAGMA cache_size` value (negative = KiB; default `-8192`).
     pub cache_size_kib: i32,
     /// Open connections with SQLite `immutable=1` in [`fleet_query`].
@@ -3236,6 +3294,10 @@ impl SandboxQueryOptions {
     #[must_use]
     pub const fn limit_sql_length(self, limit_sql_length: u32) -> Self;
 
+    /// Lower `SQLITE_LIMIT_VDBE_OP` for both passes of the caller statement.
+    #[must_use]
+    pub const fn limit_vdbe_ops(self, limit: u32) -> Self;
+
     /// Set the maximum output byte cap.
     #[must_use]
     pub const fn max_bytes(self, max_bytes: usize) -> Self;
@@ -3260,6 +3322,10 @@ impl SandboxQueryOptions {
 /// Tabular result returned by [`ReadOnlySandbox::query`] and [`fleet_query`].
 #[derive(Clone, Debug)]
 pub struct SandboxQueryResult {
+    /// Host diagnostics for setup and all queried files. Never return these
+    /// counters to the SQL author. They can reveal private row counts and
+    /// schema details.
+    pub stats: StatementStats,
     /// Column names in result order.
     pub columns: Vec<String>,
     /// Rows of SQLite values in column order.
@@ -3272,6 +3338,50 @@ impl SandboxQueryResult {
     /// Convert every row into JSON values (blobs rendered as lowercase hex).
     #[must_use]
     pub fn rows_as_json(&self) -> Vec<Vec<serde_json::Value>>;
+}
+
+/// Reason for refusing a query before execution.
+#[derive(Clone, Copy, Debug, Display, Eq, PartialEq, std::error::Error)]
+#[non_exhaustive]
+pub enum SandboxRejection {
+    /// Only whitespace, comments or an empty statement.
+    #[error("empty SQL statement")]
+    Empty,
+    /// The caller supplied more than one statement.
+    #[error("multiple SQL statements")]
+    Multiple,
+    /// A CTE can mask a protected object.
+    #[error("a CTE name collides with a protected relation")]
+    CteCollision,
+    /// The requested relation is absent or unavailable.
+    #[error("unavailable relation")]
+    UnknownRelation,
+    /// The declared query surface could not be installed or verified.
+    #[error("invalid query surface")]
+    Surface,
+    /// The scanner found an invalid token.
+    #[error("invalid SQL token at byte {offset}")]
+    InvalidSyntax {
+        /// Zero-based byte offset in the submitted SQL.
+        offset: usize,
+    },
+    /// A fleet query needs at least one database.
+    #[error("a fleet query requires at least one file")]
+    EmptyFleet,
+}
+
+/// Stage that reported the failure. Only caller SQL has a public offset.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum SandboxStage {
+    /// Open and configure the connection.
+    Open,
+    /// Install or inspect a trusted surface.
+    Setup,
+    /// Prepare the caller's statement under the authorizer.
+    Prepare,
+    /// Run the authorized statement.
+    Execute,
 }
 
 /// Summary metadata for one allowlisted view exposed by a [`ReadOnlySandbox`].
@@ -3344,6 +3454,16 @@ impl SandboxWork {
 
     /// Reserve scratch memory before allocating. Drop the guard to release it.
     pub fn reserve(&self, bytes: u64) -> crate::Result<WorkReservation>;
+
+    /// Reserve space for a host-owned cache entry without copying its data.
+    /// Include keys, values, indexes and overhead in `bytes`. Keep the guard
+    /// with the entry. A full cache returns `None`, so the callback can
+    /// continue without retaining the result. Cancellation and prior work
+    /// refusals still return errors.
+    ///
+    /// This shares the allowance of [`Self::cache`]. Use one method per entry.
+    /// To retain a scratch buffer, replace its scratch guard with this guard.
+    pub fn try_reserve_cache(&self, bytes: u64) -> crate::Result<Option<WorkReservation>>;
 }
 
 /// Current work counters. SQLite progress includes preparation work and
@@ -3358,6 +3478,8 @@ pub struct SandboxWorkCounters {
     pub output_bytes: u64,
     /// Scratch bytes currently reserved.
     pub memory_bytes: u64,
+    /// Temporary storage currently reserved, in whole blocks.
+    pub temp_bytes: u64,
     /// Cache bytes currently reserved.
     pub cache_bytes: u64,
 }
@@ -3377,7 +3499,10 @@ pub struct SandboxWorkLimits {
     pub memory_bytes: u64,
     /// Live cache key and value bytes, plus entry charges. Default is 4 MiB.
     pub cache_bytes: u64,
-    /// Private SQLite temporary storage. Default is 64 MiB.
+    /// Backing storage for temporary tables, journals, transient indexes
+    /// and sorts. Each file consumes a whole 4 KiB block for a partial page.
+    /// This excludes SQLite's own page caches, statement buffers and
+    /// in-memory sort runs. Default is 64 MiB.
     pub temp_bytes: u64,
 }
 
@@ -3616,6 +3741,26 @@ pub struct SqliteRuntimeInfo {
     /// Compile options reported by the active SQLite runtime.
     pub compile_options: Vec<String>,
 }
+
+/// Work from SQLite statement counters. These diagnostics contain no SQL or
+/// bound values. They are estimates, not a replacement for a work budget.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct StatementStats {
+    /// Virtual machine instructions executed.
+    pub vm_steps: u64,
+    /// Forward steps during full table scans.
+    pub fullscan_steps: u64,
+    /// Sort operations.
+    pub sorts: u64,
+    /// Rows inserted into automatic indexes.
+    pub autoindex_rows: u64,
+    /// Automatic recompilations of prepared statements.
+    pub reprepares: u64,
+    /// Largest estimated statement memory at the end of an execution, in bytes.
+    pub memory_bytes: u64,
+}
+
+impl AddAssign for StatementStats {}
 
 /// Space used by the main database. File lengths are independent samples
 /// and can change while the logical snapshot stays fixed.
@@ -4352,7 +4497,7 @@ pub mod error {
 
     pub use crate::{
         BindingError, DecodeError, EncodeError, Error, ModuleError, Result, SandboxDenial,
-        SandboxError,
+        SandboxError, SandboxFailure, SandboxFailureKind, SandboxRejection, SandboxStage,
     };
 
     /// Extended Sqlite error codes.

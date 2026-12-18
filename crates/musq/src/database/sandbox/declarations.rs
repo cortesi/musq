@@ -7,8 +7,8 @@ use std::{
 };
 
 use super::{
-    ActionCode, AuthResult, Connection, QuerySurface, Result, SqlTokenKind, Value, ViewShape,
-    allowed_function_names, contains_ascii_ci, is_builtin_table_function,
+    ActionCode, AuthResult, Connection, QuerySurface, Result, SandboxRejection, SqlTokenKind,
+    Value, ViewShape, allowed_function_names, contains_ascii_ci, is_builtin_table_function,
     is_forbidden_catalog_table, query, rejected, replace_views_with_stubs, restore_views,
     sql_tokens, temp_view_texts, view_shapes,
 };
@@ -51,7 +51,7 @@ impl Bound {
     /// A scope cannot resolve to SQL NULL.
     fn new(scope: &Value) -> Result<Self> {
         Ok(match scope {
-            Value::Null { .. } => return Err(rejected("missing scope value")),
+            Value::Null { .. } => return Err(rejected(SandboxRejection::Surface)),
             Value::Integer { value, .. } => Self::Integer(*value),
             Value::Double { value, .. } => Self::Real(value.to_bits()),
             Value::Text { value, .. } => Self::Text(value.as_str().to_owned()),
@@ -186,19 +186,19 @@ async fn install(
     for (index, d) in declarations.iter().enumerate() {
         for name in d.exports.iter().chain(&d.provides) {
             if map.get(&name.to_ascii_lowercase()) != Some(&index) {
-                return Err(rejected(format!("missing declared relation {name:?}")));
+                return Err(rejected(SandboxRejection::Surface));
             }
         }
         for name in &d.uses {
             let Some(&owner) = map.get(&name.to_ascii_lowercase()) else {
-                return Err(rejected(format!("missing dependency {name:?}")));
+                return Err(rejected(SandboxRejection::Surface));
             };
             let target = declarations[owner];
             if owner == index
                 || !(contains_ascii_ci(&target.exports, name)
                     || contains_ascii_ci(&target.provides, name))
             {
-                return Err(rejected(format!("invalid dependency {name:?}")));
+                return Err(rejected(SandboxRejection::Surface));
             }
         }
     }
@@ -220,13 +220,13 @@ struct Reads {
 async fn record(conn: &Connection, view: &ViewShape) -> Result<Reads> {
     let mut body = None;
     for token in sql_tokens(&view.sql) {
-        let token = token?;
+        let token = token.map_err(|_| rejected(SandboxRejection::Surface))?;
         if token.kind == SqlTokenKind::Word && token.text.eq_ignore_ascii_case("as") {
             body = Some(&view.sql[token.start + token.text.len()..]);
             break;
         }
     }
-    let sql = body.ok_or_else(|| rejected("missing view body"))?;
+    let sql = body.ok_or_else(|| rejected(SandboxRejection::Surface))?;
     let reads = Arc::new(Mutex::new(Reads::default()));
     let recorded = Arc::clone(&reads);
     let owner = view.name.to_ascii_lowercase();
@@ -263,7 +263,7 @@ async fn record(conn: &Connection, view: &ViewShape) -> Result<Reads> {
     let result = conn.prepare_described(sql).await;
     conn.clear_authorizer().await?;
     if result?.statements != 1 {
-        return Err(rejected("invalid view body"));
+        return Err(rejected(SandboxRejection::Surface));
     }
     let mut data = reads.lock().unwrap_or_else(PoisonError::into_inner);
     Ok(mem::take(&mut *data))
@@ -275,9 +275,7 @@ fn check_owners(catalog: &SchemaCatalog, declarations: &[&Declaration]) -> Resul
     for d in declarations {
         let Some(owner) = &d.owner else {
             if declarations.iter().any(|d| d.owner.is_some()) {
-                return Err(rejected(
-                    "module selections require an owner for every declaration",
-                ));
+                return Err(rejected(SandboxRejection::Surface));
             }
             continue;
         };
@@ -286,7 +284,7 @@ fn check_owners(catalog: &SchemaCatalog, declarations: &[&Declaration]) -> Resul
                 record.table_prefix == owner.prefix && record.schema_version == owner.version
             })
         {
-            return Err(rejected(format!("invalid module selection {:?}", owner.id)));
+            return Err(rejected(SandboxRejection::Surface));
         }
     }
     Ok(())
@@ -310,7 +308,7 @@ impl Graph<'_> {
     /// Validate each edge independently, including edges outside the roots.
     fn check(&self, name: &str, reads: &Reads) -> Result<()> {
         let Some(index) = self.views.get(name) else {
-            return Err(rejected("undeclared TEMP view"));
+            return Err(rejected(SandboxRejection::Surface));
         };
         let d = self.modules[*index];
         for (db, table, _) in &reads.tables {
@@ -322,22 +320,20 @@ impl Graph<'_> {
                     if !catalog.tables.iter().any(|(name, info)| {
                         name.eq_ignore_ascii_case(table) && info.kind == Kind::Table
                     }) {
-                        return Err(rejected(format!("invalid physical relation in {name:?}")));
+                        return Err(rejected(SandboxRejection::Surface));
                     }
                     if let Some(owner) = &d.owner
                         && catalog.owner(table) != Some(owner.id.as_str())
                     {
-                        return Err(rejected(format!("cross-module base read in {name:?}")));
+                        return Err(rejected(SandboxRejection::Surface));
                     }
                 }
             } else if let Some(target) = self.views.get(table) {
                 if target != index && !contains_ascii_ci(&d.uses, table) {
-                    return Err(rejected(format!(
-                        "undeclared external dependency in {name:?}"
-                    )));
+                    return Err(rejected(SandboxRejection::Surface));
                 }
             } else if !db.is_empty() {
-                return Err(rejected(format!("undeclared relation in {name:?}")));
+                return Err(rejected(SandboxRejection::Surface));
             }
         }
         for (function, _) in &reads.functions {
@@ -347,7 +343,7 @@ impl Graph<'_> {
                     .iter()
                     .any(|f| f.name.eq_ignore_ascii_case(function))
             {
-                return Err(rejected(format!("undeclared function in {name:?}")));
+                return Err(rejected(SandboxRejection::Surface));
             }
         }
         Ok(())
@@ -369,7 +365,7 @@ impl Graph<'_> {
             let reads = self
                 .reads
                 .get(&name)
-                .ok_or_else(|| rejected("missing selected relation"))?;
+                .ok_or_else(|| rejected(SandboxRejection::Surface))?;
             let d = self.modules[self.views[&name]];
             if let Some(owner) = &d.owner {
                 selection
@@ -435,7 +431,7 @@ pub(super) async fn functions(
         for f in &d.functions {
             let key = f.name.to_ascii_lowercase();
             if seen.insert(key, 1).is_some() {
-                return Err(rejected("conflicting function registration"));
+                return Err(rejected(SandboxRejection::Surface));
             }
             let work = conn.sandbox_work()?;
             work.check()?;
@@ -444,7 +440,7 @@ pub(super) async fn functions(
         }
     }
     if registry(conn).await? != seen {
-        return Err(rejected("ambiguous function registration"));
+        return Err(rejected(SandboxRejection::Surface));
     }
     Ok(())
 }
@@ -478,9 +474,7 @@ pub(super) async fn validate(conn: &Connection, surface: &QuerySurface) -> Resul
             || !surface.prepare_hooks.is_empty()
             || !surface.allowed_functions.is_empty()
         {
-            return Err(rejected(
-                "cannot mix declared relations with standalone scripts or hooks",
-            ));
+            return Err(rejected(SandboxRejection::Surface));
         }
         let modules = active(surface);
         if surface
@@ -488,12 +482,12 @@ pub(super) async fn validate(conn: &Connection, surface: &QuerySurface) -> Resul
             .iter()
             .any(|root| !modules.iter().any(|d| contains_ascii_ci(&d.exports, root)))
         {
-            return Err(rejected("undeclared public relation"));
+            return Err(rejected(SandboxRejection::Surface));
         }
         let catalog = surface
             .catalog
             .as_deref()
-            .ok_or_else(|| rejected("missing pinned catalog"))?;
+            .ok_or_else(|| rejected(SandboxRejection::Surface))?;
         check_owners(catalog, &modules)?;
         let views = install(conn, &modules).await?;
         (modules, Some(catalog), views)
@@ -507,11 +501,8 @@ pub(super) async fn validate(conn: &Connection, surface: &QuerySurface) -> Resul
     };
     let before = temp_view_texts(conn).await?;
     let shapes = view_shapes(conn, before.clone()).await?;
-    if let Some(view) = shapes.iter().find(|v| v.columns.is_none()) {
-        return Err(rejected(format!(
-            "cyclic or unresolved relation {:?}",
-            view.name
-        )));
+    if shapes.iter().any(|v| v.columns.is_none()) {
+        return Err(rejected(SandboxRejection::Surface));
     }
     replace_views_with_stubs(conn, &shapes).await?;
     for view in &shapes {

@@ -5,13 +5,26 @@ use std::{
     result::Result as StdResult,
 };
 
-use libsqlite3_sys::{SQLITE_ROW, SQLITE_STMTSTATUS_REPREPARE, sqlite3, sqlite3_stmt};
+use libsqlite3_sys::{
+    SQLITE_ROW, SQLITE_STMTSTATUS_AUTOINDEX, SQLITE_STMTSTATUS_FULLSCAN_STEP,
+    SQLITE_STMTSTATUS_MEMUSED, SQLITE_STMTSTATUS_REPREPARE, SQLITE_STMTSTATUS_SORT,
+    SQLITE_STMTSTATUS_VM_STEP, sqlite3, sqlite3_stmt,
+};
 
-use crate::sqlite::{error::SqliteError, ffi, type_info::SqliteDataType};
+use crate::{
+    StatementStats,
+    sqlite::{error::SqliteError, ffi, type_info::SqliteDataType},
+};
 
 /// Wrapper around a raw SQLite statement handle.
 #[derive(Debug)]
-pub struct StatementHandle(NonNull<sqlite3_stmt>);
+pub struct StatementHandle {
+    /// Unique live handle.
+    ptr: NonNull<sqlite3_stmt>,
+    /// Read counters without resetting the reprepare count used for column
+    /// metadata.
+    previous: [u32; 5],
+}
 
 // access to SQLite3 statement handles are safe to send and share between
 // threads as long as the `sqlite3_step` call is serialized.
@@ -21,7 +34,10 @@ unsafe impl Send for StatementHandle {}
 impl StatementHandle {
     /// Create a new statement handle wrapper.
     pub(super) fn new(ptr: NonNull<sqlite3_stmt>) -> Self {
-        Self(ptr)
+        Self {
+            ptr,
+            previous: [0; 5],
+        }
     }
 
     /// Return the underlying SQLite database handle for this statement.
@@ -29,7 +45,7 @@ impl StatementHandle {
         // O(c) access to the connection handle for this statement handle
         // https://sqlite.org/c3ref/db_handle.html
         // SAFETY: this handle owns a live prepared statement.
-        unsafe { ffi::db_handle(self.0.as_ptr()) }
+        unsafe { ffi::db_handle(self.ptr.as_ptr()) }
     }
 
     /// Return the last SQLite error for this statement.
@@ -42,7 +58,7 @@ impl StatementHandle {
     pub(crate) fn column_count(&self) -> usize {
         // https://sqlite.org/c3ref/column_count.html
         // SAFETY: this handle owns a live prepared statement.
-        unsafe { ffi::column_count(self.0.as_ptr()) as usize }
+        unsafe { ffi::column_count(self.ptr.as_ptr()) as usize }
     }
 
     /// Return how many times SQLite has prepared this statement again, as it
@@ -50,7 +66,37 @@ impl StatementHandle {
     pub(crate) fn reprepare_count(&self) -> i32 {
         // https://sqlite.org/c3ref/stmt_status.html
         // SAFETY: this handle owns a live prepared statement.
-        unsafe { ffi::stmt_status(self.0.as_ptr(), SQLITE_STMTSTATUS_REPREPARE) }
+        unsafe { ffi::stmt_status(self.ptr.as_ptr(), SQLITE_STMTSTATUS_REPREPARE) }
+    }
+
+    /// Read counter deltas once before resetting or abandoning an execution.
+    pub(crate) fn take_stats(&mut self) -> StatementStats {
+        let status = |op| {
+            // SAFETY: this handle owns a live prepared statement.
+            unsafe { ffi::stmt_status(self.ptr.as_ptr(), op) as u32 }
+        };
+        let mut delta = [
+            SQLITE_STMTSTATUS_VM_STEP,
+            SQLITE_STMTSTATUS_FULLSCAN_STEP,
+            SQLITE_STMTSTATUS_SORT,
+            SQLITE_STMTSTATUS_AUTOINDEX,
+            SQLITE_STMTSTATUS_REPREPARE,
+        ]
+        .map(status);
+        for (now, previous) in delta.iter_mut().zip(&mut self.previous) {
+            let value = *now;
+            *now = value.wrapping_sub(*previous);
+            *previous = value;
+        }
+        let [vm_steps, fullscan_steps, sorts, autoindex_rows, reprepares] = delta.map(u64::from);
+        StatementStats {
+            vm_steps,
+            fullscan_steps,
+            sorts,
+            autoindex_rows,
+            reprepares,
+            memory_bytes: u64::from(status(SQLITE_STMTSTATUS_MEMUSED)),
+        }
     }
 
     /// Return the number of changes from the last statement.
@@ -65,14 +111,14 @@ impl StatementHandle {
     /// Returns `true` if this statement is read-only.
     pub(crate) fn is_readonly(&self) -> bool {
         // SAFETY: this handle owns a live prepared statement.
-        unsafe { ffi::stmt_readonly(self.0.as_ptr()) }
+        unsafe { ffi::stmt_readonly(self.ptr.as_ptr()) }
     }
 
     /// Return the name of a result column.
     pub(crate) fn column_name(&self, index: usize) -> StdResult<String, SqliteError> {
         // https://sqlite.org/c3ref/column_name.html
         // SAFETY: this handle owns a live prepared statement.
-        let name = unsafe { ffi::column_name(self.0.as_ptr(), index as i32) };
+        let name = unsafe { ffi::column_name(self.ptr.as_ptr(), index as i32) };
         if name.is_null() {
             return Err(self.last_error());
         }
@@ -84,7 +130,7 @@ impl StatementHandle {
     /// Return the declared type for a result column, if available.
     pub(crate) fn column_decltype(&self, index: usize) -> Option<SqliteDataType> {
         // SAFETY: this handle owns a live prepared statement.
-        let decl = unsafe { ffi::column_decltype(self.0.as_ptr(), index as i32) };
+        let decl = unsafe { ffi::column_decltype(self.ptr.as_ptr(), index as i32) };
         if decl.is_null() {
             // If the Nth column of the result set is an expression or subquery,
             // then a NULL pointer is returned.
@@ -101,7 +147,7 @@ impl StatementHandle {
     pub(crate) fn bind_parameter_count(&self) -> usize {
         // https://www.sqlite.org/c3ref/bind_parameter_count.html
         // SAFETY: this handle owns a live prepared statement.
-        unsafe { ffi::bind_parameter_count(self.0.as_ptr()) as usize }
+        unsafe { ffi::bind_parameter_count(self.ptr.as_ptr()) as usize }
     }
 
     // Name Of A Host Parameter
@@ -111,7 +157,7 @@ impl StatementHandle {
     pub(crate) fn bind_parameter_name(&self, index: usize) -> Option<String> {
         // https://www.sqlite.org/c3ref/bind_parameter_name.html
         // SAFETY: this handle owns a live prepared statement.
-        let name = unsafe { ffi::bind_parameter_name(self.0.as_ptr(), index as i32) };
+        let name = unsafe { ffi::bind_parameter_name(self.ptr.as_ptr(), index as i32) };
         if name.is_null() {
             return None;
         }
@@ -128,7 +174,7 @@ impl StatementHandle {
         // SAFETY: this handle owns a live prepared statement.
         unsafe {
             ffi::bind_blob64(
-                self.0.as_ptr(),
+                self.ptr.as_ptr(),
                 index as i32,
                 v.as_ptr() as *const c_void,
                 v.len() as u64,
@@ -141,7 +187,7 @@ impl StatementHandle {
         // SAFETY: this handle owns a live prepared statement.
         unsafe {
             ffi::bind_text64(
-                self.0.as_ptr(),
+                self.ptr.as_ptr(),
                 index as i32,
                 v.as_ptr() as *const c_char,
                 v.len() as u64,
@@ -152,19 +198,19 @@ impl StatementHandle {
     /// Bind a 64-bit integer parameter.
     pub(crate) fn bind_int64(&self, index: usize, v: i64) -> StdResult<(), SqliteError> {
         // SAFETY: this handle owns a live prepared statement.
-        unsafe { ffi::bind_int64(self.0.as_ptr(), index as i32, v) }
+        unsafe { ffi::bind_int64(self.ptr.as_ptr(), index as i32, v) }
     }
 
     /// Bind a floating-point parameter.
     pub(crate) fn bind_double(&self, index: usize, v: f64) -> StdResult<(), SqliteError> {
         // SAFETY: this handle owns a live prepared statement.
-        unsafe { ffi::bind_double(self.0.as_ptr(), index as i32, v) }
+        unsafe { ffi::bind_double(self.ptr.as_ptr(), index as i32, v) }
     }
 
     /// Bind a NULL parameter.
     pub(crate) fn bind_null(&self, index: usize) -> StdResult<(), SqliteError> {
         // SAFETY: this handle owns a live prepared statement.
-        unsafe { ffi::bind_null(self.0.as_ptr(), index as i32) }
+        unsafe { ffi::bind_null(self.ptr.as_ptr(), index as i32) }
     }
 
     // result values from the query
@@ -173,49 +219,49 @@ impl StatementHandle {
     /// Return the SQLite type code for a result column.
     pub(crate) fn column_type(&self, index: usize) -> i32 {
         // SAFETY: this handle owns a live prepared statement.
-        unsafe { ffi::column_type(self.0.as_ptr(), index as i32) }
+        unsafe { ffi::column_type(self.ptr.as_ptr(), index as i32) }
     }
 
     /// Return an integer value from a result column.
     pub(crate) fn column_int64(&self, index: usize) -> i64 {
         // SAFETY: this handle owns a live prepared statement.
-        unsafe { ffi::column_int64(self.0.as_ptr(), index as i32) }
+        unsafe { ffi::column_int64(self.ptr.as_ptr(), index as i32) }
     }
 
     /// Return a floating-point value from a result column.
     pub(crate) fn column_double(&self, index: usize) -> f64 {
         // SAFETY: this handle owns a live prepared statement.
-        unsafe { ffi::column_double(self.0.as_ptr(), index as i32) }
+        unsafe { ffi::column_double(self.ptr.as_ptr(), index as i32) }
     }
 
     /// Return a text pointer from a result column.
     pub(crate) fn column_text(&self, index: usize) -> *const u8 {
         // SAFETY: this handle owns a live prepared statement.
-        unsafe { ffi::column_text(self.0.as_ptr(), index as i32) }
+        unsafe { ffi::column_text(self.ptr.as_ptr(), index as i32) }
     }
 
     /// Return a blob pointer from a result column.
     pub(crate) fn column_blob(&self, index: usize) -> *const c_void {
         // SAFETY: this handle owns a live prepared statement.
-        unsafe { ffi::column_blob(self.0.as_ptr(), index as i32) }
+        unsafe { ffi::column_blob(self.ptr.as_ptr(), index as i32) }
     }
 
     /// Return the number of bytes in a result column.
     pub(crate) fn column_bytes(&self, index: usize) -> i32 {
         // SAFETY: this handle owns a live prepared statement.
-        unsafe { ffi::column_bytes(self.0.as_ptr(), index as i32) }
+        unsafe { ffi::column_bytes(self.ptr.as_ptr(), index as i32) }
     }
 
     /// Clear all bound parameters.
     pub(crate) fn clear_bindings(&self) {
         // SAFETY: this handle owns a live prepared statement.
-        unsafe { ffi::clear_bindings(self.0.as_ptr()) }
+        unsafe { ffi::clear_bindings(self.ptr.as_ptr()) }
     }
 
     /// Reset the statement so it can be re-executed.
     pub(crate) fn reset(&self) -> StdResult<(), SqliteError> {
         // SAFETY: this handle owns a live prepared statement.
-        unsafe { ffi::reset(self.0.as_ptr())? }
+        unsafe { ffi::reset(self.ptr.as_ptr())? }
 
         Ok(())
     }
@@ -223,7 +269,7 @@ impl StatementHandle {
     /// Step the statement, returning whether a row is available.
     pub(crate) fn step(&self) -> crate::Result<bool> {
         // SAFETY: this handle owns a live prepared statement.
-        Ok(unsafe { ffi::step(self.0.as_ptr()) }.map_err(crate::Error::from)? == SQLITE_ROW)
+        Ok(unsafe { ffi::step(self.ptr.as_ptr()) }.map_err(crate::Error::from)? == SQLITE_ROW)
     }
 }
 
@@ -235,15 +281,15 @@ impl Drop for StatementHandle {
             // sqlite3_finalize does not return SQLITE_BUSY.
             // SAFETY: this handle still owns the statement until finalize
             // returns.
-            if let Err(e) = unsafe { ffi::reset(self.0.as_ptr()) } {
-                tracing::error!("sqlite3_reset before finalize failed: {}", e);
+            if let Err(e) = unsafe { ffi::reset(self.ptr.as_ptr()) } {
+                tracing::error!(codes = ?e.codes(), "sqlite3_reset before finalize failed");
             }
 
             // https://sqlite.org/c3ref/finalize.html
             // Never touch the statement pointer after finalize, and never panic
             // in Drop: a panic during unwind aborts the process.
-            if let Err(e) = unsafe { ffi::finalize(self.0.as_ptr()) } {
-                tracing::error!("sqlite3_finalize failed: {}", e);
+            if let Err(e) = unsafe { ffi::finalize(self.ptr.as_ptr()) } {
+                tracing::error!(codes = ?e.codes(), "sqlite3_finalize failed");
             }
         }
     }

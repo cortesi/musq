@@ -150,23 +150,22 @@ pub struct Term {
 /// Validate the stored kind before any pragma can connect a virtual table.
 /// SQLite strips the schema qualifier and IF NOT EXISTS from stored SQL.
 fn is_fts5(obj: &SchemaObject) -> Result<bool> {
-    let mismatch = || reject("inconsistent schema declaration");
     let Some(sql) = obj.sql.as_deref() else {
         if obj.obj_type == "index" && obj.name.starts_with("sqlite_autoindex_") {
             return Ok(false);
         }
-        return Err(mismatch());
+        return Err(reject());
     };
-    let mut tokens = sql_tokens(sql);
+    let mut tokens = sql_tokens(sql).map(|token| token.map_err(|_| reject()));
     let mut keyword = || {
         tokens
             .next()
             .transpose()?
             .map(|t| t.text)
-            .ok_or_else(mismatch)
+            .ok_or_else(reject)
     };
     if !keyword()?.eq_ignore_ascii_case("create") {
-        return Err(mismatch());
+        return Err(reject());
     }
     let mut kind = keyword()?;
     let virtual_table = kind.eq_ignore_ascii_case("virtual");
@@ -174,25 +173,25 @@ fn is_fts5(obj: &SchemaObject) -> Result<bool> {
         let required = if virtual_table { "table" } else { "index" };
         kind = keyword()?;
         if !kind.eq_ignore_ascii_case(required) {
-            return Err(mismatch());
+            return Err(reject());
         }
     }
     if !kind.eq_ignore_ascii_case(&obj.obj_type) {
-        return Err(mismatch());
+        return Err(reject());
     }
     if !virtual_table {
         return Ok(false);
     }
     let _name = keyword()?;
     if !keyword()?.eq_ignore_ascii_case("using") {
-        return Err(mismatch());
+        return Err(reject());
     }
     let module = tokens
         .next()
         .transpose()?
         .and_then(|token| token.identifier());
     if !module.is_some_and(|name| name.eq_ignore_ascii_case("fts5")) {
-        return Err(reject("unsupported virtual table module"));
+        return Err(reject());
     }
     Ok(true)
 }
@@ -207,7 +206,7 @@ pub(super) async fn inventory(
     let mut virtuals = BTreeMap::new();
     for obj in objects {
         if matches!(obj.obj_type.as_str(), "table" | "view") && !declared.insert(&obj.name) {
-            return Err(invalid());
+            return Err(reject());
         }
         if is_fts5(obj)? {
             virtuals.insert(&obj.name, Vec::new());
@@ -229,10 +228,10 @@ pub(super) async fn inventory(
             "shadow" => Kind::Shadow,
             "virtual" => Kind::Fts5,
             "view" => Kind::View,
-            _ => return Err(invalid()),
+            _ => return Err(reject()),
         };
         if !declared.remove(&name) || virtuals.contains_key(&name) != (kind == Kind::Fts5) {
-            return Err(invalid());
+            return Err(reject());
         }
         let mut table = Table {
             kind,
@@ -249,7 +248,7 @@ pub(super) async fn inventory(
                 None => columns(conn, &ident).await?,
             };
             if table.columns.is_empty() || table.columns.len() != row.get_value::<usize>("ncol")? {
-                return Err(invalid());
+                return Err(reject());
             }
             table.foreign_keys = foreign_keys(conn, &ident).await?;
             table.indexes = indexes(conn, &ident).await?;
@@ -257,14 +256,14 @@ pub(super) async fn inventory(
         tables.insert(name, table);
     }
     if !declared.is_empty() {
-        return Err(invalid());
+        return Err(reject());
     }
     for obj in objects.iter().filter(|obj| obj.sql.is_none()) {
         let index = tables
             .get(&obj.tbl_name)
             .and_then(|table| table.indexes.get(&obj.name));
         if !index.is_some_and(|index| index.origin != Origin::Created) {
-            return Err(invalid());
+            return Err(reject());
         }
     }
     Ok(tables)
@@ -283,7 +282,7 @@ async fn columns(conn: &Connection, ident: &str) -> Result<Vec<Column>> {
     for row in pragma(conn, "table_xinfo", ident).await? {
         let ty: String = row.get_value("type")?;
         if row.get_value::<usize>("cid")? != columns.len() {
-            return Err(invalid());
+            return Err(reject());
         }
         columns.push(Column {
             name: row.get_value("name")?,
@@ -295,7 +294,7 @@ async fn columns(conn: &Connection, ident: &str) -> Result<Vec<Column>> {
                 1 => ColumnKind::Hidden,
                 2 => ColumnKind::Virtual,
                 3 => ColumnKind::Stored,
-                _ => return Err(invalid()),
+                _ => return Err(reject()),
             },
         });
     }
@@ -308,7 +307,7 @@ async fn foreign_keys(conn: &Connection, ident: &str) -> Result<BTreeMap<u32, Ve
     for row in pragma(conn, "foreign_key_list", ident).await? {
         let group = keys.entry(row.get_value("id")?).or_insert_with(Vec::new);
         if row.get_value::<usize>("seq")? != group.len() {
-            return Err(invalid());
+            return Err(reject());
         }
         group.push(Reference {
             from: row.get_value("from")?,
@@ -331,14 +330,14 @@ async fn indexes(conn: &Connection, ident: &str) -> Result<BTreeMap<String, Inde
                 "c" => Origin::Created,
                 "u" => Origin::Unique,
                 "pk" => Origin::PrimaryKey,
-                _ => return Err(invalid()),
+                _ => return Err(reject()),
             },
             unique: row.get_value("unique")?,
             partial: row.get_value("partial")?,
             terms: terms(conn, &quote_identifier(&name)).await?,
         };
         if index.terms.is_empty() || indexes.insert(name, index).is_some() {
-            return Err(invalid());
+            return Err(reject());
         }
     }
     Ok(indexes)
@@ -349,14 +348,14 @@ async fn terms(conn: &Connection, ident: &str) -> Result<Vec<Term>> {
     let mut terms = Vec::new();
     for row in pragma(conn, "index_xinfo", ident).await? {
         if row.get_value::<usize>("seqno")? != terms.len() {
-            return Err(invalid());
+            return Err(reject());
         }
         terms.push(Term {
             value: match row.get_value::<i32>("cid")? {
                 -2 => Value::Expression,
                 -1 => Value::RowId,
                 0.. => Value::Column(row.get_value("name")?),
-                _ => return Err(invalid()),
+                _ => return Err(reject()),
             },
             descending: row.get_value("desc")?,
             collation: row.get_value("coll")?,
@@ -364,9 +363,4 @@ async fn terms(conn: &Connection, ident: &str) -> Result<Vec<Term>> {
         });
     }
     Ok(terms)
-}
-
-/// Fail closed on incomplete or unknown pragma output.
-fn invalid() -> crate::Error {
-    reject("inconsistent schema metadata")
 }

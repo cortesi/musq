@@ -8,14 +8,23 @@ use super::{
     surface::QuerySurface,
 };
 use crate::{
-    Connection, Error, Musq, Result, SandboxError, SandboxLimits, Transaction, TransactionBehavior,
-    TxnState, query, query_as, query_scalar, sql_tokens,
+    Connection, Error, Musq, Result, SandboxError, SandboxLimits, SandboxRejection, Transaction,
+    TransactionBehavior, TxnState, query, query_as, query_scalar, sql_tokens,
 };
 
 /// SQLite metadata for tables, keys and indexes.
 pub(super) mod table;
 #[cfg(test)]
 mod tests;
+
+/// Only a module surface can interpret the host's registry.
+#[derive(Clone, Copy)]
+pub(super) enum CatalogSource {
+    /// Inventory an ordinary file. A reserved name gives no authority.
+    File,
+    /// Verify the registry and resolve ownership on a host database.
+    Modules,
+}
 
 /// Maximum combined bytes in the stored schema rows and in a trusted script.
 const SCHEMA_BYTES: usize = 512 * 1024;
@@ -87,11 +96,11 @@ impl SchemaCatalog {
     /// A connection without the opening profile or with changed limits is
     /// refused.
     pub async fn read(tx: &mut Transaction<&mut Connection>) -> Result<Self> {
-        Self::read_pinned(tx).await
+        Self::read_pinned(tx, CatalogSource::Modules).await
     }
 
     /// Also support hosts which own the transaction on a dedicated connection.
-    pub(super) async fn read_pinned(conn: &Connection) -> Result<Self> {
+    pub(super) async fn read_pinned(conn: &Connection, source: CatalogSource) -> Result<Self> {
         // SQLite skips persistent triggers on a read-only open. Count their
         // stored declarations against the same limit as loaded objects.
         let limits = checked_limits(conn).await?;
@@ -106,7 +115,7 @@ impl SchemaCatalog {
         .fetch_one(conn)
         .await?;
         if conn.is_autocommit().await? || conn.transaction_state().await? != TxnState::Read {
-            return Err(reject("catalog requires a pinned read transaction"));
+            return Err(reject());
         }
         if count >= max_objects || total > SCHEMA_BYTES || largest > DECLARATION_BYTES {
             return Err(too_large());
@@ -119,7 +128,10 @@ impl SchemaCatalog {
         if count + implicit + 1 > max_objects {
             return Err(too_large());
         }
-        let modules = registry(conn, &objects).await?;
+        let modules = match source {
+            CatalogSource::File => BTreeMap::new(),
+            CatalogSource::Modules => registry(conn, &objects).await?,
+        };
         let catalog = Self {
             limits,
             tables,
@@ -132,7 +144,7 @@ impl SchemaCatalog {
                 && catalog.owner(name).is_some()
                 && catalog.owner(&name[2..]).is_some()
             {
-                return Err(reject("ambiguous view ownership"));
+                return Err(reject());
             }
         }
         Ok(catalog)
@@ -177,23 +189,25 @@ impl SchemaCatalog {
         }
         let mut expected = Vec::with_capacity(surface.allowed_views.len());
         for name in &surface.allowed_views {
-            let table = self.tables.remove(name).ok_or_else(mismatch)?;
+            let table = self.tables.remove(name).ok_or_else(reject)?;
             expected.push((name.clone(), table.columns));
         }
         let original = surface.clone();
-        Ok(surface.with_catalog_resolver(move |_, catalog, _| {
-            let valid = expected.iter().all(|(name, columns)| {
-                catalog.tables.get(name).is_some_and(|current| {
-                    current.kind == table::Kind::Table && &current.columns == columns
-                })
-            });
-            let resolved = if valid {
-                Ok(original.clone())
-            } else {
-                Err(mismatch())
-            };
-            Box::pin(async move { resolved })
-        }))
+        Ok(
+            surface.with_catalog_resolver(CatalogSource::File, move |_, catalog, _| {
+                let valid = expected.iter().all(|(name, columns)| {
+                    catalog.tables.get(name).is_some_and(|current| {
+                        current.kind == table::Kind::Table && &current.columns == columns
+                    })
+                });
+                let resolved = if valid {
+                    Ok(original.clone())
+                } else {
+                    Err(reject())
+                };
+                Box::pin(async move { resolved })
+            }),
+        )
     }
 
     /// Resolve a table prefix without treating a registry claim as authority.
@@ -219,7 +233,7 @@ impl SchemaCatalog {
                 .get(id)
                 .is_some_and(|record| record.table_prefix.eq_ignore_ascii_case(table_prefix))
             {
-                return Err(reject("module ownership mismatch"));
+                return Err(reject());
             }
         }
         let mut conn = Connection::connect_with(&Musq::new().sandbox_limits(self.limits)).await?;
@@ -243,7 +257,7 @@ impl SchemaCatalog {
                 }
             }
             let Some(found) = actual.next() else {
-                return Err(mismatch());
+                return Err(reject());
             };
             if found.obj_type != obj.obj_type
                 || found.name != obj.name
@@ -252,11 +266,11 @@ impl SchemaCatalog {
                 || (obj.obj_type == "table"
                     && self.tables.get(&obj.name) != expected.tables.get(&obj.name))
             {
-                return Err(mismatch());
+                return Err(reject());
             }
         }
         if actual.next().is_some() {
-            return Err(mismatch());
+            return Err(reject());
         }
         Ok(())
     }
@@ -280,12 +294,10 @@ impl DdlScope<'_> {
 /// An ordinary connection can have loaded the schema before the host set
 /// limits. Require the profile from establishment and verify mutable settings.
 async fn checked_limits(conn: &Connection) -> Result<SandboxLimits> {
-    let limits = conn
-        .sandbox_limits
-        .ok_or_else(|| reject("catalog requires a hardened connection"))?;
+    let limits = conn.sandbox_limits.ok_or_else(reject)?;
     for (kind, expected) in limits.settings()? {
         if i64::from(conn.limit(kind).await?) != i64::from(expected) {
-            return Err(reject("catalog limits changed"));
+            return Err(reject());
         }
     }
     let trusted: bool = query_scalar("PRAGMA trusted_schema")
@@ -295,7 +307,7 @@ async fn checked_limits(conn: &Connection) -> Result<SandboxLimits> {
         .fetch_one(conn)
         .await?;
     if trusted || writable {
-        return Err(reject("catalog configuration changed"));
+        return Err(reject());
     }
     Ok(limits)
 }
@@ -322,7 +334,7 @@ async fn declarations(conn: &Connection) -> Result<Vec<SchemaObject>> {
             || obj.tbl_name.contains('\0')
             || obj.sql.as_deref().is_some_and(|sql| sql.contains('\0'))
         {
-            return Err(reject("invalid schema object"));
+            return Err(reject());
         }
         objects.push(obj);
     }
@@ -345,7 +357,7 @@ async fn registry(
     // SQLite removes IF NOT EXISTS when it stores a CREATE statement.
     let ddl = super::CREATE_MODULES_TABLE_SQL.replacen(" IF NOT EXISTS", "", 1);
     if registry.obj_type != "table" || !equal_sql(registry.sql.as_deref(), Some(&ddl))? {
-        return Err(reject("invalid module registry"));
+        return Err(reject());
     }
     let (bytes, count, invalid): (usize, usize, usize) = query_as(
         "SELECT coalesce(sum(octet_length(module_id) + octet_length(table_prefix)), 0), count(*),
@@ -357,7 +369,7 @@ async fn registry(
     .fetch_one(conn)
     .await?;
     if invalid != 0 {
-        return Err(reject("invalid registered module"));
+        return Err(reject());
     }
     if bytes > SCHEMA_BYTES || count > MAX_OWNERS {
         return Err(too_large());
@@ -369,15 +381,14 @@ async fn registry(
     .await?;
     let mut prefixes = Vec::new();
     for (id, prefix, schema_version) in rows {
-        module::validate_module_identity(&id, &prefix)
-            .map_err(|_| reject("invalid registered module"))?;
+        module::validate_module_identity(&id, &prefix).map_err(|_| reject())?;
         prefixes.push(prefix.to_ascii_lowercase());
         let record = RegisteredModule {
             table_prefix: prefix,
             schema_version,
         };
         if id.contains('\0') || owners.insert(id, record).is_some() {
-            return Err(reject("invalid registered module"));
+            return Err(reject());
         }
     }
     prefixes.sort_unstable();
@@ -385,7 +396,7 @@ async fn registry(
         .windows(2)
         .any(|pair| pair[1].starts_with(&pair[0]))
     {
-        return Err(reject("overlapping module namespaces"));
+        return Err(reject());
     }
     Ok(owners)
 }
@@ -395,8 +406,8 @@ fn equal_sql(left: Option<&str>, right: Option<&str>) -> Result<bool> {
     let (Some(left), Some(right)) = (left, right) else {
         return Ok(left == right);
     };
-    let mut left = sql_tokens(left);
-    for token in sql_tokens(right) {
+    let mut left = sql_tokens(left).map(|t| t.map_err(|_| reject()));
+    for token in sql_tokens(right).map(|t| t.map_err(|_| reject())) {
         if left.next().transpose()?.map(|t| t.text) != Some(token?.text) {
             return Ok(false);
         }
@@ -405,13 +416,8 @@ fn equal_sql(left: Option<&str>, right: Option<&str>) -> Result<bool> {
 }
 
 /// Hide physical names and stored SQL in catalog errors.
-fn reject(message: &str) -> Error {
-    SandboxError::Rejected(message.to_owned()).into()
-}
-
-/// A difference must reject the whole selected schema.
-fn mismatch() -> Error {
-    reject("schema differs from trusted declarations")
+fn reject() -> Error {
+    SandboxError::Rejected(SandboxRejection::Surface).into()
 }
 
 /// Report a limit without disclosing schema contents.

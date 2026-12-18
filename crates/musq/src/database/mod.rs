@@ -573,7 +573,7 @@ impl Database {
     /// identifier fails the whole selection.
     pub fn query_surface(&self, modules: &[&str]) -> Result<QuerySurface> {
         if modules.is_empty() {
-            return Err(surface::invalid("empty module selection"));
+            return Err(surface::invalid());
         }
         let guard = self
             .0
@@ -583,13 +583,9 @@ impl Database {
         let mut selected = Vec::with_capacity(modules.len());
         for (i, id) in modules.iter().enumerate() {
             if modules[..i].contains(id) {
-                return Err(surface::invalid("repeated module selection"));
+                return Err(surface::invalid());
             }
-            selected.push(
-                guard
-                    .get(*id)
-                    .ok_or_else(|| surface::invalid("unknown module selection"))?,
-            );
+            selected.push(guard.get(*id).ok_or_else(surface::invalid)?);
         }
         Ok(QuerySurface::union(selected))
     }

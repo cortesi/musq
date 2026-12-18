@@ -18,7 +18,7 @@ mod tests {
         SandboxCancellation, SandboxError, SandboxLimits, SandboxQueryOptions, SandboxWorkLimits,
         Value, WorkResource, fleet_query, query,
     };
-    use tokio::{sync::Notify, time::timeout};
+    use tokio::{sync::Notify, task::yield_now, time::timeout};
 
     async fn fixture() -> anyhow::Result<(tempfile::TempDir, PathBuf)> {
         let dir = tempfile::tempdir()?;
@@ -163,6 +163,44 @@ mod tests {
         fn drop(&mut self) {
             self.0.notify_one();
         }
+    }
+
+    #[tokio::test]
+    async fn resource_refusal_waits_for_the_worker_to_close() -> anyhow::Result<()> {
+        let (_dir, path) = fixture().await?;
+        let finished = Arc::new(AtomicUsize::new(0));
+        let marker = finished.clone();
+        let surface = QuerySurface::new().with_prepare_hook(move |conn, _, work| {
+            let marker = marker.clone();
+            Box::pin(async move {
+                let held = marker.clone();
+                conn.register_function("held", 0, FunctionFlags::default(), move |_| {
+                    let _keep_alive = &held;
+                    Ok(Value::Null { type_info: None })
+                })
+                .await?;
+                let refusal = work.charge_input(u64::MAX);
+                yield_now().await;
+                marker.store(1, Ordering::Release);
+                refusal
+            })
+        });
+        let sandbox = ReadOnlySandbox::from_surface(&path, false, surface);
+        let result = sandbox
+            .query(
+                "SELECT 1",
+                &SandboxBindings::None,
+                &SandboxQueryOptions::new(),
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(Error::Sandbox(SandboxError::Work(WorkResource::InputBytes)))
+        ));
+        assert_eq!(finished.load(Ordering::Acquire), 1);
+        drop(sandbox);
+        assert_eq!(Arc::strong_count(&finished), 1);
+        Ok(())
     }
 
     #[tokio::test]

@@ -6,7 +6,8 @@ use futures_core::future::BoxFuture;
 
 use super::{QuerySurface, SandboxPrepareHook};
 use crate::{
-    Connection, Error, FunctionFlags, Result, SandboxError, SandboxWork, Value, quote_identifier,
+    Connection, Error, FunctionFlags, Result, SandboxError, SandboxRejection, SandboxWork, Value,
+    quote_identifier,
 };
 
 /// A trusted module identity. The pinned inventory checks the prefix and
@@ -124,7 +125,7 @@ impl TableBuilder {
     ) -> QuerySurfaceBuilder {
         let names: Vec<_> = names.into_iter().map(Into::into).collect();
         if names.is_empty() || !unique(&names) {
-            self.parent.fail("empty or duplicate column selection");
+            self.parent.fail();
         }
         let columns = names
             .iter()
@@ -146,9 +147,9 @@ impl TableBuilder {
     }
 }
 
-/// Invalid declarations carry names only, never scope values.
-pub(in crate::database) fn invalid(message: impl Into<String>) -> Error {
-    SandboxError::Rejected(message.into()).into()
+/// Hide declaration details and scope values.
+pub(in crate::database) fn invalid() -> Error {
+    SandboxError::Rejected(SandboxRejection::Surface).into()
 }
 
 /// Test nonempty names under SQLite's ASCII identifier comparison.
@@ -161,8 +162,8 @@ pub(in crate::database) fn unique(names: &[String]) -> bool {
 
 impl QuerySurfaceBuilder {
     /// Keep a failed operation terminal even if the host chains more calls.
-    fn fail(&mut self, message: &str) {
-        self.error.get_or_insert_with(|| invalid(message));
+    fn fail(&mut self) {
+        self.error.get_or_insert_with(invalid);
     }
 
     /// Require the given module, table prefix and schema version.
@@ -178,7 +179,7 @@ impl QuerySurfaceBuilder {
             version,
         };
         if self.declaration.owner.is_some() || owner.id.is_empty() || owner.prefix.is_empty() {
-            self.fail("invalid or repeated module declaration");
+            self.fail();
         }
         self.declaration.owner = Some(owner);
         self
@@ -201,7 +202,7 @@ impl QuerySurfaceBuilder {
     ) -> Self {
         let names: Vec<_> = names.into_iter().map(Into::into).collect();
         if names.is_empty() || !unique(&names) {
-            self.fail("empty or duplicate scope selection");
+            self.fail();
             return self;
         }
         let predicate = match scope.0 {
@@ -222,11 +223,11 @@ impl QuerySurfaceBuilder {
                 .iter_mut()
                 .find(|table| table.name.eq_ignore_ascii_case(&name))
             else {
-                self.fail("scope for an undeclared table");
+                self.fail();
                 break;
             };
             if table.predicate.replace(predicate.clone()).is_some() {
-                self.fail("repeated table scope");
+                self.fail();
                 break;
             }
         }
@@ -270,7 +271,7 @@ impl QuerySurfaceBuilder {
         if matches!(value, Value::Null { .. })
             || matches!(value, Value::Double { value, .. } if value.is_nan())
         {
-            self.fail("missing scope value");
+            self.fail();
             return self;
         }
         let bound = value.clone();
@@ -351,7 +352,7 @@ impl QuerySurfaceBuilder {
         let functions: Vec<_> = d.functions.iter().map(|f| f.name.clone()).collect();
         let shared: Vec<_> = d.exports.iter().chain(&d.provides).cloned().collect();
         if !unique(&shared) || !unique(&d.uses) || !unique(&functions) {
-            return Err(invalid("invalid or duplicate declaration"));
+            return Err(invalid());
         }
         Ok(QuerySurface {
             allowed_views: d.exports.clone(),

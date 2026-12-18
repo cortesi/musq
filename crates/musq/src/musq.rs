@@ -523,7 +523,8 @@ impl Musq {
     }
 
     /// Use the same hardened setup for readers and for the in-memory schema
-    /// verifier.
+    /// verifier. This also suppresses musq statement and slow query logs
+    /// for the entire connection.
     pub(crate) fn sandbox_limits(mut self, limits: SandboxLimits) -> Self {
         self.sandbox_limits = Some(limits);
         self.defensive(true).trusted_schema(false)
@@ -532,7 +533,8 @@ impl Musq {
     /// Carry one operation through initial pragmas and all subsequent commands.
     pub(crate) fn sandbox_work(mut self, work: &crate::SandboxWork) -> Self {
         self.sandbox_work = Some(work.clone());
-        self
+        // FILE sends spills through our bounded in-memory VFS.
+        self.pragma("temp_store", "FILE")
     }
 
     /// Cancel a statement that runs longer than `timeout`.

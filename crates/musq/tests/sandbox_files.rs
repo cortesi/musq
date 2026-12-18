@@ -17,6 +17,7 @@ mod tests {
             "CREATE TABLE items(id INTEGER PRIMARY KEY, n INTEGER, v AS (n+1), s AS (n*2) STORED);
                INSERT INTO items(id,n) VALUES (1,7);
                CREATE TABLE tags(item_id INTEGER);
+               CREATE TABLE _musq_modules(id INTEGER);
                INSERT INTO tags VALUES(1);
                CREATE VIEW saved AS SELECT * FROM items;
                CREATE VIRTUAL TABLE docs USING fts5(body);",
@@ -33,6 +34,15 @@ mod tests {
         let file = ReadOnlySandbox::for_file(&path, false, None, &opts).await?;
         assert_eq!(file.surface().allowed_views, ["items", "tags"]);
         assert_eq!(file.tables(&opts).await?.len(), 2);
+        assert!(
+            file.query(
+                "SELECT count(*) FROM _musq_modules",
+                &SandboxBindings::None,
+                &opts
+            )
+            .await
+            .is_err()
+        );
         let schema = file.schema("items", &opts).await?;
         assert_eq!(
             schema

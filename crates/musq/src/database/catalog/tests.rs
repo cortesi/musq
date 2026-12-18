@@ -363,9 +363,12 @@ async fn refuses_wrong_object_kind_before_connecting_virtual_tables() {
     // It skips trigger rows entirely on read-only files. The inventory must
     // still check the declaration before inspecting any virtual table.
     let wrong_kind = malformed(&script.replace("'view'", "'trigger'")).await;
-    assert!(
-        matches!(wrong_kind, Err(Error::Sandbox(SandboxError::Rejected(message))) if message=="inconsistent schema declaration")
-    );
+    assert!(matches!(
+        wrong_kind,
+        Err(Error::Sandbox(SandboxError::Rejected(
+            SandboxRejection::Surface
+        )))
+    ));
 }
 
 #[tokio::test]

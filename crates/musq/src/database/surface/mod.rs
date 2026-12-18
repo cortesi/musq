@@ -8,7 +8,11 @@ use std::{
 
 use futures_core::future::BoxFuture;
 
-use crate::{Connection, FunctionFlags, Result, SandboxWork, SchemaCatalog, Value};
+use super::catalog::CatalogSource;
+use crate::{
+    Connection, FunctionFlags, Result, SandboxError, SandboxRejection, SandboxWork, SchemaCatalog,
+    Value,
+};
 
 /// Trusted definitions grouped by module.
 mod builder;
@@ -60,7 +64,7 @@ pub struct QuerySurface {
     /// Inventory of the active snapshot, absent on an unresolved declaration.
     pub(super) catalog: Option<Arc<SchemaCatalog>>,
     /// A single resolver owns the snapshot selection.
-    resolvers: Vec<Resolver>,
+    resolvers: Vec<(CatalogSource, Resolver)>,
     /// `CREATE TEMP VIEW ...` DDL scripts executed before authorizer
     /// installation.
     pub temp_views: Vec<String>,
@@ -111,11 +115,13 @@ impl QuerySurface {
             + Sync
             + 'static,
     {
-        self.with_catalog_resolver(move |conn, _, work| resolver(conn, work))
+        self.with_catalog_resolver(CatalogSource::Modules, move |conn, _, work| {
+            resolver(conn, work)
+        })
     }
 
     /// Use the same pinned inventory for file discovery and ownership checks.
-    pub(super) fn with_catalog_resolver<F>(mut self, resolver: F) -> Self
+    pub(super) fn with_catalog_resolver<F>(mut self, source: CatalogSource, resolver: F) -> Self
     where
         F: for<'a> Fn(
                 &'a Connection,
@@ -126,7 +132,7 @@ impl QuerySurface {
             + Sync
             + 'static,
     {
-        self.resolvers.push(Arc::new(resolver));
+        self.resolvers.push((source, Arc::new(resolver)));
         self
     }
 
@@ -140,12 +146,12 @@ impl QuerySurface {
                 .iter()
                 .find(|v| v.eq_ignore_ascii_case(name))
             else {
-                return Err(invalid("unknown or private relation in selection"));
+                return Err(SandboxError::Rejected(SandboxRejection::UnknownRelation).into());
             };
             selected.push(known.clone());
         }
         if selected.is_empty() || !unique(&selected) {
-            return Err(invalid("empty or duplicate selection"));
+            return Err(invalid());
         }
         let mut result = self.clone();
         result.retain_views(|name| selected.iter().any(|v| v == name));
@@ -161,16 +167,21 @@ impl QuerySurface {
         if conn.is_autocommit().await? {
             crate::query("BEGIN").execute(conn).await?;
         }
-        let catalog = SchemaCatalog::read_pinned(conn).await?;
+        let source = match self.resolvers.as_slice() {
+            [] => CatalogSource::Modules,
+            [(source, _)] => *source,
+            _ => return Err(invalid()),
+        };
+        let catalog = SchemaCatalog::read_pinned(conn, source).await?;
         let mut surface = match self.resolvers.as_slice() {
             [] => self.clone(),
-            [resolver] => {
+            [(_, resolver)] => {
                 let work = conn.sandbox_work()?;
                 work.check()?;
                 let complete = resolver(conn, &catalog, &work).await?;
                 work.check()?;
                 if !complete.resolvers.is_empty() {
-                    return Err(invalid("recursive surface resolver"));
+                    return Err(invalid());
                 }
                 let names: Vec<_> = self.allowed_views.iter().map(String::as_str).collect();
                 let mut selected = if names.is_empty() && complete.allowed_views.is_empty() {
@@ -181,7 +192,7 @@ impl QuerySurface {
                 selected.view_metadata.extend(self.view_metadata.clone());
                 selected
             }
-            _ => return Err(invalid("conflicting surface resolvers")),
+            _ => return Err(invalid()),
         };
         surface.catalog = Some(Arc::new(catalog));
         Ok(surface)
