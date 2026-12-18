@@ -1,0 +1,314 @@
+//! Inventory of a pinned main schema. Only the host can supply executable DDL.
+
+use std::collections::BTreeMap;
+
+use super::module::{self, SchemaObject};
+use crate::{
+    Connection, Error, Musq, Result, SandboxError, SandboxLimits, SqliteLimit, Transaction,
+    TransactionBehavior, TxnState, query, query_as, sql_tokens,
+};
+
+/// SQLite metadata for tables, keys and indexes.
+pub(super) mod table;
+#[cfg(test)]
+mod tests;
+
+/// Maximum combined size of all stored SQL, in bytes.
+const SCHEMA_BYTES: usize = 512 * 1024;
+/// Maximum size of a single stored declaration, in bytes.
+const DECLARATION_BYTES: usize = 64 * 1024;
+/// Maximum number of registered owners in a catalog.
+const MAX_OWNERS: usize = 1024;
+
+/// Objects to compare with trusted declarations.
+#[derive(Debug, Clone, Copy)]
+pub enum DdlScope<'a> {
+    /// Check the complete main schema, including host metadata.
+    Database,
+    /// Check a registered module, its views and all attached indexes and
+    /// triggers.
+    Module {
+        /// Exact registry identifier.
+        id: &'a str,
+        /// Namespace from the host's module declaration.
+        table_prefix: &'a str,
+    },
+}
+
+/// Registered namespace. The host selects the trusted version independently.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct RegisteredModule {
+    /// Table namespace from the registry.
+    pub(super) table_prefix: String,
+    /// Installed schema version.
+    pub(super) schema_version: u32,
+}
+
+/// Physical inventory of one main database snapshot.
+///
+/// The inventory is private. Stored SQL and module records are untrusted data.
+/// A successful comparison does not grant access to any table.
+pub struct SchemaCatalog {
+    /// Tables and views keyed by their SQLite names.
+    pub(super) tables: BTreeMap<String, table::Table>,
+    /// Stored declarations including triggers and implicit indexes.
+    objects: Vec<SchemaObject>,
+    /// Registered modules by identifier.
+    pub(super) modules: BTreeMap<String, RegisteredModule>,
+}
+
+impl SchemaCatalog {
+    /// Pin the main database and inspect it before installing temporary views.
+    ///
+    /// Start a deferred transaction on a dedicated hardened read connection.
+    /// Configure SQLite limits and keep trusted virtual table modules available
+    /// before this call. Keep the transaction open through the dependent reads.
+    pub async fn read(tx: &mut Transaction<&mut Connection>) -> Result<Self> {
+        Self::read_pinned(tx).await
+    }
+
+    /// Also support hosts which own the transaction on a dedicated connection.
+    pub(super) async fn read_pinned(conn: &Connection) -> Result<Self> {
+        // SQLite skips persistent triggers on a read-only open. Count their
+        // stored declarations against the same limit as loaded objects.
+        let max_objects =
+            usize::try_from(conn.limit(SqliteLimit::Schema).await?).map_err(|_| too_large())?;
+        let (count, total, largest): (usize, usize, usize) = query_as(
+            "SELECT count(*), coalesce(sum(octet_length(sql)), 0), coalesce(max(octet_length(sql)), 0)
+             FROM (SELECT sql FROM main.sqlite_schema LIMIT ?)",
+        )
+        .bind(max_objects)
+        .fetch_one(conn)
+        .await?;
+        if conn.is_autocommit().await? || conn.transaction_state().await? != TxnState::Read {
+            return Err(reject("catalog requires a pinned read transaction"));
+        }
+        if count >= max_objects || total > SCHEMA_BYTES || largest > DECLARATION_BYTES {
+            return Err(too_large());
+        }
+        let objects = declarations(conn).await?;
+        let tables = table::inventory(conn, &objects).await?;
+        // sqlite_schema and the primary key index of each WITHOUT ROWID
+        // table occupy schema slots without a separate stored declaration.
+        let implicit = tables.values().filter(|table| table.without_rowid).count();
+        if count + implicit + 1 > max_objects {
+            return Err(too_large());
+        }
+        let modules = registry(conn, &objects).await?;
+        let catalog = Self {
+            tables,
+            objects,
+            modules,
+        };
+        for (name, table) in &catalog.tables {
+            if table.kind == table::Kind::View
+                && module::starts_with_ascii_ci(name, "v_")
+                && catalog.owner(name).is_some()
+                && catalog.owner(&name[2..]).is_some()
+            {
+                return Err(reject("ambiguous view ownership"));
+            }
+        }
+        Ok(catalog)
+    }
+
+    /// Resolve a table prefix without treating a registry claim as authority.
+    pub(super) fn owner(&self, name: &str) -> Option<&str> {
+        self.modules.iter().find_map(|(id, record)| {
+            module::starts_with_ascii_ci(name, &record.table_prefix).then_some(id.as_str())
+        })
+    }
+
+    /// Compare the selected schema with a script from the trusted host.
+    ///
+    /// Execute the script only in a fresh private memory database. Never supply
+    /// SQL read from the file. The host chooses the expected version. Changes
+    /// to comments and whitespace between tokens are permitted.
+    pub async fn verify_ddl(&self, scope: DdlScope<'_>, trusted_ddl: &str) -> Result<()> {
+        if trusted_ddl.len() > SCHEMA_BYTES {
+            return Err(too_large());
+        }
+        if let DdlScope::Module { id, table_prefix } = scope {
+            module::validate_module_identity(id, table_prefix)?;
+            if !self
+                .modules
+                .get(id)
+                .is_some_and(|record| record.table_prefix.eq_ignore_ascii_case(table_prefix))
+            {
+                return Err(reject("module ownership mismatch"));
+            }
+        }
+        let mut conn =
+            Connection::connect_with(&Musq::new().sandbox_limits(SandboxLimits::default())).await?;
+        query(trusted_ddl).execute(&conn).await?;
+        let mut tx = conn.begin_with(TransactionBehavior::Deferred).await?;
+        let expected = Self::read(&mut tx).await?;
+        tx.rollback().await?;
+        conn.close().await?;
+        self.compare(scope, &expected)
+    }
+
+    /// Compare ordered inventories. A module cannot omit attached objects by
+    /// choosing names outside its namespace.
+    fn compare(&self, scope: DdlScope<'_>, expected: &Self) -> Result<()> {
+        let mut actual = self.objects.iter().filter(|obj| scope.includes(obj));
+        for obj in &expected.objects {
+            if let DdlScope::Module { id, table_prefix } = scope {
+                module::check_object_ownership(id, table_prefix, obj, "declared")?;
+                if obj.name.eq_ignore_ascii_case("sqlite_sequence") {
+                    continue;
+                }
+            }
+            let Some(found) = actual.next() else {
+                return Err(mismatch());
+            };
+            if found.obj_type != obj.obj_type
+                || found.name != obj.name
+                || found.tbl_name != obj.tbl_name
+                || !equal_sql(found.sql.as_deref(), obj.sql.as_deref())?
+                || (obj.obj_type == "table"
+                    && self.tables.get(&obj.name) != expected.tables.get(&obj.name))
+            {
+                return Err(mismatch());
+            }
+        }
+        if actual.next().is_some() {
+            return Err(mismatch());
+        }
+        Ok(())
+    }
+}
+
+impl DdlScope<'_> {
+    /// Match names as SQLite does. Check targets separately to catch a
+    /// foreign trigger or index attached to an owned table or view.
+    fn includes(self, obj: &SchemaObject) -> bool {
+        let Self::Module { table_prefix, .. } = self else {
+            return true;
+        };
+        module::starts_with_ascii_ci(&obj.name, table_prefix)
+            || module::starts_with_ascii_ci(&obj.tbl_name, table_prefix)
+            || (matches!(obj.obj_type.as_str(), "view" | "trigger")
+                && module::starts_with_ascii_ci(&obj.tbl_name, "v_")
+                && module::starts_with_ascii_ci(&obj.tbl_name[2..], table_prefix))
+    }
+}
+
+/// Read the declared objects in deterministic order before any pragma can
+/// connect a virtual table.
+async fn declarations(conn: &Connection) -> Result<Vec<SchemaObject>> {
+    let rows =
+        query("SELECT type, name, tbl_name, sql FROM main.sqlite_schema ORDER BY type, name")
+            .fetch_all(conn)
+            .await?;
+    let mut objects = Vec::with_capacity(rows.len());
+    for row in rows {
+        let obj = SchemaObject {
+            obj_type: row.get_value("type")?,
+            name: row.get_value("name")?,
+            tbl_name: row.get_value("tbl_name")?,
+            sql: row.get_value("sql")?,
+        };
+        if !matches!(
+            obj.obj_type.as_str(),
+            "table" | "view" | "index" | "trigger"
+        ) || obj.name.contains('\0')
+            || obj.tbl_name.contains('\0')
+            || obj.sql.as_deref().is_some_and(|sql| sql.contains('\0'))
+        {
+            return Err(reject("invalid schema object"));
+        }
+        objects.push(obj);
+    }
+    Ok(objects)
+}
+
+/// Verify the registry declaration before reading its data. Never use the
+/// file's choice of a prefix in place of the host's namespace.
+async fn registry(
+    conn: &Connection,
+    objects: &[SchemaObject],
+) -> Result<BTreeMap<String, RegisteredModule>> {
+    let mut owners = BTreeMap::new();
+    let Some(registry) = objects
+        .iter()
+        .find(|obj| obj.name.eq_ignore_ascii_case("_musq_modules"))
+    else {
+        return Ok(owners);
+    };
+    // SQLite removes IF NOT EXISTS when it stores a CREATE statement.
+    let ddl = super::CREATE_MODULES_TABLE_SQL.replacen(" IF NOT EXISTS", "", 1);
+    if registry.obj_type != "table" || !equal_sql(registry.sql.as_deref(), Some(&ddl))? {
+        return Err(reject("invalid module registry"));
+    }
+    let (bytes, count, invalid): (usize, usize, usize) = query_as(
+        "SELECT coalesce(sum(octet_length(module_id) + octet_length(table_prefix)), 0), count(*),
+             count(*) FILTER (WHERE typeof(module_id) != 'text' OR typeof(table_prefix) != 'text'
+                OR typeof(schema_version) != 'integer')
+         FROM (SELECT module_id, table_prefix, schema_version FROM main._musq_modules NOT INDEXED LIMIT ?)",
+    )
+    .bind(MAX_OWNERS + 1)
+    .fetch_one(conn)
+    .await?;
+    if invalid != 0 {
+        return Err(reject("invalid registered module"));
+    }
+    if bytes > SCHEMA_BYTES || count > MAX_OWNERS {
+        return Err(too_large());
+    }
+    let rows: Vec<(String, String, u32)> = query_as(
+        "SELECT module_id, table_prefix, schema_version FROM main._musq_modules NOT INDEXED",
+    )
+    .fetch_all(conn)
+    .await?;
+    let mut prefixes = Vec::new();
+    for (id, prefix, schema_version) in rows {
+        module::validate_module_identity(&id, &prefix)
+            .map_err(|_| reject("invalid registered module"))?;
+        prefixes.push(prefix.to_ascii_lowercase());
+        let record = RegisteredModule {
+            table_prefix: prefix,
+            schema_version,
+        };
+        if id.contains('\0') || owners.insert(id, record).is_some() {
+            return Err(reject("invalid registered module"));
+        }
+    }
+    prefixes.sort_unstable();
+    if prefixes
+        .windows(2)
+        .any(|pair| pair[1].starts_with(&pair[0]))
+    {
+        return Err(reject("overlapping module namespaces"));
+    }
+    Ok(owners)
+}
+
+/// Compare token text and boundaries. Offsets include whitespace and comments.
+fn equal_sql(left: Option<&str>, right: Option<&str>) -> Result<bool> {
+    let (Some(left), Some(right)) = (left, right) else {
+        return Ok(left == right);
+    };
+    let mut left = sql_tokens(left);
+    for token in sql_tokens(right) {
+        if left.next().transpose()?.map(|t| t.text) != Some(token?.text) {
+            return Ok(false);
+        }
+    }
+    Ok(left.next().transpose()?.is_none())
+}
+
+/// Hide physical names and stored SQL in catalog errors.
+fn reject(message: &str) -> Error {
+    SandboxError::Rejected(message.to_owned()).into()
+}
+
+/// A difference must reject the whole selected schema.
+fn mismatch() -> Error {
+    reject("schema differs from trusted declarations")
+}
+
+/// Report a limit without disclosing schema contents.
+fn too_large() -> Error {
+    SandboxError::LimitExceeded("catalog exceeds size limit".to_owned()).into()
+}

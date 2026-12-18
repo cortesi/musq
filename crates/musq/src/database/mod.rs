@@ -18,6 +18,7 @@ use indexmap::IndexMap;
 pub use self::sandbox::{json_bindings, value_to_json};
 use self::writer::{Commit, LazyWriter};
 pub use self::{
+    catalog::{DdlScope, SchemaCatalog},
     module::{Module, ModuleMount, ModuleRecord},
     registry::DatabaseRegistry,
     sandbox::{
@@ -32,6 +33,8 @@ use crate::{
     query::{QueryExecutor, query, query_scalar},
 };
 
+/// Pinned physical schema and trusted declaration checks.
+mod catalog;
 /// Composable schema modules and `_musq_modules` registry.
 mod module;
 /// Canonical-path registry of shared writable database handles.

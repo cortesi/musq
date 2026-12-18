@@ -16,8 +16,8 @@ use serde_json::{Number as JsonNumber, Value as JsonValue};
 use super::{Database, ensure_no_live_wal, surface::QuerySurface};
 use crate::{
     ActionCode, AuthResult, BindingError, Connection, Error, Musq, Result, SandboxBindings,
-    SandboxDenial, SandboxError, SqlTokenKind, SqliteLimit, Text, Value, bindings::Style,
-    error::PrimaryErrCode, query, query_as, quote_identifier, sql_tokens,
+    SandboxDenial, SandboxError, SandboxLimits, SqlTokenKind, SqliteLimit, Text, Value,
+    bindings::Style, error::PrimaryErrCode, limits, query, query_as, quote_identifier, sql_tokens,
 };
 
 /// Default maximum rows returned by [`ReadOnlySandbox::query`] and
@@ -32,14 +32,6 @@ const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Default timeout of a sandboxed query.
 pub const DEFAULT_SANDBOX_TIMEOUT: Duration = Duration::from_secs(10);
-/// Default `SQLITE_LIMIT_LENGTH` cap in bytes (16 MiB).
-pub const DEFAULT_SANDBOX_LIMIT_LENGTH: u32 = 16 * 1024 * 1024;
-/// Default `SQLITE_LIMIT_SQL_LENGTH` cap in bytes (64 KiB).
-pub const DEFAULT_SANDBOX_LIMIT_SQL_LENGTH: u32 = 64 * 1024;
-/// Default `SQLITE_LIMIT_EXPR_DEPTH` cap.
-pub const DEFAULT_SANDBOX_LIMIT_EXPR_DEPTH: u32 = 64;
-/// Default `SQLITE_LIMIT_COMPOUND_SELECT` cap.
-pub const DEFAULT_SANDBOX_LIMIT_COMPOUND_SELECT: u32 = 16;
 
 /// Built-in allowlist of safe read-only SQL scalar, operator, aggregate, and
 /// window functions.
@@ -113,7 +105,8 @@ const BUILTIN_ALLOWED_FUNCTIONS: &[&str] = &[
 const BUILTIN_ALLOWED_TABLE_FUNCTIONS: &[&str] = &["json_each", "json_tree"];
 
 /// Bounds and runtime limits for [`ReadOnlySandbox::query`] and
-/// [`fleet_query`].
+/// [`fleet_query`]. Each per-statement SQLite limit must be positive.
+/// A request above the ceiling in [`SandboxLimits`] uses the ceiling.
 #[derive(Debug, Clone)]
 pub struct SandboxQueryOptions {
     /// Maximum number of rows returned.
@@ -151,10 +144,10 @@ impl SandboxQueryOptions {
             max_rows: DEFAULT_SANDBOX_MAX_ROWS,
             max_bytes: DEFAULT_SANDBOX_MAX_BYTES,
             timeout: DEFAULT_SANDBOX_TIMEOUT,
-            limit_length: DEFAULT_SANDBOX_LIMIT_LENGTH,
-            limit_sql_length: DEFAULT_SANDBOX_LIMIT_SQL_LENGTH,
-            limit_expr_depth: DEFAULT_SANDBOX_LIMIT_EXPR_DEPTH,
-            limit_compound_select: DEFAULT_SANDBOX_LIMIT_COMPOUND_SELECT,
+            limit_length: limits::VALUE_BYTES,
+            limit_sql_length: limits::SQL_BYTES,
+            limit_expr_depth: limits::EXPR_DEPTH,
+            limit_compound_select: limits::COMPOUND_TERMS,
             cache_size_kib: -8192,
             immutable: false,
         }
@@ -293,6 +286,8 @@ pub struct ReadOnlySandbox {
     path: PathBuf,
     /// Open SQLite connection with `immutable=1`.
     immutable: bool,
+    /// Host policy for schema loading, trusted setup and caller SQL.
+    limits: SandboxLimits,
     /// Composed query surface for this sandbox.
     surface: QuerySurface,
 }
@@ -305,6 +300,7 @@ impl ReadOnlySandbox {
         Self {
             path: db.path().to_path_buf(),
             immutable: db.is_immutable(),
+            limits: SandboxLimits::default(),
             surface: db.query_surface(),
         }
     }
@@ -315,9 +311,18 @@ impl ReadOnlySandbox {
     pub fn from_surface(path: impl Into<PathBuf>, immutable: bool, surface: QuerySurface) -> Self {
         Self {
             path: path.into(),
+            limits: SandboxLimits::default(),
             immutable,
             surface,
         }
+    }
+
+    /// Set the host limits for queries and discovery. Select
+    /// [`SandboxLimits::ordinary_file`] for files without a known schema.
+    #[must_use]
+    pub const fn limits(mut self, limits: SandboxLimits) -> Self {
+        self.limits = limits;
+        self
     }
 
     /// Return the target database path.
@@ -364,8 +369,7 @@ impl ReadOnlySandbox {
             .filename(&self.path)
             .read_only(true)
             .immutable(self.immutable)
-            .defensive(true)
-            .trusted_schema(false)
+            .sandbox_limits(self.limits)
             .statement_timeout(options.timeout)
             .busy_timeout(options.timeout.min(DEFAULT_BUSY_TIMEOUT))
             .pragma("temp_store", "FILE")
@@ -388,6 +392,10 @@ impl ReadOnlySandbox {
         // The deadline of the query starts here, and the open of its
         // connection counts.
         let deadline = QueryDeadline::start(options.timeout);
+        // Bound the token scan and trusted setup before SQLite prepares SQL.
+        if sql.len() > StatementLimits::of(options).sql_length as usize {
+            return Err(rejected("SQL exceeds the sandbox byte limit"));
+        }
         validate_single_statement(sql)?;
         let conn = self.open_conn(options).await?;
         execute_on_sandbox_conn(conn, &self.surface, sql, params, options, deadline).await
@@ -1236,30 +1244,40 @@ struct StatementLimits {
 }
 
 impl StatementLimits {
-    /// Return the limits of `options`.
+    /// The caller can only reduce the sandbox ceilings.
     fn of(options: &SandboxQueryOptions) -> Self {
         Self {
-            length: options.limit_length,
-            sql_length: options.limit_sql_length,
-            expr_depth: options.limit_expr_depth,
-            compound_select: options.limit_compound_select,
+            length: options.limit_length.min(limits::VALUE_BYTES),
+            sql_length: options.limit_sql_length.min(limits::SQL_BYTES),
+            expr_depth: options.limit_expr_depth.min(limits::EXPR_DEPTH),
+            compound_select: options.limit_compound_select.min(limits::COMPOUND_TERMS),
         }
     }
 
-    /// Set these limits on `conn` and return the limits that it had.
-    async fn set(self, conn: &Connection) -> Result<Self> {
-        Ok(Self {
-            length: conn.set_limit(SqliteLimit::Length, self.length).await?,
-            sql_length: conn
-                .set_limit(SqliteLimit::SqlLength, self.sql_length)
-                .await?,
-            expr_depth: conn
-                .set_limit(SqliteLimit::ExprDepth, self.expr_depth)
-                .await?,
-            compound_select: conn
-                .set_limit(SqliteLimit::CompoundSelect, self.compound_select)
-                .await?,
-        })
+    /// Swap in the statement caps for either pass. A failed swap invalidates
+    /// the connection, so no query can run with a partial policy.
+    async fn set(mut self, conn: &Connection) -> Result<Self> {
+        for (kind, cap) in [
+            (SqliteLimit::Length, &mut self.length),
+            (SqliteLimit::SqlLength, &mut self.sql_length),
+            (SqliteLimit::ExprDepth, &mut self.expr_depth),
+            (SqliteLimit::CompoundSelect, &mut self.compound_select),
+        ] {
+            if *cap == 0 {
+                return Err(Error::Configuration(format!(
+                    "sandbox limit {kind:?} must be positive"
+                )));
+            }
+            let previous = conn.set_limit(kind, *cap).await?;
+            let actual = conn.limit(kind).await?;
+            if actual != *cap {
+                return Err(Error::Configuration(format!(
+                    "sandbox limit {kind:?} requested {cap}, SQLite applied {actual}"
+                )));
+            }
+            *cap = previous;
+        }
+        Ok(self)
     }
 }
 
@@ -1310,10 +1328,10 @@ async fn try_names_pass(
     views: &[ViewShape],
 ) -> Result<Result<()>> {
     replace_views_with_stubs(conn, views).await?;
-    let unbounded = StatementLimits::of(options).set(conn).await?;
+    let setup = StatementLimits::of(options).set(conn).await?;
     let compiled = compile_one_statement(conn, policy, sql, last_denial, deadline).await;
     conn.clear_authorizer().await?;
-    unbounded.set(conn).await?;
+    setup.set(conn).await?;
     Ok(compiled?.map(|_columns| ()))
 }
 
@@ -1534,7 +1552,6 @@ async fn check_statement(
     let max_variable = conn.limit(SqliteLimit::VariableNumber).await?;
     let cte_defs = inspect_statement(sql, max_variable)?;
     reject_colliding_cte_names(&cte_defs, &surface.allowed_views, &schema.temp_views)?;
-    conn.set_limit(SqliteLimit::Attached, 0).await?;
     let policy = |pass| {
         AuthorizerPolicy::from_surface_for_query(
             surface,

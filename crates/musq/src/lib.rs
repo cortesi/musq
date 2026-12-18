@@ -48,6 +48,7 @@ mod executor;
 pub mod expr;
 /// Row decoding support.
 mod from_row;
+mod limits;
 /// Logging utilities.
 mod logger;
 /// Connection options and configuration.
@@ -84,10 +85,10 @@ pub use crate::{
     bindings::SandboxBindings,
     conditions::Conditions,
     database::{
-        Database, DatabaseOptions, DatabaseRegistry, Module, ModuleMount, ModuleRecord,
+        Database, DatabaseOptions, DatabaseRegistry, DdlScope, Module, ModuleMount, ModuleRecord,
         QuerySurface, ReadOnlySandbox, SandboxColumnInfo, SandboxPrepareHook, SandboxQueryOptions,
-        SandboxQueryResult, SandboxTableInfo, SandboxTableSchema, ViewMetadata, ensure_no_live_wal,
-        fleet_query, validate_single_statement,
+        SandboxQueryResult, SandboxTableInfo, SandboxTableSchema, SchemaCatalog, ViewMetadata,
+        ensure_no_live_wal, fleet_query, validate_single_statement,
     },
     encode::Null,
     error::{
@@ -97,6 +98,7 @@ pub use crate::{
     executor::Execute,
     expr::Expr,
     from_row::{AllNull, FromRow},
+    limits::SandboxLimits,
     musq::{AutoVacuum, JournalMode, LockingMode, Musq, Synchronous},
     pool::{Pool, PoolConnection, PoolStats},
     query::{

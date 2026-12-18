@@ -207,15 +207,15 @@ fn run_migrate<'a, M: Module + 'static>(
 /// Row loaded from `sqlite_schema` for prefix and target-table ownership
 /// checks.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct SchemaObject {
+pub(super) struct SchemaObject {
     /// SQLite object type (`table`, `index`, `view`, or `trigger`).
-    obj_type: String,
+    pub(super) obj_type: String,
     /// SQLite object name.
-    name: String,
+    pub(super) name: String,
     /// Owning table name (`sqlite_schema.tbl_name`).
-    tbl_name: String,
+    pub(super) tbl_name: String,
     /// Original DDL SQL recorded by SQLite (if any).
-    sql: Option<String>,
+    pub(super) sql: Option<String>,
 }
 
 /// Raw row fetched from `_musq_modules`.
@@ -594,7 +594,7 @@ fn schema_object_key(obj: &SchemaObject) -> (String, String) {
 
 /// Verify that `obj` belongs to `prefix` (or is an allowed SQLite-internal
 /// object).
-fn check_object_ownership(
+pub(super) fn check_object_ownership(
     module_id: &str,
     prefix: &str,
     obj: &SchemaObject,
@@ -683,7 +683,7 @@ fn prefixes_overlap(left: &str, right: &str) -> bool {
 
 /// Return `true` when `value` starts with `prefix`, comparing ASCII bytes
 /// case-insensitively.
-fn starts_with_ascii_ci(value: &str, prefix: &str) -> bool {
+pub(super) fn starts_with_ascii_ci(value: &str, prefix: &str) -> bool {
     value
         .as_bytes()
         .get(..prefix.len())

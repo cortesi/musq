@@ -1437,6 +1437,21 @@ pub enum DbStatusKind {
     TempBufferSpill,
 }
 
+/// Objects to compare with trusted declarations.
+#[derive(Clone, Copy, Debug)]
+pub enum DdlScope<'a> {
+    /// Check the complete main schema, including host metadata.
+    Database,
+    /// Check a registered module, its views and all attached indexes and
+    /// triggers.
+    Module {
+        /// Exact registry identifier.
+        id: &'a str,
+        /// Namespace from the host's module declaration.
+        table_prefix: &'a str,
+    },
+}
+
 /// Errors encountered while decoding values.
 #[derive(Debug, Display, std::error::Error)]
 pub enum DecodeError {
@@ -2766,6 +2781,11 @@ impl ReadOnlySandbox {
     #[must_use]
     pub const fn is_immutable(&self) -> bool;
 
+    /// Set the host limits for queries and discovery. Select
+    /// [`SandboxLimits::ordinary_file`] for files without a known schema.
+    #[must_use]
+    pub const fn limits(self, limits: SandboxLimits) -> Self;
+
     /// Create a [`ReadOnlySandbox`] for `db`, unioning the [`QuerySurface`] of
     /// every mounted or registered module on `db`.
     #[must_use]
@@ -2925,6 +2945,53 @@ pub enum SandboxError {
     InvalidParameter(String),
 }
 
+/// SQLite limits for every connection of a [`crate::ReadOnlySandbox`].
+///
+/// The host selects these limits before discovery. All fields must be
+/// positive. The connection fails to open if SQLite cannot apply a value.
+/// [`Self::default`] accommodates application databases. Use
+/// [`Self::ordinary_file`] for a file with no known application schema.
+///
+/// Both profiles forbid attachments. They allow 16 MiB per value or row,
+/// 64 expression levels and 16 compound SELECT terms. Trusted setup can
+/// submit 512 KiB of SQL in one batch to create or restore TEMP views.
+/// Each caller statement is limited to 64 KiB. [`crate::SandboxQueryOptions`]
+/// can lower the caller's limits.
+///
+/// SQLite counts loaded objects in each schema separately. SQLite 3.55
+/// skips persistent triggers when it reads a read-only file. The trigger
+/// limit applies where SQLite parses trigger definitions, including TEMP.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SandboxLimits {
+    /// Objects per schema, including SQLite's catalog and implicit indexes.
+    /// Default is 1024.
+    pub schema_objects: u32,
+    /// Statements in one trigger body. Default is 8.
+    pub trigger_steps: u32,
+    /// Columns in a table, index, view or result. Default is 256.
+    pub columns: u32,
+    /// SQLite parser stack depth. Default is 256.
+    pub parser_depth: u32,
+    /// SQLite's CTE expansion limit, which counts cursors during preparation.
+    /// Default is 64.
+    pub ctes: u32,
+    /// Highest parameter index. Default is 256.
+    pub variables: u32,
+    /// Arguments per function call. Default is 64.
+    pub function_args: u32,
+    /// Bytes in a LIKE or GLOB pattern. Default is 4096.
+    pub like_pattern_bytes: u32,
+    /// Compiled virtual machine instructions per statement. Default is 32768.
+    pub vdbe_ops: u32,
+}
+
+impl SandboxLimits {
+    /// Limit each schema to 512 objects and each trigger to four steps.
+    /// Keep the application profile's other limits.
+    #[must_use]
+    pub fn ordinary_file() -> Self;
+}
+
 /// Async pre-authorizer connection hook executed on a fresh read-only sandbox
 /// connection before `TEMP` views, limits, and the SQLite authorizer are
 /// installed.
@@ -2937,7 +3004,8 @@ pub type SandboxPrepareHook = Arc<
 >;
 
 /// Bounds and runtime limits for [`ReadOnlySandbox::query`] and
-/// [`fleet_query`].
+/// [`fleet_query`]. Each per-statement SQLite limit must be positive.
+/// A request above the ceiling in [`SandboxLimits`] uses the ceiling.
 #[derive(Clone, Debug, Default)]
 pub struct SandboxQueryOptions {
     /// Maximum number of rows returned.
@@ -3039,6 +3107,28 @@ pub struct SandboxTableSchema {
     pub columns: Vec<SandboxColumnInfo>,
     /// `CREATE VIEW ...` SQL recorded in `temp.sqlite_schema`.
     pub sql: String,
+}
+
+/// Physical inventory of one main database snapshot.
+///
+/// The inventory is private. Stored SQL and module records are untrusted data.
+/// A successful comparison does not grant access to any table.
+pub struct SchemaCatalog {/* private fields */}
+
+impl SchemaCatalog {
+    /// Pin the main database and inspect it before installing temporary views.
+    ///
+    /// Start a deferred transaction on a dedicated hardened read connection.
+    /// Configure SQLite limits and keep trusted virtual table modules available
+    /// before this call. Keep the transaction open through the dependent reads.
+    pub async fn read(tx: &mut Transaction<&mut Connection>) -> crate::Result<Self>;
+
+    /// Compare the selected schema with a script from the trusted host.
+    ///
+    /// Execute the script only in a fresh private memory database. Never supply
+    /// SQL read from the file. The host chooses the expected version. Changes
+    /// to comments and whitespace between tokens are permitted.
+    pub async fn verify_ddl(&self, scope: DdlScope<'_>, trusted_ddl: &str) -> crate::Result<()>;
 }
 
 /// A token with its original spelling and byte offset.
@@ -3179,6 +3269,12 @@ pub enum SqliteLimit {
     WorkerThreads,
     /// Maximum depth of the SQLite parser stack (`SQLITE_LIMIT_PARSER_DEPTH`).
     ParserDepth,
+    /// Maximum objects in each schema (`SQLITE_LIMIT_SCHEMA`).
+    Schema,
+    /// Maximum statements in a trigger body (`SQLITE_LIMIT_TRIGGER_STEPS`).
+    TriggerSteps,
+    /// CTE expansion limit (`SQLITE_LIMIT_CTES`).
+    Ctes,
 }
 
 /// Runtime identity and compile options for the bundled SQLite library.

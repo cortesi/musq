@@ -15,7 +15,7 @@ use libsqlite3_sys::{
 };
 
 use crate::{
-    Error, Musq, Result,
+    Error, Musq, Result, SandboxLimits,
     sqlite::{
         connection::{ConnectionState, LogSettings, StatementCache, handle::ConnectionHandle},
         ffi,
@@ -46,6 +46,8 @@ pub struct EstablishParams {
     trusted_schema: bool,
     /// Whether SQLite defensive mode is enabled.
     defensive: bool,
+    /// Limits to install before running the first pragma.
+    sandbox_limits: Option<SandboxLimits>,
     /// Optional per-statement runtime limit.
     pub(crate) statement_timeout: Option<Duration>,
     /// Thread name for connection worker.
@@ -133,6 +135,7 @@ impl EstablishParams {
             double_quoted_strings: options.double_quoted_strings,
             trusted_schema: options.trusted_schema,
             defensive: options.defensive,
+            sandbox_limits: options.sandbox_limits,
             statement_timeout: options.statement_timeout,
             thread_name: (options.thread_name)(THREAD_ID.fetch_add(1, Ordering::AcqRel)),
             command_channel_size: options.command_channel_size,
@@ -147,9 +150,6 @@ impl EstablishParams {
     /// [`sqlite3_busy_timeout`]. If the duration exceeds `i32::MAX`
     /// milliseconds, it is clamped to `i32::MAX`.
     pub(crate) fn establish(&self) -> Result<ConnectionState> {
-        #[cfg(feature = "vec")]
-        ffi::register_vec()?;
-
         let mut handle = null_mut();
 
         // <https://www.sqlite.org/c3ref/open.html>
@@ -214,6 +214,14 @@ impl EstablishParams {
             };
         }
 
+        if let Some(limits) = self.sandbox_limits {
+            configure_sandbox(&handle, limits)?;
+        } else {
+            #[cfg(feature = "vec")]
+            // SAFETY: this new connection belongs to the driver.
+            unsafe { ffi::register_vec(handle.as_ptr()) }.map_err(Error::from)?;
+        }
+
         // SAFETY: `handle` is a newly opened live connection.
         unsafe { register_all(handle.as_ptr(), &self.functions, &self.collations) }?;
 
@@ -224,6 +232,30 @@ impl EstablishParams {
             log_settings: self.log_settings,
         })
     }
+}
+
+/// SQLite can read the schema as early as the first connection pragma.
+/// A limit above the compiled maximum is silently clamped, so check each one.
+fn configure_sandbox(handle: &ConnectionHandle, limits: SandboxLimits) -> Result<()> {
+    // SAFETY: the worker exclusively owns this open handle.
+    unsafe { ffi::disable_extension_loading(handle.as_ptr()) }.map_err(Error::from)?;
+    set_db_config_flag(handle, ffi::DbConfigIntOp::EnableLoadExtension, false)?;
+    set_db_config_flag(handle, ffi::DbConfigIntOp::EnableView, false)?;
+    set_db_config_flag(handle, ffi::DbConfigIntOp::EnableTrigger, false)?;
+    for (kind, requested) in limits.settings()? {
+        let code = kind.as_sqlite_code();
+        // SAFETY: the worker owns the handle and code is a SQLite limit id.
+        let actual = unsafe {
+            ffi::limit(handle.as_ptr(), code, requested);
+            ffi::limit(handle.as_ptr(), code, -1)
+        };
+        if actual != requested {
+            return Err(Error::Configuration(format!(
+                "sandbox limit {kind:?} requested {requested}, SQLite applied {actual}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Percent-encode reserved SQLite URI characters in a filesystem path so

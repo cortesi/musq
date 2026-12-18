@@ -13,7 +13,7 @@ use indexmap::IndexMap;
 use log::LevelFilter;
 
 use crate::{
-    FunctionFlags, Result, Value,
+    FunctionFlags, Result, SandboxLimits, Value,
     debugfn::DebugFn,
     logger::LogSettings,
     pool,
@@ -119,6 +119,8 @@ pub struct Musq {
     /// Prepared statement cache capacity.
     pub(crate) statement_cache_capacity: usize,
 
+    /// Apply the host's sandbox policy before SQLite can read the schema.
+    pub(crate) sandbox_limits: Option<SandboxLimits>,
     /// SQLite parser stack depth limit.
     pub(crate) parser_depth_limit: Option<u32>,
 
@@ -230,6 +232,7 @@ impl Musq {
             command_channel_size: 50,
             row_channel_size: 50,
             statement_cache_capacity: DEFAULT_CAPACITY,
+            sandbox_limits: None,
             parser_depth_limit: None,
             optimize_on_close: false,
             pool_acquire_timeout: Duration::from_secs(30),
@@ -514,6 +517,13 @@ impl Musq {
     pub fn defensive(mut self, on: bool) -> Self {
         self.defensive = on;
         self
+    }
+
+    /// Use the same hardened setup for readers and for the in-memory schema
+    /// verifier.
+    pub(crate) fn sandbox_limits(mut self, limits: SandboxLimits) -> Self {
+        self.sandbox_limits = Some(limits);
+        self.defensive(true).trusted_schema(false)
     }
 
     /// Cancel a statement that runs longer than `timeout`.
