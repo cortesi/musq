@@ -20,6 +20,7 @@ use crate::{
         connection::{ConnectionState, LogSettings, StatementCache, handle::ConnectionHandle},
         ffi,
         function::{RegisteredCollation, RegisteredFunction, register_all},
+        quota,
     },
 };
 
@@ -102,11 +103,18 @@ impl EstablishParams {
             query_params.push("immutable=true".into())
         }
 
+        if options.sandbox_work.is_some() && options.vfs.is_some() {
+            return Err(Error::Configuration(
+                "a sandbox owns its temporary file system".into(),
+            ));
+        }
         if let Some(vfs) = &options.vfs {
             query_params.push(format!("vfs={vfs}"))
         }
 
-        if !query_params.is_empty() {
+        // SQLite can parse file: URIs even without SQLITE_OPEN_URI. A
+        // caller-supplied vfs parameter would override the worker's VFS.
+        if !query_params.is_empty() || options.sandbox_work.is_some() {
             let encoded = encode_sqlite_uri_path(&filename);
             filename = format!("file:{encoded}?{}", query_params.join("&"));
             flags |= libsqlite3_sys::SQLITE_OPEN_URI;
@@ -155,11 +163,21 @@ impl EstablishParams {
     pub(crate) fn establish(&self) -> Result<ConnectionState> {
         let mut handle = null_mut();
 
+        let vfs = if let Some(work) = &self.sandbox_work {
+            quota::install(work.clone())
+                .ok_or_else(|| {
+                    Error::Configuration("private SQLite temporary storage is unavailable".into())
+                })?
+                .as_ptr()
+        } else {
+            null()
+        };
+
         // <https://www.sqlite.org/c3ref/open.html>
         // SAFETY: `filename` is a valid CString; `handle` is a local
-        // out-parameter.
+        // out-parameter and vfs is null or a static C string.
         let open_res =
-            unsafe { ffi::open_v2(self.filename.as_ptr(), &mut handle, self.open_flags, null()) };
+            unsafe { ffi::open_v2(self.filename.as_ptr(), &mut handle, self.open_flags, vfs) };
 
         if let Err(e) = open_res {
             // handle is already closed inside `open_v2`
@@ -176,6 +194,18 @@ impl EstablishParams {
 
         // SAFE: tested for NULL just above and open_v2 succeeded
         let handle = unsafe { ConnectionHandle::new(handle) };
+
+        if self.sandbox_work.is_some() {
+            // An auxiliary sorter thread has no connection-local owner.
+            // SAFETY: the connection belongs to this worker and is still idle.
+            unsafe {
+                ffi::limit(
+                    handle.as_ptr(),
+                    libsqlite3_sys::SQLITE_LIMIT_WORKER_THREADS,
+                    0,
+                )
+            };
+        }
 
         // Configure a busy timeout
         // This causes SQLite to automatically sleep in increasing intervals

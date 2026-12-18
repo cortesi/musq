@@ -33,7 +33,10 @@ pub struct SandboxWorkLimits {
     pub memory_bytes: u64,
     /// Live cache key and value bytes, plus entry charges. Default is 4 MiB.
     pub cache_bytes: u64,
-    /// Private SQLite temporary storage. Default is 64 MiB.
+    /// Backing storage for temporary tables, journals, transient indexes
+    /// and sorts. Each file consumes a whole 4 KiB block for a partial page.
+    /// This excludes SQLite's own page caches, statement buffers and
+    /// in-memory sort runs. Default is 64 MiB.
     pub temp_bytes: u64,
 }
 
@@ -153,6 +156,8 @@ pub struct SandboxWorkCounters {
     pub output_bytes: u64,
     /// Scratch bytes currently reserved.
     pub memory_bytes: u64,
+    /// Temporary storage currently reserved, in whole blocks.
+    pub temp_bytes: u64,
     /// Cache bytes currently reserved.
     pub cache_bytes: u64,
 }
@@ -195,6 +200,8 @@ struct Budget {
     output: AtomicU64,
     /// Live scratch reservations.
     memory: Arc<AtomicU64>,
+    /// Shared backing storage for anonymous SQLite files.
+    temp: AtomicU64,
     /// Live cache reservations.
     retained: Arc<AtomicU64>,
     /// Query-local values. Clear before changing source or statement.
@@ -229,6 +236,7 @@ impl SandboxWork {
             input: AtomicU64::default(),
             output: AtomicU64::default(),
             memory: Arc::default(),
+            temp: AtomicU64::default(),
             retained: Arc::default(),
             cache: Mutex::default(),
         }))
@@ -248,6 +256,7 @@ impl SandboxWork {
             input_bytes: self.0.input.load(Ordering::Relaxed),
             output_bytes: self.0.output.load(Ordering::Relaxed),
             memory_bytes: self.0.memory.load(Ordering::Relaxed),
+            temp_bytes: self.0.temp.load(Ordering::Relaxed),
             cache_bytes: self.0.retained.load(Ordering::Relaxed),
         }
     }
@@ -296,6 +305,29 @@ impl SandboxWork {
     /// error or waking arbitrary Rust code through a C stack frame.
     pub(crate) fn exhaust(&self, resource: WorkResource) {
         self.0.stop.get_or_init(|| Stop::Exhausted(resource));
+    }
+
+    /// Charge backing storage before an xWrite or xTruncate. The VFS
+    /// cannot construct an error or wake user code in the SQLite callback.
+    pub(crate) fn acquire_temp(&self, bytes: u64) -> bool {
+        let limit = self.0.limits.temp_bytes;
+        if self
+            .0
+            .temp
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                used.checked_add(bytes).filter(|next| *next <= limit)
+            })
+            .is_err()
+        {
+            self.exhaust(WorkResource::TempBytes);
+            return false;
+        }
+        true
+    }
+
+    /// Release the charge after shrinking or closing a temporary file.
+    pub(crate) fn release_temp(&self, bytes: u64) {
+        self.0.temp.fetch_sub(bytes, Ordering::Relaxed);
     }
 
     /// Refuse a failed reservation.

@@ -532,7 +532,8 @@ impl Musq {
     /// Carry one operation through initial pragmas and all subsequent commands.
     pub(crate) fn sandbox_work(mut self, work: &crate::SandboxWork) -> Self {
         self.sandbox_work = Some(work.clone());
-        self
+        // FILE sends spills through our bounded in-memory VFS.
+        self.pragma("temp_store", "FILE")
     }
 
     /// Cancel a statement that runs longer than `timeout`.

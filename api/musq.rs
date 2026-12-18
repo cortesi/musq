@@ -3217,6 +3217,8 @@ pub struct SandboxWorkCounters {
     pub output_bytes: u64,
     /// Scratch bytes currently reserved.
     pub memory_bytes: u64,
+    /// Temporary storage currently reserved, in whole blocks.
+    pub temp_bytes: u64,
     /// Cache bytes currently reserved.
     pub cache_bytes: u64,
 }
@@ -3236,7 +3238,10 @@ pub struct SandboxWorkLimits {
     pub memory_bytes: u64,
     /// Live cache key and value bytes, plus entry charges. Default is 4 MiB.
     pub cache_bytes: u64,
-    /// Private SQLite temporary storage. Default is 64 MiB.
+    /// Backing storage for temporary tables, journals, transient indexes
+    /// and sorts. Each file consumes a whole 4 KiB block for a partial page.
+    /// This excludes SQLite's own page caches, statement buffers and
+    /// in-memory sort runs. Default is 64 MiB.
     pub temp_bytes: u64,
 }
 

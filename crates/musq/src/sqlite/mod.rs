@@ -33,3 +33,6 @@ pub mod statement;
 mod type_info;
 /// SQLite value container and accessors.
 pub mod value;
+
+/// Bounded temporary files for restricted connections.
+mod quota;

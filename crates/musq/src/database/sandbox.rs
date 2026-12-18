@@ -414,7 +414,6 @@ impl ReadOnlySandbox {
             .sandbox_work(work)
             .statement_timeout(options.timeout)
             .busy_timeout(work.remaining().min(DEFAULT_BUSY_TIMEOUT))
-            .pragma("temp_store", "FILE")
             .pragma("cache_size", &options.cache_size_kib.to_string())
             .pragma("mmap_size", "0");
 
