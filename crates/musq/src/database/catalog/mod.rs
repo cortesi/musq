@@ -1,11 +1,11 @@
 //! Inventory of a pinned main schema. Only the host can supply executable DDL.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::Path};
 
 use super::module::{self, SchemaObject};
 use crate::{
-    Connection, Error, Musq, Result, SandboxError, SandboxLimits, SqliteLimit, Transaction,
-    TransactionBehavior, TxnState, query, query_as, sql_tokens,
+    Connection, Error, Musq, Result, SandboxError, SandboxLimits, Transaction, TransactionBehavior,
+    TxnState, query, query_as, query_scalar, sql_tokens,
 };
 
 /// SQLite metadata for tables, keys and indexes.
@@ -13,9 +13,9 @@ pub(super) mod table;
 #[cfg(test)]
 mod tests;
 
-/// Maximum combined size of all stored SQL, in bytes.
+/// Maximum combined bytes in the stored schema rows and in a trusted script.
 const SCHEMA_BYTES: usize = 512 * 1024;
-/// Maximum size of a single stored declaration, in bytes.
+/// Maximum bytes in a stored row, including type, name, target and SQL.
 const DECLARATION_BYTES: usize = 64 * 1024;
 /// Maximum number of registered owners in a catalog.
 const MAX_OWNERS: usize = 1024;
@@ -49,6 +49,8 @@ pub(super) struct RegisteredModule {
 /// The inventory is private. Stored SQL and module records are untrusted data.
 /// A successful comparison does not grant access to any table.
 pub struct SchemaCatalog {
+    /// Verified before inventory. Apply the same profile to trusted DDL.
+    limits: SandboxLimits,
     /// Tables and views keyed by their SQLite names.
     pub(super) tables: BTreeMap<String, table::Table>,
     /// Stored declarations including triggers and implicit indexes.
@@ -58,11 +60,28 @@ pub struct SchemaCatalog {
 }
 
 impl SchemaCatalog {
+    /// Open a dedicated read-only file connection for trusted catalog work.
+    ///
+    /// SQLite applies the limits before reading the schema. Use
+    /// [`SandboxLimits::ordinary_file`] for files without a known host schema.
+    /// Begin a transaction with [`Connection::begin`] and pass it to
+    /// [`Self::read`]. Never give this connection to a sandbox caller.
+    pub async fn open_reader(path: impl AsRef<Path>, limits: SandboxLimits) -> Result<Connection> {
+        Connection::connect_with(
+            &Musq::new()
+                .filename(path)
+                .read_only(true)
+                .sandbox_limits(limits)
+                .default_transaction_behavior(TransactionBehavior::Deferred),
+        )
+        .await
+    }
+
     /// Pin the main database and inspect it before installing temporary views.
     ///
-    /// Start a deferred transaction on a dedicated hardened read connection.
-    /// Configure SQLite limits and keep trusted virtual table modules available
-    /// before this call. Keep the transaction open through the dependent reads.
+    /// Use the transaction from [`Self::open_reader`] for all dependent reads.
+    /// A connection without the opening profile or with changed limits is
+    /// refused.
     pub async fn read(tx: &mut Transaction<&mut Connection>) -> Result<Self> {
         Self::read_pinned(tx).await
     }
@@ -71,11 +90,13 @@ impl SchemaCatalog {
     pub(super) async fn read_pinned(conn: &Connection) -> Result<Self> {
         // SQLite skips persistent triggers on a read-only open. Count their
         // stored declarations against the same limit as loaded objects.
-        let max_objects =
-            usize::try_from(conn.limit(SqliteLimit::Schema).await?).map_err(|_| too_large())?;
+        let limits = checked_limits(conn).await?;
+        let max_objects = usize::try_from(limits.schema_objects).map_err(|_| too_large())?;
         let (count, total, largest): (usize, usize, usize) = query_as(
-            "SELECT count(*), coalesce(sum(octet_length(sql)), 0), coalesce(max(octet_length(sql)), 0)
-             FROM (SELECT sql FROM main.sqlite_schema LIMIT ?)",
+            "SELECT count(*), coalesce(sum(bytes), 0), coalesce(max(bytes), 0)
+             FROM (SELECT coalesce(octet_length(type), 0) + coalesce(octet_length(name), 0)
+                        + coalesce(octet_length(tbl_name), 0) + coalesce(octet_length(sql), 0) AS bytes
+                   FROM main.sqlite_schema LIMIT ?)",
         )
         .bind(max_objects)
         .fetch_one(conn)
@@ -96,6 +117,7 @@ impl SchemaCatalog {
         }
         let modules = registry(conn, &objects).await?;
         let catalog = Self {
+            limits,
             tables,
             objects,
             modules,
@@ -138,8 +160,7 @@ impl SchemaCatalog {
                 return Err(reject("module ownership mismatch"));
             }
         }
-        let mut conn =
-            Connection::connect_with(&Musq::new().sandbox_limits(SandboxLimits::default())).await?;
+        let mut conn = Connection::connect_with(&Musq::new().sandbox_limits(self.limits)).await?;
         query(trusted_ddl).execute(&conn).await?;
         let mut tx = conn.begin_with(TransactionBehavior::Deferred).await?;
         let expected = Self::read(&mut tx).await?;
@@ -192,6 +213,29 @@ impl DdlScope<'_> {
                 && module::starts_with_ascii_ci(&obj.tbl_name, "v_")
                 && module::starts_with_ascii_ci(&obj.tbl_name[2..], table_prefix))
     }
+}
+
+/// An ordinary connection can have loaded the schema before the host set
+/// limits. Require the profile from establishment and verify mutable settings.
+async fn checked_limits(conn: &Connection) -> Result<SandboxLimits> {
+    let limits = conn
+        .sandbox_limits
+        .ok_or_else(|| reject("catalog requires a hardened connection"))?;
+    for (kind, expected) in limits.settings()? {
+        if i64::from(conn.limit(kind).await?) != i64::from(expected) {
+            return Err(reject("catalog limits changed"));
+        }
+    }
+    let trusted: bool = query_scalar("PRAGMA trusted_schema")
+        .fetch_one(conn)
+        .await?;
+    let writable: bool = query_scalar("PRAGMA writable_schema")
+        .fetch_one(conn)
+        .await?;
+    if trusted || writable {
+        return Err(reject("catalog configuration changed"));
+    }
+    Ok(limits)
 }
 
 /// Read the declared objects in deterministic order before any pragma can

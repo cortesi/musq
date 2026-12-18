@@ -3127,11 +3127,22 @@ pub struct SandboxTableSchema {
 pub struct SchemaCatalog {/* private fields */}
 
 impl SchemaCatalog {
+    /// Open a dedicated read-only file connection for trusted catalog work.
+    ///
+    /// SQLite applies the limits before reading the schema. Use
+    /// [`SandboxLimits::ordinary_file`] for files without a known host schema.
+    /// Begin a transaction with [`Connection::begin`] and pass it to
+    /// [`Self::read`]. Never give this connection to a sandbox caller.
+    pub async fn open_reader(
+        path: impl AsRef<Path>,
+        limits: SandboxLimits,
+    ) -> crate::Result<Connection>;
+
     /// Pin the main database and inspect it before installing temporary views.
     ///
-    /// Start a deferred transaction on a dedicated hardened read connection.
-    /// Configure SQLite limits and keep trusted virtual table modules available
-    /// before this call. Keep the transaction open through the dependent reads.
+    /// Use the transaction from [`Self::open_reader`] for all dependent reads.
+    /// A connection without the opening profile or with changed limits is
+    /// refused.
     pub async fn read(tx: &mut Transaction<&mut Connection>) -> crate::Result<Self>;
 
     /// Compare the selected schema with a script from the trusted host.

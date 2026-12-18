@@ -92,6 +92,9 @@ pub struct BackupReport {
 /// close, it is recommended to explicitly call the [`Connection::close`]
 /// method.
 pub struct Connection {
+    /// Profile checked before the first schema read, absent on ordinary
+    /// connections.
+    pub(crate) sandbox_limits: Option<crate::SandboxLimits>,
     /// Optimize-on-close behavior.
     optimize_on_close: bool,
     /// Background worker thread.
@@ -133,6 +136,7 @@ impl Connection {
         let params = EstablishParams::from_options(options)?;
         let worker = ConnectionWorker::establish(params).await?;
         Ok(Self {
+            sandbox_limits: options.sandbox_limits,
             optimize_on_close: options.optimize_on_close,
             worker,
             row_channel_size: options.row_channel_size,

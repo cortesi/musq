@@ -147,19 +147,48 @@ pub struct Term {
     pub key: bool,
 }
 
-/// Refuse unknown modules before table_list can ask them to connect. SQLite
-/// stores CREATE VIRTUAL TABLE without a schema name or IF NOT EXISTS.
-fn virtual_table(obj: &SchemaObject) -> Result<bool> {
-    let mut tokens = sql_tokens(obj.sql.as_deref().ok_or_else(invalid)?);
-    if !tokens
-        .nth(1)
-        .transpose()?
-        .is_some_and(|token| token.text.eq_ignore_ascii_case("VIRTUAL"))
-    {
+/// Validate the stored kind before any pragma can connect a virtual table.
+/// SQLite strips the schema qualifier and IF NOT EXISTS from stored SQL.
+fn is_fts5(obj: &SchemaObject) -> Result<bool> {
+    let mismatch = || reject("inconsistent schema declaration");
+    let Some(sql) = obj.sql.as_deref() else {
+        if obj.obj_type == "index" && obj.name.starts_with("sqlite_autoindex_") {
+            return Ok(false);
+        }
+        return Err(mismatch());
+    };
+    let mut tokens = sql_tokens(sql);
+    let mut keyword = || {
+        tokens
+            .next()
+            .transpose()?
+            .map(|t| t.text)
+            .ok_or_else(mismatch)
+    };
+    if !keyword()?.eq_ignore_ascii_case("create") {
+        return Err(mismatch());
+    }
+    let mut kind = keyword()?;
+    let virtual_table = kind.eq_ignore_ascii_case("virtual");
+    if virtual_table || kind.eq_ignore_ascii_case("unique") {
+        let required = if virtual_table { "table" } else { "index" };
+        kind = keyword()?;
+        if !kind.eq_ignore_ascii_case(required) {
+            return Err(mismatch());
+        }
+    }
+    if !kind.eq_ignore_ascii_case(&obj.obj_type) {
+        return Err(mismatch());
+    }
+    if !virtual_table {
         return Ok(false);
     }
+    let _name = keyword()?;
+    if !keyword()?.eq_ignore_ascii_case("using") {
+        return Err(mismatch());
+    }
     let module = tokens
-        .nth(3)
+        .next()
         .transpose()?
         .and_then(|token| token.identifier());
     if !module.is_some_and(|name| name.eq_ignore_ascii_case("fts5")) {
@@ -180,7 +209,7 @@ pub(super) async fn inventory(
         if matches!(obj.obj_type.as_str(), "table" | "view") && !declared.insert(&obj.name) {
             return Err(invalid());
         }
-        if obj.obj_type == "table" && virtual_table(obj)? {
+        if is_fts5(obj)? {
             virtuals.insert(&obj.name, Vec::new());
         }
     }
@@ -229,6 +258,14 @@ pub(super) async fn inventory(
     }
     if !declared.is_empty() {
         return Err(invalid());
+    }
+    for obj in objects.iter().filter(|obj| obj.sql.is_none()) {
+        let index = tables
+            .get(&obj.tbl_name)
+            .and_then(|table| table.indexes.get(&obj.name));
+        if !index.is_some_and(|index| index.origin != Origin::Created) {
+            return Err(invalid());
+        }
     }
     Ok(tables)
 }
