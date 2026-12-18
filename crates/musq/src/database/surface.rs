@@ -39,9 +39,6 @@ pub struct QuerySurface {
     pub temp_views: Vec<String>,
     /// Allowlisted `TEMP` view names exposed to sandboxed queries.
     pub allowed_views: Vec<String>,
-    /// Base table names in `main` permitted solely for SQLite's `count(*)`
-    /// single-table flattener probe (`arg2 == ""`).
-    pub count_only_tables: Vec<String>,
     /// Extra SQL scalar or aggregate function names allowlisted alongside the
     /// built-in safe read-only function set.
     pub allowed_functions: Vec<String>,
@@ -57,7 +54,6 @@ impl Debug for QuerySurface {
         f.debug_struct("QuerySurface")
             .field("temp_views", &self.temp_views.len())
             .field("allowed_views", &self.allowed_views)
-            .field("count_only_tables", &self.count_only_tables)
             .field("allowed_functions", &self.allowed_functions)
             .field("prepare_hooks", &self.prepare_hooks.len())
             .field("view_metadata", &self.view_metadata)
@@ -78,7 +74,6 @@ impl QuerySurface {
     pub fn is_empty(&self) -> bool {
         self.temp_views.is_empty()
             && self.allowed_views.is_empty()
-            && self.count_only_tables.is_empty()
             && self.allowed_functions.is_empty()
             && self.prepare_hooks.is_empty()
             && self.view_metadata.is_empty()
@@ -193,32 +188,6 @@ impl QuerySurface {
             .map(String::as_str)
     }
 
-    /// Allow SQLite's `count(*)` flattener probe on base table `name` in
-    /// `main`.
-    ///
-    /// The table must have no column with an empty name. The sandbox cannot
-    /// tell the read of such a column from a count, so it refuses each query
-    /// of a surface that has such a count-only table.
-    #[must_use]
-    pub fn with_count_only_table(mut self, name: impl Into<String>) -> Self {
-        push_unique_ascii_ci(&mut self.count_only_tables, name.into());
-        self
-    }
-
-    /// Allow SQLite's `count(*)` flattener probe on every base table in
-    /// `names`.
-    #[must_use]
-    pub fn with_count_only_tables<I, S>(mut self, names: I) -> Self
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
-    {
-        for name in names {
-            push_unique_ascii_ci(&mut self.count_only_tables, name.into());
-        }
-        self
-    }
-
     /// Allow sandboxed queries to invoke SQL function `name`.
     #[must_use]
     pub fn with_allowed_function(mut self, name: impl Into<String>) -> Self {
@@ -285,9 +254,6 @@ impl QuerySurface {
         self.temp_views.extend(other.temp_views.iter().cloned());
         for view in &other.allowed_views {
             push_unique_ascii_ci(&mut self.allowed_views, view.clone());
-        }
-        for table in &other.count_only_tables {
-            push_unique_ascii_ci(&mut self.count_only_tables, table.clone());
         }
         for func in &other.allowed_functions {
             push_unique_ascii_ci(&mut self.allowed_functions, func.clone());

@@ -2614,9 +2614,6 @@ pub struct QuerySurface {
     pub temp_views: Vec<String>,
     /// Allowlisted `TEMP` view names exposed to sandboxed queries.
     pub allowed_views: Vec<String>,
-    /// Base table names in `main` permitted solely for SQLite's `count(*)`
-    /// single-table flattener probe (`arg2 == ""`).
-    pub count_only_tables: Vec<String>,
     /// Extra SQL scalar or aggregate function names allowlisted alongside the
     /// built-in safe read-only function set.
     pub allowed_functions: Vec<String>,
@@ -2705,23 +2702,6 @@ impl QuerySurface {
     /// Allow sandboxed queries to read every `TEMP` view in `names`.
     #[must_use]
     pub fn with_allowed_views<I, S>(self, names: I) -> Self
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<String>;
-
-    /// Allow SQLite's `count(*)` flattener probe on base table `name` in
-    /// `main`.
-    ///
-    /// The table must have no column with an empty name. The sandbox cannot
-    /// tell the read of such a column from a count, so it refuses each query
-    /// of a surface that has such a count-only table.
-    #[must_use]
-    pub fn with_count_only_table(self, name: impl Into<String>) -> Self;
-
-    /// Allow SQLite's `count(*)` flattener probe on every base table in
-    /// `names`.
-    #[must_use]
-    pub fn with_count_only_tables<I, S>(self, names: I) -> Self
     where
         I: IntoIterator<Item = S>,
         S: Into<String>;

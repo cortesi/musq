@@ -56,7 +56,6 @@ mod tests {
             QuerySurface::new()
                 .with_temp_view("CREATE TEMP VIEW v_a_items AS SELECT id, name FROM main.a_items;")
                 .with_allowed_view("v_a_items")
-                .with_count_only_table("a_items")
                 .with_allowed_function("a_secret_lookup")
                 .with_prepare_hook(|conn, sql| {
                     let needed = sql.to_ascii_lowercase().contains("a_secret_lookup");
@@ -124,7 +123,6 @@ mod tests {
                     "CREATE TEMP VIEW v_b_tags AS SELECT id, item_id, tag FROM main.b_tags;",
                 )
                 .with_allowed_view("v_b_tags")
-                .with_count_only_table("b_tags")
                 .with_scalar_function(
                     "b_shout",
                     1,
@@ -174,6 +172,52 @@ mod tests {
         })
         .await?;
         Ok(db)
+    }
+
+    #[tokio::test]
+    async fn narrowing_removes_the_hidden_tables_count_probe() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("narrow.db");
+        let db = seed_db(&path, "counts").await?;
+        db.write(async move |tx| {
+            query(
+                "CREATE TABLE a(id INTEGER); CREATE TABLE b(id INTEGER);
+                   INSERT INTO a VALUES (1); INSERT INTO b VALUES (1), (2);",
+            )
+            .execute(&**tx)
+            .await?;
+            Ok::<_, Error>(())
+        })
+        .await?;
+        let mut surface = QuerySurface::new()
+            .with_temp_view(
+                "CREATE TEMP VIEW a AS SELECT * FROM main.a;
+                             CREATE TEMP VIEW b AS SELECT * FROM main.b;",
+            )
+            .with_allowed_views(["a", "b"]);
+        surface.retain_views(|name| name == "a");
+        let sandbox = ReadOnlySandbox::from_surface(&path, false, surface);
+        let opts = SandboxQueryOptions::new();
+        for sql in [
+            "SELECT count(*) FROM main.b",
+            "SELECT count(*) FROM main.a",
+            "SELECT count(*) FROM a JOIN main.a AS hidden",
+            "SELECT count(*) FROM main.b AS a",
+            "WITH c AS (SELECT count(*) FROM main.b) SELECT * FROM c",
+            "SELECT count(*) FROM (WITH c AS (SELECT 1 FROM main.b) SELECT * FROM c)",
+        ] {
+            let result = sandbox.query(sql, &SandboxBindings::None, &opts).await;
+            assert!(
+                matches!(result, Err(Error::Sandbox(_))),
+                "{sql}: {result:?}"
+            );
+        }
+        let result = sandbox
+            .query("SELECT count(*) FROM a", &SandboxBindings::None, &opts)
+            .await?;
+        assert_eq!(result.rows[0][0].int64()?, 1);
+        db.close().await?;
+        Ok(())
     }
 
     #[tokio::test]
@@ -394,7 +438,7 @@ mod tests {
         assert_eq!(res.rows[0][2].text()?, "TAG3!");
         assert_eq!(res.rows[0][3].text()?, "decoded-db1-3");
 
-        // `count(*)` flattener works on count_only_tables.
+        // SQLite may flatten the view for a count.
         let count_res = sandbox
             .query(
                 "SELECT count(*) AS n FROM v_a_items",
@@ -460,9 +504,7 @@ mod tests {
         // `sqlite_schema`, the authorizer hard-denies them.
         let malicious_surface = QuerySurface::new()
             .with_allowed_view("_musq_modules")
-            .with_allowed_view("sqlite_schema")
-            .with_count_only_table("_musq_modules")
-            .with_count_only_table("sqlite_schema");
+            .with_allowed_view("sqlite_schema");
         let hard_sandbox = ReadOnlySandbox::from_surface(db.path(), false, malicious_surface);
         for sql in [
             "SELECT count(*) FROM _musq_modules",
@@ -1260,7 +1302,7 @@ mod tests {
     }
 
     /// Build a unioned two-surface sandbox (`v_outer -> v_inner ->
-    /// main.a_items` joined with `v_b_tags`) without `count_only_tables`.
+    /// main.a_items` joined with `v_b_tags`) without a direct grant.
     fn nested_view_cte_sandbox(path: &Path) -> ReadOnlySandbox {
         let inner_surface = QuerySurface::new()
             .with_temp_view("CREATE TEMP VIEW v_inner AS SELECT id, name FROM main.a_items;")
@@ -1301,7 +1343,7 @@ mod tests {
         assert_eq!(simple.rows.len(), 2);
         assert_eq!(simple.rows[0][1].text()?, "cte-item-1");
 
-        // Chained CTEs + count(*) without count_only_tables.
+        // Chained CTEs + count(*) without a direct grant.
         let chained = sandbox
             .query(
                 "WITH c1 AS (SELECT id, name FROM v_inner),
@@ -1651,9 +1693,9 @@ mod tests {
     }
 
     /// The read of a column with an empty name looks to the policy like a
-    /// count. The sandbox refuses the count-only table that has one.
+    /// count. The sandbox refuses both reads in the names pass.
     #[tokio::test]
-    async fn a_count_only_table_cannot_have_a_column_without_a_name() -> anyhow::Result<()> {
+    async fn a_nameless_column_gives_no_access_to_the_base_table() -> anyhow::Result<()> {
         let dir = tempdir()?;
         let path = dir.path().join("nameless.db");
         let db = seed_db(&path, "decoded").await?;
@@ -1669,25 +1711,22 @@ mod tests {
         .await?;
         let surface = QuerySurface::new()
             .with_temp_view("CREATE TEMP VIEW v_a_items AS SELECT id, name FROM main.a_items;")
-            .with_allowed_view("v_a_items")
-            .with_count_only_table("a_nameless");
+            .with_allowed_view("v_a_items");
         let sandbox = ReadOnlySandbox::from_surface(&path, false, surface);
         let opts = SandboxQueryOptions::new();
         for sql in [
             r#"SELECT "" FROM main.a_nameless"#,
             "SELECT count(*) FROM main.a_nameless",
-            "SELECT id FROM v_a_items",
         ] {
             let outcome = sandbox.query(sql, &SandboxBindings::None, &opts).await;
             assert!(
-                matches!(
-                    &outcome,
-                    Err(Error::Sandbox(SandboxError::Rejected(reason)))
-                        if reason.contains("empty name")
-                ),
-                "`{sql}` gave {outcome:?}"
+                matches!(outcome, Err(Error::Sandbox(SandboxError::Denied(_)))),
+                "{sql}: {outcome:?}"
             );
         }
+        sandbox
+            .query("SELECT id FROM v_a_items", &SandboxBindings::None, &opts)
+            .await?;
 
         db.close().await?;
         Ok(())
@@ -1761,7 +1800,7 @@ mod tests {
             "SELECT a_secrets.* FROM a_secrets",
             "EXPLAIN SELECT payload FROM a_secrets",
             "EXPLAIN QUERY PLAN SELECT payload FROM a_secrets",
-            // A count-only table gives its count alone.
+            // A public view gives no direct access to its table.
             "SELECT internal_secret FROM a_items",
             "SELECT count(internal_secret) FROM a_items",
             "SELECT count(*) FROM a_items WHERE internal_secret LIKE 'h%'",
@@ -1821,15 +1860,15 @@ mod tests {
             "SELECT count(*) FROM v_top",
             "SELECT 1 FROM v_top",
             "SELECT id FROM v_top ORDER BY id",
-            "SELECT count(*) FROM main.a_items",
+            "SELECT count(*) FROM v_a_items WHERE 0",
             "SELECT count(*) FROM v_part, v_a_items",
-            "SELECT (SELECT count(*) FROM v_part) AS part, (SELECT count(*) FROM main.a_items) AS all_rows",
+            "SELECT (SELECT count(*) FROM v_part) AS part, (SELECT count(*) FROM v_a_items) AS all_rows",
             "SELECT p.id, t.tag FROM v_part AS p JOIN v_b_tags AS t ON t.item_id = p.id ORDER BY 1, 2",
             "SELECT id, tag FROM v_pairs WHERE id IN (SELECT id FROM v_part) ORDER BY id",
             "WITH c AS (SELECT id FROM v_part) SELECT count(*) FROM c",
             "WITH a_items AS (SELECT id FROM v_part) SELECT count(*) FROM a_items",
             "WITH a_secrets AS (SELECT 1 AS x) SELECT x FROM a_secrets",
-            "WITH c AS (SELECT count(*) AS n FROM main.a_items) SELECT n FROM c",
+            "WITH c AS (SELECT count(*) AS n FROM v_a_items) SELECT n FROM c",
             "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 4) \
              SELECT x, (SELECT name FROM v_a_items WHERE id = x) FROM n",
             "WITH c AS MATERIALIZED (SELECT id, name FROM v_a_items), d AS NOT MATERIALIZED \

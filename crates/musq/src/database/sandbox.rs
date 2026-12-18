@@ -644,8 +644,6 @@ struct AuthorizerPolicy {
     pass: Pass,
     /// Lowercased `TEMP` view names exposed to queries.
     allowed_views: Vec<String>,
-    /// Lowercased base table names in `main` allowed for `count(*)` probes.
-    count_only_tables: Vec<String>,
     /// Lowercased SQL function names allowed in expressions.
     allowed_functions: Vec<String>,
     /// Lowercased CTE names declared anywhere in the query (used to recognize
@@ -676,11 +674,6 @@ impl AuthorizerPolicy {
             .iter()
             .map(|name| name.to_ascii_lowercase())
             .collect();
-        let count_only_tables = surface
-            .count_only_tables
-            .iter()
-            .map(|name| name.to_ascii_lowercase())
-            .collect();
         let allowed_functions = allowed_function_names(surface);
         let mut cte_names = Vec::new();
         let mut readable_cte_names = Vec::new();
@@ -698,7 +691,6 @@ impl AuthorizerPolicy {
         Self {
             pass,
             allowed_views,
-            count_only_tables,
             allowed_functions,
             cte_names,
             readable_cte_names,
@@ -816,10 +808,8 @@ impl AuthorizerPolicy {
         let flattened_view_or_count_probe = db_name == Some("main")
             && arg2 == Some("")
             && in_outer_or_cte_context
-            && arg1.is_some_and(|table| {
-                contains_ascii_ci(&self.count_only_tables, table)
-                    || (self.pass == Pass::Run && self.is_view_authorized_table(table))
-            });
+            && self.pass == Pass::Run
+            && arg1.is_some_and(|table| self.is_view_authorized_table(table));
 
         if reading_allowed_temp_view
             || counting_allowed_view
@@ -966,14 +956,12 @@ async fn create_temp_views(conn: &Connection, surface: &QuerySurface) -> Result<
 }
 
 /// Read the names of the tables of `main` and of the `TEMP` views. Reject
-/// colliding `main` objects and a count-only table that the policy cannot
-/// guard.
+/// colliding `main` objects.
 async fn read_surface_names(
     conn: &Connection,
     surface: &QuerySurface,
 ) -> Result<SandboxSchemaNames> {
     let main_tables = reject_colliding_main_objects(conn, &surface.allowed_views).await?;
-    reject_nameless_columns(conn, &surface.count_only_tables).await?;
     let temp_views: Vec<String> =
         query_as::<(String,)>("SELECT name FROM temp.sqlite_schema WHERE type = 'view'")
             .fetch_all(conn)
@@ -1417,7 +1405,7 @@ async fn execute_on_sandbox_conn(
 /// Check one statement in the names pass, then run it in the run pass.
 ///
 /// The names pass proves that the text of the statement itself reads no table
-/// outside the `TEMP` views, except the count of a count-only table. The run
+/// outside the `TEMP` views, even for a count that reads no column. The run
 /// pass has the policy of the surface, so each read of such a table there
 /// comes from the body of a real view.
 ///
@@ -1664,30 +1652,6 @@ async fn reject_colliding_main_objects(
         }
     }
     Ok(main_tables)
-}
-
-/// Refuse a count-only table that has a column with an empty name.
-///
-/// A count reads no column of its table, and SQLite reports that read with an
-/// empty column name. The read of a column that has an empty name looks the
-/// same, so the policy cannot refuse it. The refusal is for the surface: no
-/// query of it runs, also one that does not read the table.
-async fn reject_nameless_columns(conn: &Connection, count_only_tables: &[String]) -> Result<()> {
-    for table in count_only_tables {
-        // A table of `main` can take the name of the table-valued pragma, so
-        // this is the statement form.
-        let pragma = format!("PRAGMA main.table_xinfo({})", quote_identifier(table));
-        let mut nameless = false;
-        for row in query(&pragma).fetch_all(conn).await? {
-            nameless |= row.get_value::<String>("name")?.is_empty();
-        }
-        if nameless {
-            return Err(rejected(format!(
-                "count-only table `{table}` has a column with an empty name"
-            )));
-        }
-    }
-    Ok(())
 }
 
 /// Convert an optional non-empty SQLite authorizer string into an owned
@@ -2250,46 +2214,35 @@ mod tests {
     }
 
     /// An authorizer that a hook installs governs the hooks only. It cannot
-    /// refuse the DDL of the views or the stubs, and it cannot hide the
-    /// columns of a count-only table from the check of the surface.
+    /// refuse the DDL of the views or the stubs.
     #[tokio::test]
     async fn the_authorizer_of_a_hook_governs_the_hooks_only() -> anyhow::Result<()> {
-        let surface = |count_only: &str| {
-            QuerySurface::new()
-                .with_temp_view("CREATE TEMP VIEW v_items AS SELECT id FROM main.items")
-                .with_allowed_view("v_items")
-                .with_count_only_table(count_only)
-                .with_prepare_hook(|conn, _sql| {
-                    Box::pin(async move {
-                        conn.set_authorizer(|action, _, _, _, _| match action {
-                            ActionCode::Pragma => AuthResult::Ignore,
-                            ActionCode::CreateTempView | ActionCode::DropTempView => {
-                                AuthResult::Deny
-                            }
-                            _ => AuthResult::Ok,
-                        })
-                        .await
+        let surface = QuerySurface::new()
+            .with_temp_view("CREATE TEMP VIEW v_items AS SELECT id FROM main.items")
+            .with_allowed_view("v_items")
+            .with_prepare_hook(|conn, _sql| {
+                Box::pin(async move {
+                    conn.set_authorizer(|action, _, _, _, _| match action {
+                        ActionCode::Pragma => AuthResult::Ignore,
+                        ActionCode::CreateTempView | ActionCode::DropTempView => AuthResult::Deny,
+                        _ => AuthResult::Ok,
                     })
+                    .await
                 })
-        };
-        for (count_only, runs) in [("items", true), ("nameless", false)] {
-            let conn = Connection::connect_with(&sandbox_musq()).await?;
-            query(
-                r#"CREATE TABLE items (id INTEGER PRIMARY KEY);
-                   CREATE TABLE nameless (id INTEGER PRIMARY KEY, "" TEXT)"#,
-            )
+            });
+        let conn = Connection::connect_with(&sandbox_musq()).await?;
+        query("CREATE TABLE items (id INTEGER PRIMARY KEY)")
             .execute(&conn)
             .await?;
-            let outcome = execute_now(
-                conn,
-                &surface(count_only),
-                "SELECT id FROM v_items",
-                &SandboxBindings::None,
-                &SandboxQueryOptions::new(),
-            )
-            .await;
-            assert_eq!(outcome.is_ok(), runs, "{count_only}: {outcome:?}");
-        }
+        let outcome = execute_now(
+            conn,
+            &surface,
+            "SELECT id FROM v_items",
+            &SandboxBindings::None,
+            &SandboxQueryOptions::new(),
+        )
+        .await;
+        outcome?;
         Ok(())
     }
 
@@ -2354,7 +2307,7 @@ mod tests {
         All,
     }
 
-    /// A table that a view shows, a private table, a count-only table, and
+    /// A table that a view shows, two private tables, and
     /// views: a plain view, a view that SQLite does not flatten, a view of a
     /// view, a view that reads no column, a view whose name has a quote, and
     /// such a view of a view.
@@ -2374,16 +2327,14 @@ mod tests {
     async fn names_verdict(sql: &str, stubs: Stubs) -> anyhow::Result<bool> {
         let mut conn = Connection::connect_with(&sandbox_musq()).await?;
         query(VERDICT_SCHEMA).execute(&conn).await?;
-        let surface = QuerySurface::new()
-            .with_allowed_views([
-                "v_items",
-                "v_top",
-                "v_names",
-                "v_ones",
-                "v \"q\"",
-                "v \"deep\"",
-            ])
-            .with_count_only_table("tally");
+        let surface = QuerySurface::new().with_allowed_views([
+            "v_items",
+            "v_top",
+            "v_names",
+            "v_ones",
+            "v \"q\"",
+            "v \"deep\"",
+        ]);
         let schema = open_query_surface(
             &mut conn,
             &surface,
@@ -2510,7 +2461,7 @@ mod tests {
                 true,
                 true,
             ),
-            ("SELECT count(*) FROM main.tally", true, true),
+            ("SELECT count(*) FROM main.tally", false, true),
             ("SELECT 1", true, true),
             // The text match does not find these names.
             (r#"SELECT id FROM "v ""q""""#, true, false),
