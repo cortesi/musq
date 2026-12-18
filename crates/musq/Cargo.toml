@@ -21,6 +21,7 @@ bstr = ["dep:bstr"]
 json = ["dep:serde", "dep:serde_json"]
 
 [dependencies]
+tempfile.workspace = true
 musq-macros.workspace = true
 tokio = { version = "1.54.1", default-features = false, features = [
     "macros",
@@ -60,6 +61,9 @@ libsqlite3-sys = { version = "0.41", default-features = false, features = [
 sqlite-vec = { version = "0.1.9", optional = true }
 bytemuck = { version = "1.25.2", optional = true }
 
+[target.'cfg(not(unix))'.dependencies]
+same-file.workspace = true
+
 [dev-dependencies]
 anyhow = "1.0.104"
 futures = "0.3.34"
@@ -69,7 +73,6 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 rand = "0.10.4"
 rand_xoshiro = "0.8.2"
-tempfile = "3"
 criterion = { version = "0.8", features = ["async_tokio"] }
 trybuild = "1.0"
 

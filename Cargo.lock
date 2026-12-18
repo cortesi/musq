@@ -700,6 +700,7 @@ dependencies = [
  "paste",
  "rand",
  "rand_xoshiro",
+ "same-file",
  "serde",
  "serde_json",
  "sqlite-vec",

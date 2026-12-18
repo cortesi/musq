@@ -421,6 +421,25 @@ impl Connection {
         })
     }
 
+    /// Run SQLite's full integrity and foreign key checks on this connection.
+    /// Use a read transaction to pin both checks and any subsequent application
+    /// checks.
+    pub async fn verify_archive(&self) -> Result<()> {
+        let report = self.integrity_check().await?;
+        if !report.is_ok() {
+            return Err(Error::ArchiveVerification(format!(
+                "integrity_check failed: {}",
+                report.messages.join("; ")
+            )));
+        }
+        if let Some(violation) = self.foreign_key_check().await?.first() {
+            return Err(Error::ArchiveVerification(format!(
+                "foreign_key_check failed: {violation:?}"
+            )));
+        }
+        Ok(())
+    }
+
     /// Run SQLite's full integrity check on this connection.
     pub async fn integrity_check(&self) -> Result<IntegrityReport> {
         self.integrity_report("PRAGMA integrity_check").await

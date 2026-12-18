@@ -24,6 +24,8 @@ categories = ["database", "asynchronous"]
 authors = ["Aldo Cortesi <aldo@corte.si>"]
 
 [workspace.dependencies]
+same-file = "1"
+tempfile = "3"
 musq = { path = "crates/musq", version = "0.0.4" }
 musq-macros = { path = "crates/musq-macros", version = "0.0.4" }
 

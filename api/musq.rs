@@ -24,6 +24,7 @@ use std::{
     num::TryFromIntError,
     ops::{AddAssign, AsyncFnOnce, Deref, DerefMut},
     path::{Path, PathBuf},
+    pin::Pin,
     str::Utf8Error,
     sync::{Arc, PoisonError},
     time::Duration,
@@ -729,6 +730,18 @@ pub enum ActionCode {
     Unknown(i32),
 }
 
+/// The result of an archive publication. A task owns the private directory
+/// from creation through verification, rename and cleanup. Dropping this
+/// handle detaches that task. To retain the actual outcome after a timeout,
+/// pass a mutable reference to the timeout and await the handle afterward.
+/// Only a successful rename commits the archive.
+#[must_use = "await publication to learn whether the rename succeeded"]
+pub struct ArchivePublication<T, E>(_);
+
+impl<T, E: From<Error>> Future for ArchivePublication<T, E> {
+    type Output = Result<T, E>;
+}
+
 /// Collection of bound SQL arguments.
 #[derive(Clone, Debug, Default)]
 pub struct Arguments {/* private fields */}
@@ -1082,6 +1095,11 @@ impl Connection {
     /// to see whether an explicit transaction is open.
     pub async fn transaction_state(&self) -> crate::Result<TxnState>;
 
+    /// Run SQLite's full integrity and foreign key checks on this connection.
+    /// Use a read transaction to pin both checks and any subsequent application
+    /// checks.
+    pub async fn verify_archive(&self) -> crate::Result<()>;
+
     /// Run a WAL checkpoint or inspect WAL status for an attached database.
     ///
     /// Pass `None` for SQLite's default schema behavior, or `Some("main")` for
@@ -1110,15 +1128,8 @@ impl Database {
     /// connection pool.
     pub async fn close(&self) -> crate::Result<()>;
 
-    /// Export a standalone, compacted SQLite archive to `dest_path`.
-    ///
-    /// Runs `VACUUM INTO`, switches the exported file to
-    /// `PRAGMA journal_mode = DELETE`, deletes any `-wal` or `-shm` sidecars,
-    /// and verifies that the archive opens with `immutable = true` and passes
-    /// `PRAGMA quick_check`.
-    ///
-    /// Returns [`Error::Configuration`] if `dest_path` aliases this database
-    /// file or its WAL/SHM sidecars.
+    /// Compact the database and publish a standalone archive after both
+    /// SQLite checks pass. Keep the destination offline until publication ends.
     pub async fn export_archive(&self, dest_path: impl AsRef<Path>) -> crate::Result<()>;
 
     /// Return the identity shared by all clones. A new open gets a new
@@ -1223,6 +1234,46 @@ impl Database {
     /// Return the shared read [`Pool`].
     #[must_use]
     pub fn pool(&self) -> &Pool;
+
+    /// Copy the whole source into a private working database before editing.
+    /// Use this only when the export may include all source data.
+    /// Verification and publication follow [`Self::publish_selected`].
+    pub fn publish_copy<T, E, F>(
+        &self,
+        out: &Path,
+        edit: impl 'static + FnOnce(Self) -> F + Send,
+        verify: impl 'static
+        + Send
+        + for<'a> FnOnce(
+            &'a Connection,
+            &'a T,
+        ) -> Pin<Box<dyn Future<Output = Result<(), E>> + Send + 'a>>,
+    ) -> ArchivePublication<T, E>
+    where
+        E: 'static + From<Error> + Send,
+        F: Future<Output = Result<T, E>> + Send,
+        T: 'static + Send + Sync;
+
+    /// Populate an empty database, compact it and verify the standalone
+    /// candidate in one read transaction. No source data enters the working
+    /// database unless the callback writes it. Return the callback result
+    /// after atomic replacement. Keep the destination offline throughout.
+    /// An alias of the source or a destination with sidecars is refused.
+    pub fn publish_selected<T, E, F>(
+        &self,
+        out: &Path,
+        populate: impl 'static + FnOnce(Self) -> F + Send,
+        verify: impl 'static
+        + Send
+        + for<'a> FnOnce(
+            &'a Connection,
+            &'a T,
+        ) -> Pin<Box<dyn Future<Output = Result<(), E>> + Send + 'a>>,
+    ) -> ArchivePublication<T, E>
+    where
+        E: 'static + From<Error> + Send,
+        F: Future<Output = Result<T, E>> + Send,
+        T: 'static + Send + Sync;
 
     /// Select registered modules in the given order. A missing or repeated
     /// identifier fails the whole selection.

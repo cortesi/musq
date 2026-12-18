@@ -2,11 +2,11 @@
 //! single-threaded FIFO writer, and standalone archive export.
 
 use std::{
-    env,
     ffi::OsString,
     fs, io,
     ops::AsyncFnOnce,
     path::{Path, PathBuf},
+    pin::Pin,
     result,
     sync::{
         Arc, PoisonError, RwLock,
@@ -21,6 +21,7 @@ use indexmap::IndexMap;
 pub use self::sandbox::{json_bindings, value_to_json};
 use self::writer::{Commit, LazyWriter};
 pub use self::{
+    archive::ArchivePublication,
     catalog::{DdlScope, SchemaCatalog},
     module::{Module, ModuleMount, ModuleRecord},
     registry::DatabaseRegistry,
@@ -39,6 +40,8 @@ use crate::{
     query::{QueryExecutor, query, query_scalar},
 };
 
+/// Atomic publication of verified SQLite archives.
+mod archive;
 /// Pinned physical schema and trusted declaration checks.
 mod catalog;
 /// Composable schema modules and `_musq_modules` registry.
@@ -590,55 +593,76 @@ impl Database {
         Ok(QuerySurface::union(selected))
     }
 
-    /// Export a standalone, compacted SQLite archive to `dest_path`.
-    ///
-    /// Runs `VACUUM INTO`, switches the exported file to
-    /// `PRAGMA journal_mode = DELETE`, deletes any `-wal` or `-shm` sidecars,
-    /// and verifies that the archive opens with `immutable = true` and passes
-    /// `PRAGMA quick_check`.
-    ///
-    /// Returns [`Error::Configuration`] if `dest_path` aliases this database
-    /// file or its WAL/SHM sidecars.
+    /// Compact the database and publish a standalone archive after both
+    /// SQLite checks pass. Keep the destination offline until publication ends.
     pub async fn export_archive(&self, dest_path: impl AsRef<Path>) -> Result<()> {
-        let dest = dest_path.as_ref();
-        ensure_distinct_export_path(&self.0.path, dest)?;
-        ensure_parent_dir(dest)?;
-        remove_if_exists(dest)?;
-        remove_sidecars(dest)?;
+        let source = self.clone();
+        archive::publish(
+            self,
+            dest_path.as_ref(),
+            move |candidate| async move { source.pool().vacuum_into(candidate).await },
+            |_, _| Box::pin(async { Ok(()) }),
+        )
+        .await
+    }
 
-        self.0.pool.vacuum_into(dest).await?;
+    /// Populate an empty database, compact it and verify the standalone
+    /// candidate in one read transaction. No source data enters the working
+    /// database unless the callback writes it. Return the callback result
+    /// after atomic replacement. Keep the destination offline throughout.
+    /// An alias of the source or a destination with sidecars is refused.
+    pub fn publish_selected<T, E, F>(
+        &self,
+        out: &Path,
+        populate: impl FnOnce(Self) -> F + Send + 'static,
+        verify: impl for<'a> FnOnce(
+            &'a Connection,
+            &'a T,
+        )
+            -> Pin<Box<dyn Future<Output = result::Result<(), E>> + Send + 'a>>
+        + Send
+        + 'static,
+    ) -> ArchivePublication<T, E>
+    where
+        T: Send + Sync + 'static,
+        E: From<Error> + Send + 'static,
+        F: Future<Output = result::Result<T, E>> + Send,
+    {
+        archive::publish(
+            self,
+            out,
+            move |candidate| archive::edit_candidate(None, candidate, populate),
+            verify,
+        )
+    }
 
-        let archive_pool = Musq::new().max_connections(1).open(dest).await?;
-        let journal_res: Result<String> = query_scalar("PRAGMA journal_mode = DELETE")
-            .fetch_one(&archive_pool)
-            .await;
-        archive_pool.close().await;
-        let journal_mode = journal_res?;
-        if !journal_mode.eq_ignore_ascii_case("delete") {
-            return Err(Error::ArchiveVerification(format!(
-                "expected archive journal_mode `delete`, got `{journal_mode}`"
-            )));
-        }
-
-        remove_sidecars(dest)?;
-
-        let ro_pool = Musq::new()
-            .read_only(true)
-            .immutable(true)
-            .max_connections(1)
-            .open(dest)
-            .await?;
-        let check_res = ro_pool.quick_check().await;
-        ro_pool.close().await;
-        let report = check_res?;
-        if !report.is_ok() {
-            return Err(Error::ArchiveVerification(format!(
-                "exported archive failed quick_check: {}",
-                report.messages.join("; ")
-            )));
-        }
-
-        Ok(())
+    /// Copy the whole source into a private working database before editing.
+    /// Use this only when the export may include all source data.
+    /// Verification and publication follow [`Self::publish_selected`].
+    pub fn publish_copy<T, E, F>(
+        &self,
+        out: &Path,
+        edit: impl FnOnce(Self) -> F + Send + 'static,
+        verify: impl for<'a> FnOnce(
+            &'a Connection,
+            &'a T,
+        )
+            -> Pin<Box<dyn Future<Output = result::Result<(), E>> + Send + 'a>>
+        + Send
+        + 'static,
+    ) -> ArchivePublication<T, E>
+    where
+        T: Send + Sync + 'static,
+        E: From<Error> + Send + 'static,
+        F: Future<Output = result::Result<T, E>> + Send,
+    {
+        let source = self.clone();
+        archive::publish(
+            self,
+            out,
+            move |candidate| archive::edit_candidate(Some(source), candidate, edit),
+            verify,
+        )
     }
 
     /// Close the dedicated writer (if started) and shut down the shared
@@ -672,50 +696,6 @@ fn host_musq(options: &DatabaseOptions) -> Musq {
         .pragma("temp_store", "FILE")
         .pragma("cache_size", &options.cache_size_kib.to_string())
         .pragma("mmap_size", &options.mmap_size_bytes.to_string())
-}
-
-/// Reject `dest` when it resolves to the same file as `source` or its
-/// `-wal`/`-shm` sidecars.
-fn ensure_distinct_export_path(source: &Path, dest: &Path) -> Result<()> {
-    let resolved_dest = resolve_candidate_path(dest);
-    let protected = [
-        resolve_candidate_path(source),
-        resolve_candidate_path(&sidecar_path(source, "-wal")),
-        resolve_candidate_path(&sidecar_path(source, "-shm")),
-    ];
-    if protected.iter().any(|path| path == &resolved_dest) {
-        return Err(Error::Configuration(format!(
-            "archive destination `{}` must not alias source database `{}`",
-            dest.display(),
-            source.display()
-        )));
-    }
-    Ok(())
-}
-
-/// Resolve `path` to a canonical form even when the final file does not yet
-/// exist on disk.
-fn resolve_candidate_path(path: &Path) -> PathBuf {
-    if let Ok(canonical) = fs::canonicalize(path) {
-        return canonical;
-    }
-    if let (Some(parent), Some(file_name)) = (path.parent(), path.file_name()) {
-        let parent_dir = if parent.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            parent
-        };
-        if let Ok(canonical_parent) = fs::canonicalize(parent_dir) {
-            return canonical_parent.join(file_name);
-        }
-    }
-    if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        env::current_dir()
-            .map(|cwd| cwd.join(path))
-            .unwrap_or_else(|_| path.to_path_buf())
-    }
 }
 
 /// Create parent directories for `path` when needed.
@@ -862,23 +842,6 @@ fn check_header_match(
             path: path.to_path_buf(),
             reason: format!("expected user_version={expected_ver}, got {user_ver}"),
         });
-    }
-    Ok(())
-}
-
-/// Remove a file if it exists on disk.
-fn remove_if_exists(path: &Path) -> Result<()> {
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err.into()),
-    }
-}
-
-/// Remove SQLite `-wal` and `-shm` sidecar files beside `path`.
-fn remove_sidecars(path: &Path) -> Result<()> {
-    for suffix in ["-wal", "-shm"] {
-        remove_if_exists(&sidecar_path(path, suffix))?;
     }
     Ok(())
 }
