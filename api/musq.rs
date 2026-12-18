@@ -1196,6 +1196,18 @@ impl Database {
     /// connection pool.
     pub async fn close(&self) -> crate::Result<()>;
 
+    /// Close the shared database and leave its data in one SQLite file.
+    ///
+    /// This operation requires a writable database opened with
+    /// [`DatabaseOptions::require_recursive_triggers`] and an active writer
+    /// connection. The caller must have exclusive use of the database file
+    /// and must stop new work before calling this method.
+    ///
+    /// The read pool closes first. The writer drains queued writes, switches
+    /// to DELETE journal mode, and closes even if the switch fails.
+    /// Dropping the future after shutdown starts leaves the shutdown running.
+    pub async fn close_standalone(&self) -> crate::Result<()>;
+
     /// Compact the database and publish a standalone archive after both
     /// SQLite checks pass. Keep the destination offline until publication ends.
     ///

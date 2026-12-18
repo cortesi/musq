@@ -19,6 +19,7 @@ use tokio::{
     task::LocalSet,
 };
 
+use super::archive::set_delete_journal_mode;
 use crate::{
     ActionCode, AuthResult, Connection, Error, Musq, Result, Transaction, TransactionBehavior,
     query, query_scalar,
@@ -211,12 +212,41 @@ where
     }
 }
 
+/// Journal mode to leave on disk when the writer closes.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum ShutdownMode {
+    /// Keep the current journal mode.
+    PreserveJournal,
+    /// Switch to DELETE journal mode before closing.
+    Standalone,
+}
+
+impl ShutdownMode {
+    /// Report whether shutdown requires an open writer connection.
+    fn unavailable(self) -> Result<()> {
+        match self {
+            Self::PreserveJournal => Ok(()),
+            Self::Standalone => Err(Error::PoolClosed),
+        }
+    }
+
+    /// Close the connection even when the journal mode change fails.
+    async fn close(self, conn: Connection) -> Result<()> {
+        let standalone = match self {
+            Self::PreserveJournal => Ok(()),
+            Self::Standalone => set_delete_journal_mode(&conn).await,
+        };
+        let closed = conn.close().await;
+        standalone.and(closed)
+    }
+}
+
 /// Message sent to the dedicated writer thread.
 enum WriterMessage {
     /// Execute a write transaction job in FIFO order.
     Job(Box<dyn WriterJob>),
     /// Drain prior jobs, close the write connection, and exit the thread.
-    Shutdown(oneshot::Sender<Result<()>>),
+    Shutdown(ShutdownMode, oneshot::Sender<Result<()>>),
 }
 
 /// Running writer thread handle.
@@ -287,10 +317,10 @@ impl RunningWriter {
                                 write_conn = None;
                             }
                         }
-                        WriterMessage::Shutdown(reply) => {
+                        WriterMessage::Shutdown(mode, reply) => {
                             let res = match write_conn.take() {
-                                Some(conn) => conn.close().await,
-                                None => Ok(()),
+                                Some(conn) => mode.close(conn).await,
+                                None => mode.unavailable(),
                             };
                             reply.send(res).ok();
                             return;
@@ -307,10 +337,14 @@ impl RunningWriter {
     }
 
     /// Gracefully drain queued writes and close the dedicated connection.
-    async fn shutdown(self) -> Result<()> {
+    async fn shutdown(self, mode: ShutdownMode) -> Result<()> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        if self.tx.send(WriterMessage::Shutdown(reply_tx)).is_err() {
-            return Ok(());
+        if self
+            .tx
+            .send(WriterMessage::Shutdown(mode, reply_tx))
+            .is_err()
+        {
+            return mode.unavailable();
         }
         reply_rx.await.map_err(|_| Error::WorkerCrashed)?
     }
@@ -383,8 +417,13 @@ impl LazyWriter {
         }
     }
 
+    /// Return whether the database uses a read-only pool beside this writer.
+    pub(super) const fn requires_recursive_triggers(&self) -> bool {
+        self.require_recursive_triggers
+    }
+
     /// Shut down the writer if started and mark the slot closed.
-    pub(crate) async fn close(&self) -> Result<()> {
+    pub(super) async fn close(&self, mode: ShutdownMode) -> Result<()> {
         let running = {
             let mut slot = self.slot.lock()?;
             let prev = mem::replace(&mut *slot, WriterSlot::Closed);
@@ -394,8 +433,8 @@ impl LazyWriter {
             }
         };
         match running {
-            Some(writer) => writer.shutdown().await,
-            None => Ok(()),
+            Some(writer) => writer.shutdown(mode).await,
+            None => mode.unavailable(),
         }
     }
 
@@ -426,7 +465,13 @@ impl Drop for LazyWriter {
             let prev = mem::replace(&mut *slot, WriterSlot::Closed);
             if let WriterSlot::Running(running) = prev {
                 let (reply_tx, _reply_rx) = oneshot::channel();
-                running.tx.send(WriterMessage::Shutdown(reply_tx)).ok();
+                running
+                    .tx
+                    .send(WriterMessage::Shutdown(
+                        ShutdownMode::PreserveJournal,
+                        reply_tx,
+                    ))
+                    .ok();
             }
         }
     }

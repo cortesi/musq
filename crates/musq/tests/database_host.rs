@@ -411,6 +411,118 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn close_standalone_keeps_all_data_in_one_file() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("live.db");
+        let db = Database::open(&path, DatabaseOptions::new().require_recursive_triggers()).await?;
+        db.write(async |tx| {
+            query("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+                .execute(&**tx)
+                .await?;
+            query("INSERT INTO items VALUES (1), (2), (3)")
+                .execute(&**tx)
+                .await?;
+            Ok::<_, Error>(())
+        })
+        .await?;
+        assert!(fs::metadata(sidecar(&path, "-wal"))?.len() > 0);
+
+        db.close_standalone().await?;
+        assert!(db.pool().is_closed());
+        assert!(matches!(
+            db.close_standalone().await,
+            Err(Error::PoolClosed)
+        ));
+        ensure_no_live_wal(&path)?;
+
+        let copy = dir.path().join("copy.db");
+        fs::copy(&path, &copy)?;
+        for immutable in [false, true] {
+            let read = Database::open_read_only(&copy, immutable).await?;
+            let rows: Vec<i64> = query_scalar("SELECT id FROM items ORDER BY id")
+                .fetch_all(read.pool())
+                .await?;
+            assert_eq!(rows, [1, 2, 3]);
+            ensure_no_live_wal(&copy)?;
+            read.close().await?;
+            ensure_no_live_wal(&copy)?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn close_standalone_closes_writer_when_a_reader_blocks_the_switch() -> anyhow::Result<()>
+    {
+        let dir = tempdir()?;
+        let path = dir.path().join("live.db");
+        let options = DatabaseOptions::new()
+            .busy_timeout(Duration::from_millis(50))
+            .require_recursive_triggers();
+        let db = Database::open(&path, options).await?;
+        db.write(async |tx| {
+            query("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+                .execute(&**tx)
+                .await?;
+            Ok::<_, Error>(())
+        })
+        .await?;
+
+        let blocker = Database::open_read_only(&path, false).await?;
+        let tx = blocker
+            .pool()
+            .begin_with(TransactionBehavior::Deferred)
+            .await?;
+        query("SELECT id FROM items").fetch_all(&tx).await?;
+
+        assert!(db.close_standalone().await.is_err());
+        assert!(db.pool().is_closed());
+        assert!(matches!(
+            db.close_standalone().await,
+            Err(Error::PoolClosed)
+        ));
+        tx.rollback().await?;
+        blocker.close().await?;
+        let reopened = Musq::new().max_connections(1).open(&path).await?;
+        let mode: String = query_scalar("PRAGMA journal_mode = DELETE")
+            .fetch_one(&reopened)
+            .await?;
+        reopened.close().await;
+        assert_eq!(mode, "delete");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn close_standalone_requires_a_live_guarded_writer() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("idle.db");
+        let idle =
+            Database::open(&path, DatabaseOptions::new().require_recursive_triggers()).await?;
+        assert!(matches!(
+            idle.close_standalone().await,
+            Err(Error::PoolClosed)
+        ));
+        assert!(idle.pool().is_closed());
+        idle.close().await?;
+
+        let read = Database::open_read_only(&path, false).await?;
+        assert!(matches!(
+            read.close_standalone().await,
+            Err(Error::Configuration(_))
+        ));
+        assert!(!read.pool().is_closed());
+        read.close().await?;
+
+        let writable = Database::open(&path, DatabaseOptions::new()).await?;
+        assert!(matches!(
+            writable.close_standalone().await,
+            Err(Error::Configuration(_))
+        ));
+        assert!(!writable.pool().is_closed());
+        writable.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn concurrent_writers_serialize_without_busy_errors() -> anyhow::Result<()> {
         let dir = tempdir()?;
         let db_path = dir.path().join("concurrent.db");

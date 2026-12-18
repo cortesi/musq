@@ -12,7 +12,9 @@ use tempfile::Builder;
 use tokio::task::JoinHandle;
 
 use super::{Database, DatabaseOptions, ensure_parent_dir, sidecar_path};
-use crate::{Connection, Error, Musq, Result, TransactionBehavior, query_scalar};
+use crate::{
+    Connection, Error, Musq, Result, TransactionBehavior, query::QueryExecutor, query_scalar,
+};
 
 /// The result of an archive publication. A task owns the private directory
 /// from creation through verification, rename and cleanup. Dropping this
@@ -140,11 +142,17 @@ where
 /// Switch out of WAL mode and close before the immutable open.
 async fn make_standalone(path: &Path) -> Result<()> {
     let pool = Musq::new().max_connections(1).open(path).await?;
-    let mode: Result<String> = query_scalar("PRAGMA journal_mode = DELETE")
-        .fetch_one(&pool)
-        .await;
+    let result = set_delete_journal_mode(&pool).await;
     pool.close().await;
-    if !mode?.eq_ignore_ascii_case("delete") {
+    result
+}
+
+/// SQLite can return the prior mode when it cannot change the journal mode.
+pub(super) async fn set_delete_journal_mode(executor: impl QueryExecutor) -> Result<()> {
+    let mode: String = query_scalar("PRAGMA journal_mode = DELETE")
+        .fetch_one(executor)
+        .await?;
+    if !mode.eq_ignore_ascii_case("delete") {
         return Err(Error::ArchiveVerification(
             "archive requires DELETE journal mode".into(),
         ));

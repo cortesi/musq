@@ -17,7 +17,7 @@ use std::{
 
 use indexmap::IndexMap;
 
-use self::writer::{Commit, LazyWriter};
+use self::writer::{Commit, LazyWriter, ShutdownMode};
 pub use self::{
     archive::ArchivePublication,
     catalog::{DdlScope, SchemaCatalog},
@@ -748,11 +748,41 @@ impl Database {
     /// connection pool.
     pub async fn close(&self) -> Result<()> {
         let writer_res = match &self.0.writer {
-            Some(writer) => writer.close().await,
+            Some(writer) => writer.close(ShutdownMode::PreserveJournal).await,
             None => Ok(()),
         };
         self.0.pool.close().await;
         writer_res
+    }
+
+    /// Close the shared database and leave its data in one SQLite file.
+    ///
+    /// This operation requires a writable database opened with
+    /// [`DatabaseOptions::require_recursive_triggers`] and an active writer
+    /// connection. The caller must have exclusive use of the database file
+    /// and must stop new work before calling this method.
+    ///
+    /// The read pool closes first. The writer drains queued writes, switches
+    /// to DELETE journal mode, and closes even if the switch fails.
+    /// Dropping the future after shutdown starts leaves the shutdown running.
+    pub async fn close_standalone(&self) -> Result<()> {
+        let db = self.clone();
+        tokio::spawn(async move {
+            let writer =
+                db.0.writer
+                    .as_ref()
+                    .filter(|writer| writer.requires_recursive_triggers())
+                    .ok_or_else(|| {
+                        Error::Configuration(
+                            "standalone close requires a guarded writable database".to_owned(),
+                        )
+                    })?;
+            db.0.pool.close().await;
+            writer.close(ShutdownMode::Standalone).await?;
+            ensure_no_live_wal(db.path())
+        })
+        .await
+        .map_err(|_| Error::WorkerCrashed)?
     }
 }
 
