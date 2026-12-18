@@ -3319,6 +3319,16 @@ impl SandboxWork {
 
     /// Reserve scratch memory before allocating. Drop the guard to release it.
     pub fn reserve(&self, bytes: u64) -> crate::Result<WorkReservation>;
+
+    /// Reserve space for a host-owned cache entry without copying its data.
+    /// Include keys, values, indexes and overhead in `bytes`. Keep the guard
+    /// with the entry. A full cache returns `None`, so the callback can
+    /// continue without retaining the result. Cancellation and prior work
+    /// refusals still return errors.
+    ///
+    /// This shares the allowance of [`Self::cache`]. Use one method per entry.
+    /// To retain a scratch buffer, replace its scratch guard with this guard.
+    pub fn try_reserve_cache(&self, bytes: u64) -> crate::Result<Option<WorkReservation>>;
 }
 
 /// Current work counters. SQLite progress includes preparation work and

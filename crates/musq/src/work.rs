@@ -352,12 +352,39 @@ impl SandboxWork {
         limit: u64,
         resource: WorkResource,
     ) -> Result<()> {
+        if self.try_charge(used, bytes, limit)? {
+            Ok(())
+        } else {
+            Err(self.fail(resource))
+        }
+    }
+
+    /// A failed optional charge leaves the counter and the operation intact.
+    fn try_charge(&self, used: &AtomicU64, bytes: u64, limit: u64) -> Result<bool> {
         self.check()?;
-        used.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-            n.checked_add(bytes).filter(|v| *v <= limit)
-        })
-        .map(|_| ())
-        .map_err(|_| self.fail(resource))
+        Ok(used
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                n.checked_add(bytes).filter(|v| *v <= limit)
+            })
+            .is_ok())
+    }
+
+    /// Reserve space for a host-owned cache entry without copying its data.
+    /// Include keys, values, indexes and overhead in `bytes`. Keep the guard
+    /// with the entry. A full cache returns `None`, so the callback can
+    /// continue without retaining the result. Cancellation and prior work
+    /// refusals still return errors.
+    ///
+    /// This shares the allowance of [`Self::cache`]. Use one method per entry.
+    /// To retain a scratch buffer, replace its scratch guard with this guard.
+    pub fn try_reserve_cache(&self, bytes: u64) -> Result<Option<WorkReservation>> {
+        if !self.try_charge(&self.0.retained, bytes, self.limits().cache_bytes)? {
+            return Ok(None);
+        }
+        Ok(Some(WorkReservation {
+            used: self.0.retained.clone(),
+            bytes,
+        }))
     }
 
     /// Return an immutable cached value by a host-scoped key.
@@ -380,16 +407,9 @@ impl SandboxWork {
             .checked_add(value.len() as u64)
             .and_then(|n| n.checked_add(128))
             .ok_or_else(|| self.fail(WorkResource::CacheBytes))?;
-        self.charge(
-            &self.0.retained,
-            bytes,
-            self.limits().cache_bytes,
-            WorkResource::CacheBytes,
-        )?;
-        let reservation = WorkReservation {
-            used: self.0.retained.clone(),
-            bytes,
-        };
+        let reservation = self
+            .try_reserve_cache(bytes)?
+            .ok_or_else(|| self.fail(WorkResource::CacheBytes))?;
         let entry = CachedBytes(Arc::new(Entry {
             value: value.into(),
             _reservation: reservation,
@@ -559,6 +579,35 @@ mod tests {
             Err(Error::Sandbox(SandboxError::Work(
                 WorkResource::OutputBytes
             )))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn optional_cache_reservations_share_space_and_can_miss() -> anyhow::Result<()> {
+        let token = SandboxCancellation::new();
+        let options = SandboxQueryOptions::new()
+            .cancellation(token.clone())
+            .work_limits(SandboxWorkLimits {
+                cache_bytes: 134,
+                ..SandboxWorkLimits::default()
+            });
+        let work = SandboxWork::new(&options);
+        work.cache(b"k", b"v")?;
+        assert!(work.try_reserve_cache(u64::MAX)?.is_none());
+        let guard = work.try_reserve_cache(4)?.expect("exact fit");
+        assert_eq!(work.counters().cache_bytes, 134);
+        assert_eq!(work.counters().memory_bytes, 0);
+        assert!(work.try_reserve_cache(1)?.is_none());
+        work.check()?;
+        drop(guard);
+        assert_eq!(work.counters().cache_bytes, 130);
+        work.clear_cache();
+        assert_eq!(work.counters().cache_bytes, 0);
+        token.cancel();
+        assert!(matches!(
+            work.try_reserve_cache(1),
+            Err(Error::Sandbox(SandboxError::Cancelled))
         ));
         Ok(())
     }
