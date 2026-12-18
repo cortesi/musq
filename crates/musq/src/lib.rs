@@ -93,7 +93,7 @@ pub use crate::{
     encode::Null,
     error::{
         BindingError, DecodeError, EncodeError, Error, ModuleError, Result, SandboxDenial,
-        SandboxError,
+        SandboxError, SandboxFailure, SandboxFailureKind, SandboxRejection, SandboxStage,
     },
     executor::Execute,
     expr::Expr,

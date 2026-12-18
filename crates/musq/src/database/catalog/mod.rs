@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 
 use super::module::{self, SchemaObject};
 use crate::{
-    Connection, Error, Musq, Result, SandboxError, SandboxLimits, SqliteLimit, Transaction,
-    TransactionBehavior, TxnState, query, query_as, sql_tokens,
+    Connection, Error, Musq, Result, SandboxError, SandboxLimits, SandboxRejection, SqliteLimit,
+    Transaction, TransactionBehavior, TxnState, query, query_as, sql_tokens,
 };
 
 /// SQLite metadata for tables, keys and indexes.
@@ -81,7 +81,7 @@ impl SchemaCatalog {
         .fetch_one(conn)
         .await?;
         if conn.is_autocommit().await? || conn.transaction_state().await? != TxnState::Read {
-            return Err(reject("catalog requires a pinned read transaction"));
+            return Err(reject());
         }
         if count >= max_objects || total > SCHEMA_BYTES || largest > DECLARATION_BYTES {
             return Err(too_large());
@@ -106,7 +106,7 @@ impl SchemaCatalog {
                 && catalog.owner(name).is_some()
                 && catalog.owner(&name[2..]).is_some()
             {
-                return Err(reject("ambiguous view ownership"));
+                return Err(reject());
             }
         }
         Ok(catalog)
@@ -135,7 +135,7 @@ impl SchemaCatalog {
                 .get(id)
                 .is_some_and(|record| record.table_prefix.eq_ignore_ascii_case(table_prefix))
             {
-                return Err(reject("module ownership mismatch"));
+                return Err(reject());
             }
         }
         let mut conn =
@@ -160,7 +160,7 @@ impl SchemaCatalog {
                 }
             }
             let Some(found) = actual.next() else {
-                return Err(mismatch());
+                return Err(reject());
             };
             if found.obj_type != obj.obj_type
                 || found.name != obj.name
@@ -169,11 +169,11 @@ impl SchemaCatalog {
                 || (obj.obj_type == "table"
                     && self.tables.get(&obj.name) != expected.tables.get(&obj.name))
             {
-                return Err(mismatch());
+                return Err(reject());
             }
         }
         if actual.next().is_some() {
-            return Err(mismatch());
+            return Err(reject());
         }
         Ok(())
     }
@@ -216,7 +216,7 @@ async fn declarations(conn: &Connection) -> Result<Vec<SchemaObject>> {
             || obj.tbl_name.contains('\0')
             || obj.sql.as_deref().is_some_and(|sql| sql.contains('\0'))
         {
-            return Err(reject("invalid schema object"));
+            return Err(reject());
         }
         objects.push(obj);
     }
@@ -239,7 +239,7 @@ async fn registry(
     // SQLite removes IF NOT EXISTS when it stores a CREATE statement.
     let ddl = super::CREATE_MODULES_TABLE_SQL.replacen(" IF NOT EXISTS", "", 1);
     if registry.obj_type != "table" || !equal_sql(registry.sql.as_deref(), Some(&ddl))? {
-        return Err(reject("invalid module registry"));
+        return Err(reject());
     }
     let (bytes, count, invalid): (usize, usize, usize) = query_as(
         "SELECT coalesce(sum(octet_length(module_id) + octet_length(table_prefix)), 0), count(*),
@@ -251,7 +251,7 @@ async fn registry(
     .fetch_one(conn)
     .await?;
     if invalid != 0 {
-        return Err(reject("invalid registered module"));
+        return Err(reject());
     }
     if bytes > SCHEMA_BYTES || count > MAX_OWNERS {
         return Err(too_large());
@@ -263,15 +263,14 @@ async fn registry(
     .await?;
     let mut prefixes = Vec::new();
     for (id, prefix, schema_version) in rows {
-        module::validate_module_identity(&id, &prefix)
-            .map_err(|_| reject("invalid registered module"))?;
+        module::validate_module_identity(&id, &prefix).map_err(|_| reject())?;
         prefixes.push(prefix.to_ascii_lowercase());
         let record = RegisteredModule {
             table_prefix: prefix,
             schema_version,
         };
         if id.contains('\0') || owners.insert(id, record).is_some() {
-            return Err(reject("invalid registered module"));
+            return Err(reject());
         }
     }
     prefixes.sort_unstable();
@@ -279,7 +278,7 @@ async fn registry(
         .windows(2)
         .any(|pair| pair[1].starts_with(&pair[0]))
     {
-        return Err(reject("overlapping module namespaces"));
+        return Err(reject());
     }
     Ok(owners)
 }
@@ -289,8 +288,8 @@ fn equal_sql(left: Option<&str>, right: Option<&str>) -> Result<bool> {
     let (Some(left), Some(right)) = (left, right) else {
         return Ok(left == right);
     };
-    let mut left = sql_tokens(left);
-    for token in sql_tokens(right) {
+    let mut left = sql_tokens(left).map(|t| t.map_err(|_| reject()));
+    for token in sql_tokens(right).map(|t| t.map_err(|_| reject())) {
         if left.next().transpose()?.map(|t| t.text) != Some(token?.text) {
             return Ok(false);
         }
@@ -299,13 +298,8 @@ fn equal_sql(left: Option<&str>, right: Option<&str>) -> Result<bool> {
 }
 
 /// Hide physical names and stored SQL in catalog errors.
-fn reject(message: &str) -> Error {
-    SandboxError::Rejected(message.to_owned()).into()
-}
-
-/// A difference must reject the whole selected schema.
-fn mismatch() -> Error {
-    reject("schema differs from trusted declarations")
+fn reject() -> Error {
+    SandboxError::Rejected(SandboxRejection::Surface).into()
 }
 
 /// Report a limit without disclosing schema contents.

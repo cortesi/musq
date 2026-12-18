@@ -114,8 +114,8 @@ impl PreparedStatement<'_> {
 
 impl CompoundStatement {
     /// Create a compound statement from a SQL string.
-    pub(crate) fn new(mut query: &str) -> Result<Self> {
-        query = query.trim();
+    pub(crate) fn new(query: &str) -> Result<Self> {
+        // SQLite reports byte offsets relative to the original input.
 
         if query.len() > i32::MAX as usize {
             return Err(Error::Query(format!(

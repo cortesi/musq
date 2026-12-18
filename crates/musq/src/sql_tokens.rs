@@ -3,7 +3,7 @@
 
 use std::{borrow::Cow, iter};
 
-use crate::SandboxError;
+use crate::{SandboxError, SandboxRejection};
 
 /// The lexical class of a SQLite token.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -68,14 +68,19 @@ pub fn sql_tokens(sql: &str) -> impl Iterator<Item = crate::Result<SqlToken<'_>>
     let mut pos = 0;
     iter::from_fn(move || {
         while pos < sql.len() {
-            if pos == 0 && sql.contains('\0') {
+            if pos == 0
+                && let Some(offset) = sql.find('\0')
+            {
                 pos = sql.len();
-                return Some(Err(SandboxError::Rejected("NUL in SQL".to_owned()).into()));
+                return Some(Err(SandboxError::Rejected(
+                    SandboxRejection::InvalidSyntax { offset },
+                )
+                .into()));
             }
             let start = pos;
             let tail = &sql[start..];
             match next_token(tail) {
-                Ok((kind, len)) => {
+                Some((kind, len)) => {
                     pos += len;
                     if let Some(kind) = kind {
                         return Some(Ok(SqlToken {
@@ -85,9 +90,12 @@ pub fn sql_tokens(sql: &str) -> impl Iterator<Item = crate::Result<SqlToken<'_>>
                         }));
                     }
                 }
-                Err(message) => {
+                None => {
                     pos = sql.len();
-                    return Some(Err(SandboxError::Rejected(message.to_owned()).into()));
+                    return Some(Err(SandboxError::Rejected(
+                        SandboxRejection::InvalidSyntax { offset: start },
+                    )
+                    .into()));
                 }
             }
         }
@@ -101,19 +109,17 @@ fn id_byte(b: u8) -> bool {
 }
 
 /// Return the token class and byte length. Trivia has no class.
-fn next_token(s: &str) -> Result<(Option<SqlTokenKind>, usize), &'static str> {
+fn next_token(s: &str) -> Option<(Option<SqlTokenKind>, usize)> {
     use SqlTokenKind::{Literal, Parameter, QuotedIdentifier, Symbol, Word};
     let b = s.as_bytes();
     let token = match b[0] {
-        c if c.is_ascii_whitespace() => return Ok((None, 1)),
-        b'-' if s.starts_with("--") => return Ok((None, s.find('\n').unwrap_or(s.len()))),
+        c if c.is_ascii_whitespace() => return Some((None, 1)),
+        b'-' if s.starts_with("--") => return Some((None, s.find('\n').unwrap_or(s.len()))),
         b'/' if s.starts_with("/*") => {
-            let end = s[2..]
-                .find("*/")
-                .ok_or("unterminated block comment in SQL")?;
-            return Ok((None, end + 4));
+            let end = s[2..].find("*/")?;
+            return Some((None, end + 4));
         }
-        0xef if s.starts_with('\u{feff}') => return Ok((None, 3)),
+        0xef if s.starts_with('\u{feff}') => return Some((None, 3)),
         b'\'' => (Literal, delimited(b)?),
         b'x' | b'X' if b.get(1) == Some(&b'\'') => (Literal, 1 + delimited(&b[1..])?),
         b'"' | b'`' | b'[' => (QuotedIdentifier, delimited(b)?),
@@ -135,28 +141,28 @@ fn next_token(s: &str) -> Result<(Option<SqlTokenKind>, usize), &'static str> {
         }
         _ => (Symbol, 1),
     };
-    Ok((Some(token.0), token.1))
+    Some((Some(token.0), token.1))
 }
 
 /// Scan one quoted literal or identifier, including any doubled delimiters.
-fn delimited(b: &[u8]) -> Result<usize, &'static str> {
+fn delimited(b: &[u8]) -> Option<usize> {
     let close = if b[0] == b'[' { b']' } else { b[0] };
     let mut i = 1;
     while i < b.len() {
         if b[i] == close {
             if close == b']' || b.get(i + 1) != Some(&close) {
-                return Ok(i + 1);
+                return Some(i + 1);
             }
             i += 1;
         }
         i += 1;
     }
-    Err("unterminated quote in SQL")
+    None
 }
 
 /// SQLite accepts Tcl namespaces and a suffix in parentheses on variables.
 /// Quotes and semicolons inside the suffix are part of the name.
-fn variable(b: &[u8]) -> Result<usize, &'static str> {
+fn variable(b: &[u8]) -> Option<usize> {
     let mut i = 1;
     let mut has_name = false;
     while i < b.len() {
@@ -171,14 +177,14 @@ fn variable(b: &[u8]) -> Result<usize, &'static str> {
                 i += 1;
             }
             if b.get(i) != Some(&b')') {
-                return Err("unterminated SQL variable suffix");
+                return None;
             }
-            return Ok(i + 1);
+            return Some(i + 1);
         } else {
             break;
         }
     }
-    Ok(i)
+    Some(i)
 }
 
 /// Scan digits, separators and an optional fraction and exponent.

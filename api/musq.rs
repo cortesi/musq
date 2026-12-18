@@ -2902,23 +2902,17 @@ pub struct SandboxColumnInfo {
     pub description: Option<String>,
 }
 
-/// Structured denial metadata recorded by [`crate::ReadOnlySandbox`] when the
-/// SQLite authorizer refuses an operation during statement preparation.
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// A denied action. SQLite's object names and message stay private.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SandboxDenial {
-    /// SQLite authorizer action code that was denied.
+    /// SQLite authorizer action.
     pub action: ActionCode,
-    /// Database name reported by SQLite (such as `"main"` or `"temp"`), if any.
-    pub db_name: Option<String>,
-    /// Denied table or view name reported by SQLite, if any.
-    pub table_name: Option<String>,
-    /// Denied column name reported by SQLite when non-empty, if any.
-    pub column_name: Option<String>,
-    /// Denied SQL function name reported by SQLite on [`ActionCode::Function`],
-    /// if any.
-    pub function_name: Option<String>,
-    /// SQLite error message reported when preparation aborted.
-    pub message: String,
+    /// Stage that attempted the operation.
+    pub stage: SandboxStage,
+    /// SQLite result code, if SQLite made the decision.
+    pub primary: Option<PrimaryErrCode>,
+    /// Extended result code, if any.
+    pub extended: Option<ExtendedErrCode>,
 }
 
 impl SandboxDenial {
@@ -2937,9 +2931,12 @@ pub enum SandboxError {
     /// single-statement validation, CTE collision checks, or view allowlist
     /// lookup).
     #[error("sandbox query rejected: {0}")]
-    Rejected(String),
-    /// Query was denied by the SQLite authorizer during statement preparation.
-    #[error("sandbox query denied: {}", .0.message)]
+    Rejected(SandboxRejection),
+    /// A SQLite failure without the SQL or internal database details.
+    #[error(transparent)]
+    Sqlite(SandboxFailure),
+    /// The SQLite authorizer refused an operation.
+    #[error("sandbox query denied: {:?} during {:?}", .0.action, .0.stage)]
     Denied(Box<SandboxDenial>),
     /// Query exceeded the configured statement timeout.
     #[error("sandbox query timed out: {0}")]
@@ -2953,6 +2950,50 @@ pub enum SandboxError {
     /// Query parameter could not be bound.
     #[error("invalid sandbox query parameter: {0}")]
     InvalidParameter(String),
+}
+
+/// Safe SQLite diagnostics for a sandbox operation.
+#[derive(Clone, Copy, Debug, Display, Eq, PartialEq, std::error::Error)]
+#[error("{kind} during {stage:?} ({primary})")]
+pub struct SandboxFailure {
+    /// Stage in which SQLite reported this error.
+    pub stage: SandboxStage,
+    /// Failure category.
+    pub kind: SandboxFailureKind,
+    /// SQLite primary result code.
+    pub primary: PrimaryErrCode,
+    /// Extended result code, if any.
+    pub extended: Option<ExtendedErrCode>,
+    /// Zero-based byte offset into caller SQL when the origin is known.
+    pub offset: Option<usize>,
+}
+
+/// The cause of a SQLite failure, without SQL or private object names.
+#[derive(Clone, Copy, Debug, Display, Eq, PartialEq, std::error::Error)]
+#[non_exhaustive]
+pub enum SandboxFailureKind {
+    /// SQLite could not parse the statement.
+    #[error("invalid SQL syntax")]
+    Syntax,
+    /// SQLite could not resolve a column name.
+    #[error("unknown column")]
+    UnknownColumn,
+    /// SQLite could not resolve a function name.
+    #[error("unknown function")]
+    UnknownFunction,
+    /// A relation does not exist or is unavailable.
+    #[error("unavailable relation")]
+    UnknownRelation,
+    /// SQLite denied access without a recorded authorizer action.
+    #[error("access denied")]
+    Unauthorized,
+    /// SQLite reported a resource failure. A prepare-time SQLITE_NOMEM
+    /// can indicate either memory exhaustion or a program that is too large.
+    #[error("resource exhausted or program too large")]
+    Resource,
+    /// The code does not establish a more specific cause.
+    #[error("SQLite failure")]
+    Other,
 }
 
 /// SQLite limits for every connection of a [`crate::ReadOnlySandbox`].
@@ -3094,6 +3135,50 @@ impl SandboxQueryResult {
     /// Convert every row into JSON values (blobs rendered as lowercase hex).
     #[must_use]
     pub fn rows_as_json(&self) -> Vec<Vec<serde_json::Value>>;
+}
+
+/// Reason for refusing a query before execution.
+#[derive(Clone, Copy, Debug, Display, Eq, PartialEq, std::error::Error)]
+#[non_exhaustive]
+pub enum SandboxRejection {
+    /// Only whitespace, comments or an empty statement.
+    #[error("empty SQL statement")]
+    Empty,
+    /// The caller supplied more than one statement.
+    #[error("multiple SQL statements")]
+    Multiple,
+    /// A CTE can mask a protected object.
+    #[error("a CTE name collides with a protected relation")]
+    CteCollision,
+    /// The requested relation is absent or unavailable.
+    #[error("unavailable relation")]
+    UnknownRelation,
+    /// The declared query surface could not be installed or verified.
+    #[error("invalid query surface")]
+    Surface,
+    /// The scanner found an invalid token.
+    #[error("invalid SQL token at byte {offset}")]
+    InvalidSyntax {
+        /// Zero-based byte offset in the submitted SQL.
+        offset: usize,
+    },
+    /// A fleet query needs at least one database.
+    #[error("a fleet query requires at least one file")]
+    EmptyFleet,
+}
+
+/// Stage that reported the failure. Only caller SQL has a public offset.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum SandboxStage {
+    /// Open and configure the connection.
+    Open,
+    /// Install or inspect a trusted surface.
+    Setup,
+    /// Prepare the caller's statement under the authorizer.
+    Prepare,
+    /// Run the authorized statement.
+    Execute,
 }
 
 /// Summary metadata for one allowlisted view exposed by a [`ReadOnlySandbox`].
@@ -3962,7 +4047,7 @@ pub mod error {
 
     pub use crate::{
         BindingError, DecodeError, EncodeError, Error, ModuleError, Result, SandboxDenial,
-        SandboxError,
+        SandboxError, SandboxFailure, SandboxFailureKind, SandboxRejection, SandboxStage,
     };
 
     /// Extended Sqlite error codes.

@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod tests {
     use std::{
+        fmt::Write,
         sync::atomic::{AtomicBool, Ordering},
         time::Duration,
     };
@@ -10,8 +11,9 @@ mod tests {
     use futures_util::TryStreamExt;
     use log::{LevelFilter, Log, Metadata, Record};
     use musq::{
-        Connection, Musq, QuerySurface, ReadOnlySandbox, SandboxBindings, SandboxQueryOptions,
-        Text, Value, query,
+        ActionCode, Connection, Error, Musq, QuerySurface, ReadOnlySandbox, SandboxBindings,
+        SandboxError, SandboxFailureKind, SandboxLimits, SandboxQueryOptions, SandboxRejection,
+        SandboxStage, Text, Value, error::PrimaryErrCode, query,
     };
     use tempfile::tempdir;
 
@@ -151,6 +153,198 @@ mod tests {
             .await?;
         assert!(result.stats.sorts >= 1);
         assert!(result.stats.fullscan_steps >= 1);
+        Ok(())
+    }
+
+    /// Individual denial actions are safe even when object names are private.
+    #[tokio::test]
+    async fn refusals_preserve_only_safe_actions_and_codes() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("surface.db");
+        let db = Musq::new().create_if_missing(true).open(&path).await?;
+        query("CREATE TABLE confidential_marker_table(id)")
+            .execute(&db)
+            .await?;
+        db.close().await;
+
+        let opts = SandboxQueryOptions::new();
+        let inputs = SandboxBindings::None;
+        let sandbox = ReadOnlySandbox::from_surface(&path, false, QuerySurface::new());
+        for (sql, action) in [
+            (
+                "/* note */ DELETE FROM confidential_marker_table",
+                ActionCode::Delete,
+            ),
+            (
+                "WITH data AS (SELECT 1) UPDATE confidential_marker_table SET id=1",
+                ActionCode::Update,
+            ),
+            ("PRAGMA user_version", ActionCode::Pragma),
+            (
+                "ATTACH 'confidential_marker_path' AS part",
+                ActionCode::Attach,
+            ),
+            (
+                "EXPLAIN SELECT id FROM confidential_marker_table",
+                ActionCode::Read,
+            ),
+        ] {
+            let err = sandbox.query(sql, &inputs, &opts).await.unwrap_err();
+            assert!(!format!("{err:?} {err}").contains("confidential_marker"));
+            let Error::Sandbox(SandboxError::Denied(denial)) = err else {
+                panic!("{err:?}")
+            };
+            assert_eq!(denial.action, action);
+            assert_eq!(denial.primary, Some(PrimaryErrCode::Auth));
+            assert_eq!(denial.stage, SandboxStage::Prepare);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn refusals_separate_caller_offsets_from_private_failures() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("offsets.db");
+        let db = Musq::new().create_if_missing(true).open(&path).await?;
+        db.close().await;
+        let opts = SandboxQueryOptions::new();
+        let inputs = SandboxBindings::None;
+        let sandbox = ReadOnlySandbox::from_surface(&path, false, QuerySurface::new());
+        let sql = "   SELECT 'é🙂' AS label, FROM confidential_marker_table";
+        let err = sandbox.query(sql, &inputs, &opts).await.unwrap_err();
+        let Error::Sandbox(SandboxError::Sqlite(failure)) = err else {
+            panic!("{err:?}")
+        };
+        assert_eq!(failure.stage, SandboxStage::Prepare);
+        assert_eq!(failure.primary, PrimaryErrCode::Error);
+        assert_eq!(failure.kind, SandboxFailureKind::Syntax);
+        assert_eq!(failure.offset, sql.find("FROM"));
+        for (sql, reason) in [
+            ("/* empty */", SandboxRejection::Empty),
+            (
+                "SELECT 'é', '",
+                SandboxRejection::InvalidSyntax {
+                    offset: "SELECT 'é', ".len(),
+                },
+            ),
+            (
+                "SELECT 'é'\0",
+                SandboxRejection::InvalidSyntax {
+                    offset: "SELECT 'é'".len(),
+                },
+            ),
+            ("SELECT 1; SELECT 2", SandboxRejection::Multiple),
+            (
+                "WITH sqlite_master AS (SELECT 1) SELECT 1",
+                SandboxRejection::CteCollision,
+            ),
+        ] {
+            assert!(matches!(sandbox.query(sql, &inputs, &opts).await,
+                Err(Error::Sandbox(SandboxError::Rejected(actual))) if actual == reason
+            ));
+        }
+        let err = sandbox
+            .query("SELECT abs(-9223372036854775808)", &inputs, &opts)
+            .await
+            .unwrap_err();
+        let Error::Sandbox(SandboxError::Sqlite(failure)) = err else {
+            panic!("{err:?}")
+        };
+        assert_eq!(failure.stage, SandboxStage::Execute);
+        assert_eq!(failure.offset, None);
+
+        let broken = QuerySurface::new().with_prepare_hook(|conn, _| {
+            Box::pin(async move {
+                query("SELECT confidential_marker FROM FROM secret")
+                    .execute(&*conn)
+                    .await?;
+                Ok(())
+            })
+        });
+        let sandbox = ReadOnlySandbox::from_surface(&path, false, broken);
+        let err = sandbox
+            .query(
+                "SELECT 'public text longer than the private offset'",
+                &inputs,
+                &opts,
+            )
+            .await
+            .unwrap_err();
+        assert!(!format!("{err:?} {err}").contains("confidential_marker"));
+        let Error::Sandbox(SandboxError::Sqlite(failure)) = err else {
+            panic!("{err:?}")
+        };
+        assert_eq!(failure.stage, SandboxStage::Setup);
+        assert_eq!(failure.offset, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resolution_errors_keep_the_category_and_discard_identifiers() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("resolve.db");
+        let db = Musq::new().create_if_missing(true).open(&path).await?;
+        db.close().await;
+        let sandbox = ReadOnlySandbox::from_surface(&path, false, QuerySurface::new());
+        for (sql, expected) in [
+            (
+                "SELECT * FROM confidential_marker",
+                SandboxFailureKind::UnknownRelation,
+            ),
+            (
+                "SELECT confidential_marker",
+                SandboxFailureKind::UnknownColumn,
+            ),
+            (
+                "SELECT confidential_marker()",
+                SandboxFailureKind::UnknownFunction,
+            ),
+        ] {
+            let err = sandbox
+                .query(sql, &SandboxBindings::None, &SandboxQueryOptions::new())
+                .await
+                .unwrap_err();
+            assert!(!format!("{err:?} {err}").contains("confidential_marker"));
+            let Error::Sandbox(SandboxError::Sqlite(failure)) = err else {
+                panic!("{err:?}")
+            };
+            assert_eq!(failure.stage, SandboxStage::Prepare);
+            assert_eq!(failure.kind, expected);
+            assert_eq!(failure.primary, PrimaryErrCode::Error);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn program_limit_preserves_nomem_without_guessing_a_cause() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("small.db");
+        let db = Musq::new().create_if_missing(true).open(&path).await?;
+        db.close().await;
+        let sandbox = ReadOnlySandbox::from_surface(&path, false, QuerySurface::new()).limits(
+            SandboxLimits {
+                vdbe_ops: 200,
+                ..SandboxLimits::default()
+            },
+        );
+        let opts = SandboxQueryOptions::new();
+        let inputs = SandboxBindings::None;
+        let mut sql = String::from("SELECT CASE ");
+        for i in 0..50 {
+            write!(sql, "WHEN {i} + 1 = {i} THEN {i} ")?;
+        }
+        sql.push_str("END");
+        let err = sandbox.query(&sql, &inputs, &opts).await.unwrap_err();
+        let Error::Sandbox(SandboxError::Sqlite(failure)) = err else {
+            panic!("{err:?}")
+        };
+        assert_eq!(failure.stage, SandboxStage::Prepare);
+        assert_eq!(failure.kind, SandboxFailureKind::Resource);
+        assert_eq!(failure.primary, PrimaryErrCode::NoMem);
+        assert_eq!(
+            sandbox.query("SELECT 1", &inputs, &opts).await?.rows.len(),
+            1
+        );
         Ok(())
     }
 }
