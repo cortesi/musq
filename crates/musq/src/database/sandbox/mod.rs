@@ -7,8 +7,8 @@ use std::{
 };
 
 use super::{
-    Database, GuardSlot, SchemaCatalog, catalog::CatalogSource, ensure_no_live_wal,
-    surface::QuerySurface,
+    Database, FileIdentity, GuardSlot, PinnedFile, SchemaCatalog, catalog::CatalogSource,
+    ensure_no_live_wal, surface::QuerySurface,
 };
 #[cfg(test)]
 use crate::work::format_timeout_seconds;
@@ -408,10 +408,21 @@ pub struct SandboxTableSchema {
     pub sql: String,
 }
 
+/// Resolution state captured when a [`ReadOnlySandbox`] is constructed.
+#[derive(Debug, Clone)]
+enum SandboxTarget {
+    /// Canonical path and on-disk file identity verified at construction.
+    Pinned(PinnedFile),
+    /// The path could not be canonicalized to a regular file at construction;
+    /// every subsequent open fails closed.
+    Unpinned,
+}
+
 /// Hardened read-only SQL sandbox over a composed [`QuerySurface`].
 ///
 /// Each [`Self::query`] call opens a fresh unpooled read-only SQLite
-/// connection with `SQLITE_DBCONFIG_DEFENSIVE`, `trusted_schema = OFF`,
+/// connection with `SQLITE_OPEN_NOFOLLOW`, canonical-path and [`FileIdentity`]
+/// verification, `SQLITE_DBCONFIG_DEFENSIVE`, `trusted_schema = OFF`,
 /// `PRAGMA query_only = ON`, `SqliteLimit` caps, `statement_timeout`,
 /// `TEMP` views, pre-authorizer `prepare_hooks`, and a strict SQLite
 /// authorizer blocking `_musq_modules`, `sqlite_*` catalog tables, unexposed
@@ -424,8 +435,10 @@ pub struct SandboxTableSchema {
 pub struct ReadOnlySandbox {
     /// Keep the source reservation while the sandbox can open new connections.
     guard: GuardSlot,
-    /// Target database file path.
+    /// Target database file path (canonical when pinned).
     path: PathBuf,
+    /// Pinned canonical path and on-disk identity enforced on every open.
+    target: SandboxTarget,
     /// Open SQLite connection with `immutable=1`.
     immutable: bool,
     /// Host policy for schema loading, trusted setup and caller SQL.
@@ -471,10 +484,17 @@ impl ReadOnlySandbox {
 
     /// Select exactly the given registered modules of `db`.
     pub fn new(db: &Database, modules: &[&str]) -> Result<Self> {
-        let mut sandbox =
-            Self::from_surface(db.path(), db.is_immutable(), db.query_surface(modules)?);
-        sandbox.guard = db.0.guard.clone();
-        Ok(sandbox)
+        let pinned = PinnedFile::pin_path(db.path(), db.is_immutable())
+            .map_err(|_| Error::Sandbox(SandboxError::TargetChanged))?;
+        let surface = db.query_surface(modules)?;
+        Ok(Self {
+            guard: db.0.guard.clone(),
+            path: pinned.canonical_path().to_path_buf(),
+            target: SandboxTarget::Pinned(pinned),
+            limits: SandboxLimits::default(),
+            immutable: db.is_immutable(),
+            surface,
+        })
     }
 
     /// Discover the ordinary user tables of an independently authorized file.
@@ -490,8 +510,34 @@ impl ReadOnlySandbox {
         selection: Option<Vec<String>>,
         options: &SandboxQueryOptions,
     ) -> Result<Self> {
-        let mut sandbox = Self::from_surface(path, immutable, QuerySurface::new())
+        let sandbox = Self::from_surface(path, immutable, QuerySurface::new())
             .limits(SandboxLimits::ordinary_file());
+        Self::discover_file(sandbox, selection, options).await
+    }
+
+    /// Discover the ordinary user tables of a file whose on-disk
+    /// [`FileIdentity`] was already captured during host authorization.
+    ///
+    /// Fails closed with [`SandboxError::TargetChanged`] if `path` no longer
+    /// resolves to a regular file with `identity` before discovery opens it.
+    pub async fn for_file_pinned(
+        path: impl Into<PathBuf>,
+        immutable: bool,
+        selection: Option<Vec<String>>,
+        identity: FileIdentity,
+        options: &SandboxQueryOptions,
+    ) -> Result<Self> {
+        let sandbox = Self::from_surface_pinned(path, immutable, QuerySurface::new(), identity)?
+            .limits(SandboxLimits::ordinary_file());
+        Self::discover_file(sandbox, selection, options).await
+    }
+
+    /// Populate `sandbox` with the discovered ordinary-table surface.
+    async fn discover_file(
+        mut sandbox: Self,
+        selection: Option<Vec<String>>,
+        options: &SandboxQueryOptions,
+    ) -> Result<Self> {
         let work = SandboxWork::new(options);
         work.run(async {
             let mut conn = sandbox.open_conn(options, &work).await?;
@@ -514,14 +560,63 @@ impl ReadOnlySandbox {
 
     /// Create a [`ReadOnlySandbox`] for `path` using an explicit
     /// [`QuerySurface`].
+    ///
+    /// Canonicalizes `path` and pins its on-disk [`FileIdentity`] immediately.
+    /// If `path` cannot be resolved to a regular file at construction time,
+    /// subsequent opens fail closed.
     #[must_use]
     pub fn from_surface(path: impl Into<PathBuf>, immutable: bool, surface: QuerySurface) -> Self {
-        Self {
+        let raw_path = path.into();
+        match PinnedFile::pin_path(&raw_path, immutable) {
+            Ok(pinned) => Self {
+                guard: GuardSlot::default(),
+                path: pinned.canonical_path().to_path_buf(),
+                target: SandboxTarget::Pinned(pinned),
+                limits: SandboxLimits::default(),
+                immutable,
+                surface,
+            },
+            Err(_) => Self {
+                guard: GuardSlot::default(),
+                path: raw_path,
+                target: SandboxTarget::Unpinned,
+                limits: SandboxLimits::default(),
+                immutable,
+                surface,
+            },
+        }
+    }
+
+    /// Create a [`ReadOnlySandbox`] for `path` using an explicit
+    /// [`QuerySurface`] and an already-authorized [`FileIdentity`].
+    ///
+    /// Fails closed with [`SandboxError::TargetChanged`] if `path` does not
+    /// resolve to a regular file matching `identity`.
+    pub fn from_surface_pinned(
+        path: impl Into<PathBuf>,
+        immutable: bool,
+        surface: QuerySurface,
+        identity: FileIdentity,
+    ) -> Result<Self> {
+        let raw_path = path.into();
+        let pinned = PinnedFile::with_identity(&raw_path, identity, immutable)?;
+        Ok(Self {
             guard: GuardSlot::default(),
-            path: path.into(),
+            path: pinned.canonical_path().to_path_buf(),
+            target: SandboxTarget::Pinned(pinned),
             limits: SandboxLimits::default(),
             immutable,
             surface,
+        })
+    }
+
+    /// Return the pinned on-disk [`FileIdentity`], if this sandbox resolved its
+    /// target at construction time.
+    #[must_use]
+    pub const fn identity(&self) -> Option<FileIdentity> {
+        match &self.target {
+            SandboxTarget::Pinned(pinned) => Some(pinned.identity()),
+            SandboxTarget::Unpinned => None,
         }
     }
 
@@ -594,6 +689,22 @@ impl ReadOnlySandbox {
             .collect()
     }
 
+    /// Return the pinned file metadata or fail closed when construction could
+    /// not pin a regular file.
+    fn require_pinned(&self) -> Result<&PinnedFile> {
+        match &self.target {
+            SandboxTarget::Pinned(pinned) => Ok(pinned),
+            SandboxTarget::Unpinned => Err(SandboxError::Sqlite(SandboxFailure {
+                stage: SandboxStage::Open,
+                kind: SandboxFailureKind::Other,
+                primary: PrimaryErrCode::CantOpen,
+                extended: None,
+                offset: None,
+            })
+            .into()),
+        }
+    }
+
     /// Open a fresh hardened read-only SQLite connection configured with
     /// `options`.
     async fn open_conn(
@@ -602,12 +713,15 @@ impl ReadOnlySandbox {
         work: &SandboxWork,
     ) -> Result<Connection> {
         work.check()?;
+        let pinned = self.require_pinned()?;
+        pinned.verify()?;
         if self.immutable {
-            ensure_no_live_wal(&self.path)?;
+            ensure_no_live_wal(pinned.canonical_path())?;
         }
         let mut musq_opts = Musq::new()
-            .filename(&self.path)
+            .filename(pinned.canonical_path())
             .read_only(true)
+            .nofollow(true)
             .immutable(self.immutable)
             .sandbox_limits(self.limits)
             .sandbox_work(work)
@@ -617,9 +731,15 @@ impl ReadOnlySandbox {
             .pragma("mmap_size", "0");
 
         musq_opts.guard = self.guard.clone();
-        Connection::connect_with(&musq_opts)
+        musq_opts.pinned_file = Some(pinned.clone());
+        let conn = Connection::connect_with(&musq_opts)
             .await
-            .map_err(|err| redact_sqlite(err, SandboxStage::Open, None))
+            .map_err(|err| redact_sqlite(err, SandboxStage::Open, None))?;
+        if let Err(err) = pinned.verify() {
+            conn.close().await.ok();
+            return Err(err);
+        }
+        Ok(conn)
     }
 
     /// Open one hardened connection and pin main before resolving membership.
@@ -629,7 +749,14 @@ impl ReadOnlySandbox {
         work: &SandboxWork,
     ) -> Result<Connection> {
         let conn = self.open_conn(options, work).await?;
-        pin(&conn).await?;
+        if let Err(err) = pin(&conn).await {
+            conn.close().await.ok();
+            return Err(err);
+        }
+        if let Err(err) = self.require_pinned().and_then(PinnedFile::verify) {
+            conn.close().await.ok();
+            return Err(err);
+        }
         Ok(conn)
     }
 

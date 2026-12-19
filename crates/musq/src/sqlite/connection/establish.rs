@@ -10,12 +10,14 @@ use std::{
 };
 
 use libsqlite3_sys::{
-    SQLITE_OPEN_CREATE, SQLITE_OPEN_EXRESCODE, SQLITE_OPEN_FULLMUTEX, SQLITE_OPEN_NOMUTEX,
-    SQLITE_OPEN_READONLY, SQLITE_OPEN_READWRITE,
+    SQLITE_OPEN_CREATE, SQLITE_OPEN_EXRESCODE, SQLITE_OPEN_FULLMUTEX, SQLITE_OPEN_NOFOLLOW,
+    SQLITE_OPEN_NOMUTEX, SQLITE_OPEN_READONLY, SQLITE_OPEN_READWRITE,
 };
 
 use crate::{
-    Error, Musq, Result, SandboxLimits,
+    Error, Musq, Result, SandboxError, SandboxLimits,
+    database::PinnedFile,
+    error::ExtendedErrCode,
     musq::GuardSlot,
     sqlite::{
         connection::{ConnectionState, LogSettings, StatementCache, handle::ConnectionHandle},
@@ -36,6 +38,8 @@ pub struct EstablishParams {
     filename: CString,
     /// SQLite open flags.
     open_flags: i32,
+    /// Optional canonical path and on-disk identity verified around open.
+    pinned_file: Option<PinnedFile>,
     /// Busy timeout to apply after connection.
     busy_timeout: Duration,
     /// Logging configuration.
@@ -99,6 +103,9 @@ impl EstablishParams {
             SQLITE_OPEN_READWRITE
         };
         flags |= SQLITE_OPEN_EXRESCODE;
+        if options.nofollow || options.pinned_file.is_some() {
+            flags |= SQLITE_OPEN_NOFOLLOW;
+        }
 
         let mut query_params: Vec<String> = vec![];
 
@@ -144,6 +151,7 @@ impl EstablishParams {
             _guard: options.guard.clone(),
             filename,
             open_flags: flags,
+            pinned_file: options.pinned_file.clone(),
             busy_timeout: options.busy_timeout,
             log_settings: options.log_settings,
             statement_cache_capacity: options.statement_cache_capacity,
@@ -179,6 +187,10 @@ impl EstablishParams {
             null()
         };
 
+        if let Some(pinned) = &self.pinned_file {
+            pinned.verify()?;
+        }
+
         // <https://www.sqlite.org/c3ref/open.html>
         // SAFETY: `filename` is a valid CString; `handle` is a local
         // out-parameter and vfs is null or a static C string.
@@ -187,6 +199,9 @@ impl EstablishParams {
 
         if let Err(e) = open_res {
             // handle is already closed inside `open_v2`
+            if self.pinned_file.is_some() && e.extended == Some(ExtendedErrCode::CantOpenSymlink) {
+                return Err(SandboxError::TargetChanged.into());
+            }
             return Err(e.into());
         }
 
@@ -200,6 +215,15 @@ impl EstablishParams {
 
         // SAFE: tested for NULL just above and open_v2 succeeded
         let handle = unsafe { ConnectionHandle::new(handle) };
+
+        if let Some(pinned) = &self.pinned_file {
+            pinned.verify()?;
+            // SAFETY: `handle` is a newly opened live connection owned by this
+            // thread.
+            if unsafe { ffi::main_db_has_moved(handle.as_ptr()) }.map_err(Error::from)? {
+                return Err(SandboxError::TargetChanged.into());
+            }
+        }
 
         if self.sandbox_work.is_some() {
             // An auxiliary sorter thread has no connection-local owner.

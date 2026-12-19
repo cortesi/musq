@@ -384,6 +384,11 @@ pub enum SandboxError {
     /// Query parameter could not be bound.
     #[error("invalid sandbox query parameter: {0}")]
     InvalidParameter(String),
+
+    /// The pinned database path was removed, replaced, or redirected through
+    /// a symbolic link.
+    #[error("sandbox database target changed or resolved through a symbolic link")]
+    TargetChanged,
 }
 
 /// Represents all the ways a method can fail within Musq.

@@ -19,6 +19,7 @@ use std::{
     cmp::Ordering,
     collections::BTreeMap,
     fmt::{Debug, Display},
+    fs::{File, Metadata},
     hash::Hash,
     marker::Unpin,
     num::TryFromIntError,
@@ -1851,6 +1852,27 @@ impl From<Query> for Expr {}
 
 impl IntoValuesEntry for Expr {}
 
+/// On-disk identity of a regular database file.
+///
+/// On Unix, this pairs the device ID and inode number (`dev`, `ino`) so
+/// replacing a file or redirecting a parent directory through a symbolic link
+/// is detected even when the path spelling does not change. On other platforms,
+/// this records the file length and modification timestamp.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct FileIdentity {/* private fields */}
+
+impl FileIdentity {
+    /// Capture the on-disk identity from an open regular file handle.
+    ///
+    /// Returns [`io::ErrorKind::InvalidData`] if the open handle does not refer
+    /// to a regular file.
+    pub fn from_file(file: &File) -> std::io::Result<Self>;
+
+    /// Extract the on-disk identity from already-fetched file metadata.
+    #[must_use]
+    pub fn from_metadata(metadata: &Metadata) -> Self;
+}
+
 /// One row returned by `PRAGMA foreign_key_check`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ForeignKeyViolation {
@@ -2292,6 +2314,11 @@ impl Musq {
     /// | statement_timeout | unset |
     #[must_use]
     pub fn new() -> Self;
+
+    /// Reject symbolic links in the database path by setting
+    /// `SQLITE_OPEN_NOFOLLOW`.
+    #[must_use]
+    pub const fn nofollow(self, nofollow: bool) -> Self;
 
     /// Open a file
     pub async fn open(self, filename: impl AsRef<Path>) -> crate::Result<Pool>;
@@ -3155,7 +3182,8 @@ impl QuerySurfaceBuilder {
 /// Hardened read-only SQL sandbox over a composed [`QuerySurface`].
 ///
 /// Each [`Self::query`] call opens a fresh unpooled read-only SQLite
-/// connection with `SQLITE_DBCONFIG_DEFENSIVE`, `trusted_schema = OFF`,
+/// connection with `SQLITE_OPEN_NOFOLLOW`, canonical-path and [`FileIdentity`]
+/// verification, `SQLITE_DBCONFIG_DEFENSIVE`, `trusted_schema = OFF`,
 /// `PRAGMA query_only = ON`, `SqliteLimit` caps, `statement_timeout`,
 /// `TEMP` views, pre-authorizer `prepare_hooks`, and a strict SQLite
 /// authorizer blocking `_musq_modules`, `sqlite_*` catalog tables, unexposed
@@ -3208,10 +3236,44 @@ impl ReadOnlySandbox {
         options: &SandboxQueryOptions,
     ) -> crate::Result<Self>;
 
+    /// Discover the ordinary user tables of a file whose on-disk
+    /// [`FileIdentity`] was already captured during host authorization.
+    ///
+    /// Fails closed with [`SandboxError::TargetChanged`] if `path` no longer
+    /// resolves to a regular file with `identity` before discovery opens it.
+    pub async fn for_file_pinned(
+        path: impl Into<PathBuf>,
+        immutable: bool,
+        selection: Option<Vec<String>>,
+        identity: FileIdentity,
+        options: &SandboxQueryOptions,
+    ) -> crate::Result<Self>;
+
     /// Create a [`ReadOnlySandbox`] for `path` using an explicit
     /// [`QuerySurface`].
+    ///
+    /// Canonicalizes `path` and pins its on-disk [`FileIdentity`] immediately.
+    /// If `path` cannot be resolved to a regular file at construction time,
+    /// subsequent opens fail closed.
     #[must_use]
     pub fn from_surface(path: impl Into<PathBuf>, immutable: bool, surface: QuerySurface) -> Self;
+
+    /// Create a [`ReadOnlySandbox`] for `path` using an explicit
+    /// [`QuerySurface`] and an already-authorized [`FileIdentity`].
+    ///
+    /// Fails closed with [`SandboxError::TargetChanged`] if `path` does not
+    /// resolve to a regular file matching `identity`.
+    pub fn from_surface_pinned(
+        path: impl Into<PathBuf>,
+        immutable: bool,
+        surface: QuerySurface,
+        identity: FileIdentity,
+    ) -> crate::Result<Self>;
+
+    /// Return the pinned on-disk [`FileIdentity`], if this sandbox resolved its
+    /// target at construction time.
+    #[must_use]
+    pub const fn identity(&self) -> Option<FileIdentity>;
 
     /// Return whether connections open with `immutable=1`.
     #[must_use]
@@ -3527,6 +3589,10 @@ pub enum SandboxError {
     /// Query parameter could not be bound.
     #[error("invalid sandbox query parameter: {0}")]
     InvalidParameter(String),
+    /// The pinned database path was removed, replaced, or redirected through
+    /// a symbolic link.
+    #[error("sandbox database target changed or resolved through a symbolic link")]
+    TargetChanged,
 }
 
 /// Safe SQLite diagnostics for a sandbox operation.

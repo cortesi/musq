@@ -14,11 +14,13 @@ mod tests {
     };
 
     use musq::{
-        ActionCode, BindingError, Connection, Database, DatabaseOptions, Error, FunctionFlags,
-        Module, Musq, QueryCompletion, QuerySurface, ReadOnlySandbox, Result, SandboxBindings,
-        SandboxColumnInfo, SandboxError, SandboxFailureKind, SandboxQueryOptions, SandboxRejection,
-        SandboxStage, SandboxTableInfo, Text, Transaction, Value, ensure_no_live_wal, fleet_query,
-        query, query_as,
+        ActionCode, BindingError, Connection, Database, DatabaseOptions, Error, FileIdentity,
+        FunctionFlags, Module, Musq, QueryCompletion, QuerySurface, ReadOnlySandbox, Result,
+        SandboxBindings, SandboxColumnInfo, SandboxError, SandboxFailureKind, SandboxQueryOptions,
+        SandboxRejection, SandboxStage, SandboxTableInfo, Text, Transaction, Value,
+        ensure_no_live_wal,
+        error::{ExtendedErrCode, PrimaryErrCode},
+        fleet_query, query, query_as,
     };
     use tempfile::tempdir;
 
@@ -2479,6 +2481,295 @@ mod tests {
         assert_eq!(res.rows[0][0].int64()?, 5);
 
         db.close().await?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn parent_directory_symlink_swap_fails_closed_for_queries_and_sessions()
+    -> anyhow::Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir()?;
+        let data_dir = dir.path().join("data");
+        let data_orig = dir.path().join("data_orig");
+        let outside_dir = dir.path().join("outside");
+        fs::create_dir(&data_dir)?;
+        fs::create_dir(&outside_dir)?;
+
+        let inside_path = data_dir.join("db.sqlite");
+        let outside_path = outside_dir.join("db.sqlite");
+        let inside_db = seed_db(&inside_path, "inside").await?;
+        let outside_db = seed_db(&outside_path, "outside").await?;
+        let surface = inside_db.query_surface(&[ModA::ID])?;
+        let sandbox = ReadOnlySandbox::from_surface(&inside_path, false, surface);
+        inside_db.close().await?;
+        outside_db.close().await?;
+
+        let empty = SandboxBindings::None;
+        let opts = SandboxQueryOptions::new();
+
+        let initial = sandbox
+            .query("SELECT name FROM v_a_items WHERE id = 1", &empty, &opts)
+            .await?;
+        assert_eq!(initial.rows[0][0].text()?, "inside-item-1");
+
+        let initial_session = sandbox.read_session(&opts).await?;
+        let session_row = initial_session
+            .query("SELECT name FROM v_a_items WHERE id = 1", &empty)
+            .await?;
+        assert_eq!(session_row.rows[0][0].text()?, "inside-item-1");
+        initial_session.close().await?;
+
+        fs::rename(&data_dir, &data_orig)?;
+        symlink(&outside_dir, &data_dir)?;
+
+        let query_err = sandbox
+            .query("SELECT name FROM v_a_items WHERE id = 1", &empty, &opts)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(query_err, Error::Sandbox(SandboxError::TargetChanged)),
+            "expected SandboxError::TargetChanged after parent symlink swap, got {query_err:?}"
+        );
+
+        let session_err = sandbox
+            .read_session(&opts)
+            .await
+            .err()
+            .expect("read_session must fail closed after parent symlink swap");
+        assert!(
+            matches!(session_err, Error::Sandbox(SandboxError::TargetChanged)),
+            "expected SandboxError::TargetChanged on read_session after parent symlink swap, got {session_err:?}"
+        );
+
+        let tables_err = sandbox.tables(&opts).await.unwrap_err();
+        assert!(
+            matches!(tables_err, Error::Sandbox(SandboxError::TargetChanged)),
+            "expected SandboxError::TargetChanged on tables after parent symlink swap, got {tables_err:?}"
+        );
+
+        let schema_err = sandbox.schema("v_a_items", &opts).await.unwrap_err();
+        assert!(
+            matches!(schema_err, Error::Sandbox(SandboxError::TargetChanged)),
+            "expected SandboxError::TargetChanged on schema after parent symlink swap, got {schema_err:?}"
+        );
+
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn replaced_target_file_fails_closed_even_without_symlinks() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let data_dir = dir.path().join("data");
+        let outside_dir = dir.path().join("outside");
+        fs::create_dir(&data_dir)?;
+        fs::create_dir(&outside_dir)?;
+
+        let inside_path = data_dir.join("db.sqlite");
+        let outside_path = outside_dir.join("db.sqlite");
+        let inside_db = seed_db(&inside_path, "inside").await?;
+        let outside_db = seed_db(&outside_path, "outside").await?;
+        let surface = inside_db.query_surface(&[ModA::ID])?;
+        let sandbox = ReadOnlySandbox::from_surface(&inside_path, false, surface);
+        inside_db.close().await?;
+        outside_db.close().await?;
+
+        let empty = SandboxBindings::None;
+        let opts = SandboxQueryOptions::new();
+
+        let initial = sandbox
+            .query("SELECT name FROM v_a_items WHERE id = 1", &empty, &opts)
+            .await?;
+        assert_eq!(initial.rows[0][0].text()?, "inside-item-1");
+
+        fs::remove_file(&inside_path)?;
+        fs::rename(&outside_path, &inside_path)?;
+
+        let query_err = sandbox
+            .query("SELECT name FROM v_a_items WHERE id = 1", &empty, &opts)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(query_err, Error::Sandbox(SandboxError::TargetChanged)),
+            "expected SandboxError::TargetChanged after in-place file swap, got {query_err:?}"
+        );
+
+        let session_err = sandbox
+            .read_session(&opts)
+            .await
+            .err()
+            .expect("read_session must fail closed after in-place file swap");
+        assert!(
+            matches!(session_err, Error::Sandbox(SandboxError::TargetChanged)),
+            "expected SandboxError::TargetChanged on read_session after in-place file swap, got {session_err:?}"
+        );
+
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pinned_identity_constructor_closes_authorization_to_open_window() -> anyhow::Result<()>
+    {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir()?;
+        let data_dir = dir.path().join("data");
+        let data_orig = dir.path().join("data_orig");
+        let outside_dir = dir.path().join("outside");
+        fs::create_dir(&data_dir)?;
+        fs::create_dir(&outside_dir)?;
+
+        let inside_path = data_dir.join("db.sqlite");
+        let outside_path = outside_dir.join("db.sqlite");
+        let inside_db = seed_db(&inside_path, "inside").await?;
+        let outside_db = seed_db(&outside_path, "outside").await?;
+        let surface = inside_db.query_surface(&[ModA::ID])?;
+        inside_db.close().await?;
+        outside_db.close().await?;
+
+        let authorized_file = fs::File::open(&inside_path)?;
+        let identity = FileIdentity::from_file(&authorized_file)?;
+        drop(authorized_file);
+
+        let opts = SandboxQueryOptions::new();
+        let pinned_surface =
+            ReadOnlySandbox::from_surface_pinned(&inside_path, false, surface.clone(), identity)?;
+        assert_eq!(pinned_surface.identity(), Some(identity));
+        let row = pinned_surface
+            .query(
+                "SELECT name FROM v_a_items WHERE id = 1",
+                &SandboxBindings::None,
+                &opts,
+            )
+            .await?;
+        assert_eq!(row.rows[0][0].text()?, "inside-item-1");
+
+        let pinned_discovered = ReadOnlySandbox::for_file_pinned(
+            &inside_path,
+            false,
+            Some(vec!["a_items".to_owned()]),
+            identity,
+            &opts,
+        )
+        .await?;
+        assert_eq!(pinned_discovered.identity(), Some(identity));
+
+        fs::rename(&data_dir, &data_orig)?;
+        symlink(&outside_dir, &data_dir)?;
+
+        let err = ReadOnlySandbox::from_surface_pinned(&inside_path, false, surface, identity)
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Sandbox(SandboxError::TargetChanged)),
+            "expected SandboxError::TargetChanged for stale FileIdentity, got {err:?}"
+        );
+
+        let discover_err = ReadOnlySandbox::for_file_pinned(
+            &inside_path,
+            false,
+            Some(vec!["a_items".to_owned()]),
+            identity,
+            &opts,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(discover_err, Error::Sandbox(SandboxError::TargetChanged)),
+            "expected SandboxError::TargetChanged on for_file_pinned, got {discover_err:?}"
+        );
+
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn musq_nofollow_rejects_symlink_database_and_symlink_parent() -> anyhow::Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir()?;
+        let real_dir = dir.path().join("real");
+        fs::create_dir(&real_dir)?;
+        let real_path = real_dir.join("db.sqlite");
+        let db = seed_db(&real_path, "real").await?;
+        db.close().await?;
+
+        let canonical_real = fs::canonicalize(&real_path)?;
+        let canonical_dir = canonical_real.parent().expect("parent").to_path_buf();
+
+        let file_link = canonical_dir.join("link.sqlite");
+        symlink(&canonical_real, &file_link)?;
+
+        let dir_link = canonical_dir
+            .parent()
+            .expect("grandparent")
+            .join("dir_link");
+        symlink(&canonical_dir, &dir_link)?;
+        let through_dir_link = dir_link.join("db.sqlite");
+
+        for symlink_path in [&file_link, &through_dir_link] {
+            let err = Musq::new()
+                .read_only(true)
+                .nofollow(true)
+                .open(symlink_path)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    Error::Sqlite(ref sqlite)
+                        if sqlite.primary == PrimaryErrCode::CantOpen
+                            && sqlite.extended == Some(ExtendedErrCode::CantOpenSymlink)
+                ),
+                "expected CantOpenSymlink for {}, got {err:?}",
+                symlink_path.display()
+            );
+        }
+
+        let pool = Musq::new()
+            .read_only(true)
+            .nofollow(true)
+            .open(&canonical_real)
+            .await?;
+        let count: i64 = query_as::<(i64,)>("SELECT count(*) FROM a_items")
+            .fetch_one(&pool)
+            .await?
+            .0;
+        assert_eq!(count, 5);
+        pool.close().await;
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unpinned_missing_path_stays_closed_even_if_file_appears_later() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let late_path = dir.path().join("late.sqlite");
+        let sandbox = ReadOnlySandbox::from_surface(&late_path, false, QuerySurface::new());
+        assert_eq!(sandbox.identity(), None);
+
+        let db = seed_db(&late_path, "late").await?;
+        db.close().await?;
+
+        let err = sandbox
+            .query(
+                "SELECT 1",
+                &SandboxBindings::None,
+                &SandboxQueryOptions::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::Sandbox(SandboxError::Sqlite(ref failure))
+                    if failure.stage == SandboxStage::Open
+                        && failure.primary == PrimaryErrCode::CantOpen
+            ),
+            "expected closed open failure for unpinned sandbox, got {err:?}"
+        );
         Ok(())
     }
 }

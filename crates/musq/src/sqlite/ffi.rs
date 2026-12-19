@@ -71,6 +71,34 @@ pub(in crate::sqlite) unsafe fn open_v2(
     }
 }
 
+/// Check whether SQLite reports that the `main` database file moved or changed
+/// inode after `sqlite3_open_v2`.
+///
+/// # Safety
+/// - `db` must be a valid pointer to an open SQLite connection.
+#[inline]
+#[must_use = "handle the Result"]
+pub(in crate::sqlite) unsafe fn main_db_has_moved(
+    db: *mut sqlite3,
+) -> StdResult<bool, SqliteError> {
+    let mut moved: c_int = 0;
+    let rc = unsafe {
+        ffi_sys::sqlite3_file_control(
+            db,
+            c"main".as_ptr(),
+            ffi_sys::SQLITE_FCNTL_HAS_MOVED,
+            (&raw mut moved).cast(),
+        )
+    };
+    if rc == ffi_sys::SQLITE_OK {
+        Ok(moved != 0)
+    } else if rc == ffi_sys::SQLITE_NOTFOUND {
+        Ok(false)
+    } else {
+        Err(SqliteError::new(db))
+    }
+}
+
 /// Wrapper around [`sqlite3_busy_timeout`].
 ///
 /// # Safety

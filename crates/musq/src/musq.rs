@@ -14,6 +14,7 @@ use log::LevelFilter;
 
 use crate::{
     FunctionFlags, Result, SandboxLimits, Value,
+    database::PinnedFile,
     debugfn::DebugFn,
     logger::LogSettings,
     pool,
@@ -120,6 +121,10 @@ pub struct Musq {
     pub(crate) log_settings: LogSettings,
     /// Whether to open the database as immutable.
     pub(crate) immutable: bool,
+    /// Whether to pass `SQLITE_OPEN_NOFOLLOW` to reject symbolic links.
+    pub(crate) nofollow: bool,
+    /// Optional canonical path and on-disk identity verified around open.
+    pub(crate) pinned_file: Option<PinnedFile>,
     /// Optional VFS name.
     pub(crate) vfs: Option<String>,
 
@@ -253,6 +258,8 @@ impl Musq {
             busy_timeout: Duration::from_secs(5),
             log_settings: Default::default(),
             immutable: false,
+            nofollow: false,
+            pinned_file: None,
             vfs: None,
             pragmas,
             serialized: false,
@@ -421,6 +428,14 @@ impl Musq {
     #[must_use]
     pub fn immutable(mut self, immutable: bool) -> Self {
         self.immutable = immutable;
+        self
+    }
+
+    /// Reject symbolic links in the database path by setting
+    /// `SQLITE_OPEN_NOFOLLOW`.
+    #[must_use]
+    pub const fn nofollow(mut self, nofollow: bool) -> Self {
+        self.nofollow = nofollow;
         self
     }
 

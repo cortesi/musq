@@ -93,8 +93,8 @@ pub use crate::{
     conditions::Conditions,
     database::{
         ArchivePublication, Database, DatabaseId, DatabaseOptions, DatabaseRegistry, DdlScope,
-        Module, ModuleMount, ModuleRecord, QuerySurface, QuerySurfaceBuilder, ReadOnlySandbox,
-        ReadSession, SandboxColumnInfo, SandboxPrepareHook, SandboxQueryOptions,
+        FileIdentity, Module, ModuleMount, ModuleRecord, QuerySurface, QuerySurfaceBuilder,
+        ReadOnlySandbox, ReadSession, SandboxColumnInfo, SandboxPrepareHook, SandboxQueryOptions,
         SandboxQueryResult, SandboxTableInfo, SandboxTableSchema, SchemaCatalog, Scope,
         SearchCorpus, SearchFragments, SearchPage, SearchSource, SearchTokenizer, Selection,
         StorageReport, TableBuilder, TreeKind, TreeStorage, ViewMetadata, ensure_no_live_wal,

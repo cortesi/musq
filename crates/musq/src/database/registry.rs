@@ -1,56 +1,15 @@
 //! Canonical-path registry of shared writable [`Database`] handles.
 
-#[cfg(not(unix))]
-use std::time::SystemTime;
 use std::{
     collections::HashMap,
-    fs,
     path::{Path, PathBuf},
     sync::{Arc, Weak},
 };
 
 use tokio::sync::Mutex;
 
-use super::{Database, DatabaseInner, Module, probe_existing_with_module};
+use super::{Database, DatabaseInner, FileIdentity, Module, probe_existing_with_module};
 use crate::{DatabaseOptions, Result};
-
-/// On-disk identity of a database file so deleted-and-recreated paths do not
-/// reuse a stale [`Database`] handle.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FileIdentity {
-    /// Device ID containing the file.
-    #[cfg(unix)]
-    dev: u64,
-    /// Inode number of the file.
-    #[cfg(unix)]
-    ino: u64,
-    /// File length in bytes.
-    #[cfg(not(unix))]
-    len: u64,
-    /// File modification timestamp, when available.
-    #[cfg(not(unix))]
-    modified: Option<SystemTime>,
-}
-
-/// Captures the on-disk identity of `path`, if it exists.
-fn file_identity(path: &Path) -> Option<FileIdentity> {
-    let meta = fs::metadata(path).ok()?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        Some(FileIdentity {
-            dev: meta.dev(),
-            ino: meta.ino(),
-        })
-    }
-    #[cfg(not(unix))]
-    {
-        Some(FileIdentity {
-            len: meta.len(),
-            modified: meta.modified().ok(),
-        })
-    }
-}
 
 /// Writable [`Database`] entry in [`DatabaseRegistry`].
 #[derive(Debug)]
@@ -178,7 +137,7 @@ fn register(guard: &mut HashMap<PathBuf, RegisteredDb>, canonical: &Path, db: &D
         canonical.to_path_buf(),
         RegisteredDb {
             db: Arc::downgrade(&db.0),
-            identity: file_identity(canonical),
+            identity: FileIdentity::of_path(canonical),
         },
     );
 }
@@ -195,7 +154,8 @@ fn live_entry(
         && let Some(inner) = entry.db.upgrade()
     {
         let db = Database(inner);
-        let same_file = entry.identity.is_some() && entry.identity == file_identity(canonical);
+        let same_file =
+            entry.identity.is_some() && entry.identity == FileIdentity::of_path(canonical);
         if same_file && !db.pool().is_closed() {
             if let Some(guard) = &options.guard {
                 db.retain_lifetime_guard(guard.0.clone());

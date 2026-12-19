@@ -21,6 +21,7 @@ use self::writer::{Commit, LazyWriter, ShutdownMode};
 pub use self::{
     archive::ArchivePublication,
     catalog::{DdlScope, SchemaCatalog},
+    identity::{FileIdentity, PinnedFile},
     module::{Module, ModuleMount, ModuleRecord, module_record_on, verify_module_on},
     registry::DatabaseRegistry,
     sandbox::{
@@ -44,6 +45,8 @@ use crate::{
 mod archive;
 /// Pinned physical schema and trusted declaration checks.
 mod catalog;
+/// On-disk identity and canonical-path pinning for database files.
+mod identity;
 /// Composable schema modules and `_musq_modules` registry.
 mod module;
 /// Canonical-path registry of shared writable database handles.
