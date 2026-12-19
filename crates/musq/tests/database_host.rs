@@ -1307,10 +1307,18 @@ mod tests {
                 Ok::<_, Error>((cache, temp, ckpt, sync))
             })
             .await?;
-        assert_eq!(writer_cache, -65536);
+        assert_eq!(writer_cache, -131_072);
         assert_eq!(writer_temp, 2, "temp_store = MEMORY (2)");
-        assert_eq!(writer_ckpt, 16384);
+        // Built-in SQLite autocheckpoint is disabled in favor of musq's
+        // delta-based `sqlite3_wal_hook`.
+        assert_eq!(writer_ckpt, 0);
         assert_eq!(writer_sync, 1, "synchronous = NORMAL (1)");
+
+        let writer_mmap: i64 = db
+            .write(async |tx| query_scalar("PRAGMA mmap_size").fetch_one(&*tx).await)
+            .await?;
+        let expected_mmap = i64::try_from(DatabaseOptions::new().mmap_size_bytes).unwrap();
+        assert_eq!(writer_mmap, expected_mmap);
 
         let pool_cache: i64 = query_scalar("PRAGMA cache_size")
             .fetch_one(db.pool())
@@ -1318,8 +1326,12 @@ mod tests {
         let pool_temp: i64 = query_scalar("PRAGMA temp_store")
             .fetch_one(db.pool())
             .await?;
+        let pool_mmap: i64 = query_scalar("PRAGMA mmap_size")
+            .fetch_one(db.pool())
+            .await?;
         assert_eq!(pool_cache, -16384);
         assert_eq!(pool_temp, 2);
+        assert_eq!(pool_mmap, expected_mmap);
         db.close().await?;
 
         let custom = Database::open(
@@ -1327,25 +1339,116 @@ mod tests {
             DatabaseOptions::new()
                 .cache_size_kib(-4096)
                 .writer_cache_size_kib(-12288)
+                .mmap_size_bytes(0)
                 .wal_autocheckpoint_pages(4096),
         )
         .await?;
-        let (w_cache, w_ckpt) = custom
+        let (w_cache, w_ckpt, w_mmap) = custom
             .write(async |tx| {
                 let cache: i64 = query_scalar("PRAGMA cache_size").fetch_one(&*tx).await?;
                 let ckpt: i64 = query_scalar("PRAGMA wal_autocheckpoint")
                     .fetch_one(&*tx)
                     .await?;
-                Ok::<_, Error>((cache, ckpt))
+                let mmap: i64 = query_scalar("PRAGMA mmap_size").fetch_one(&*tx).await?;
+                Ok::<_, Error>((cache, ckpt, mmap))
             })
             .await?;
         assert_eq!(w_cache, -12288);
-        assert_eq!(w_ckpt, 4096);
+        assert_eq!(w_ckpt, 0);
+        assert_eq!(w_mmap, 0);
         let p_cache: i64 = query_scalar("PRAGMA cache_size")
             .fetch_one(custom.pool())
             .await?;
         assert_eq!(p_cache, -4096);
         custom.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn delta_wal_checkpoint_does_not_thrash_while_reader_pins_wal() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let db = Database::open(
+            dir.path().join("delta-wal.sqlite"),
+            DatabaseOptions::new()
+                .wal_autocheckpoint_pages(16)
+                .require_recursive_triggers(),
+        )
+        .await?;
+        db.write(async |tx| {
+            query("CREATE TABLE items (id INTEGER PRIMARY KEY, body BLOB)")
+                .execute(&*tx)
+                .await?;
+            query("INSERT INTO items(body) VALUES (?1)")
+                .bind(vec![1_u8; 4096])
+                .execute(&*tx)
+                .await?;
+            Ok::<_, Error>(())
+        })
+        .await?;
+
+        // Pin the WAL with an active read transaction.
+        let mut reader = db.pool().acquire().await?;
+        let pin = reader.begin().await?;
+        let _: i64 = query_scalar("SELECT COUNT(*) FROM items")
+            .fetch_one(&*pin)
+            .await?;
+
+        // Append > 16 pages while pinned, then verify delta-based checkpointing
+        // does not checkpoint on every commit once past the threshold.
+        let payload = vec![b'x'; 8192];
+        for _ in 0..12 {
+            let body = payload.clone();
+            db.write(async move |tx| {
+                query("INSERT INTO items(body) VALUES (?1)")
+                    .bind(body)
+                    .execute(&*tx)
+                    .await?;
+                Ok::<_, Error>(())
+            })
+            .await?;
+        }
+        let pinned_ckpt = db
+            .pool()
+            .acquire()
+            .await?
+            .wal_checkpoint(None, musq::WalCheckpointMode::Noop)
+            .await?;
+        assert!(
+            pinned_ckpt.log_frames.unwrap_or(0) >= 16,
+            "WAL must grow past threshold while pinned: {pinned_ckpt:?}"
+        );
+        assert!(
+            pinned_ckpt.checkpointed_frames.unwrap_or(0) < pinned_ckpt.log_frames.unwrap_or(0),
+            "pinned reader must hold back full checkpoint: {pinned_ckpt:?}"
+        );
+
+        // Release the reader and append another >= 16 new frames; the next
+        // delta trigger drains the WAL cleanly.
+        pin.commit().await?;
+        drop(reader);
+        for _ in 0..10 {
+            let body = payload.clone();
+            db.write(async move |tx| {
+                query("INSERT INTO items(body) VALUES (?1)")
+                    .bind(body)
+                    .execute(&*tx)
+                    .await?;
+                Ok::<_, Error>(())
+            })
+            .await?;
+        }
+        let drained = db
+            .pool()
+            .acquire()
+            .await?
+            .wal_checkpoint(None, musq::WalCheckpointMode::Noop)
+            .await?;
+        assert!(
+            drained.log_frames.unwrap_or(i32::MAX) < pinned_ckpt.log_frames.unwrap_or(0)
+                || drained.checkpointed_frames == drained.log_frames,
+            "delta checkpoint must drain/reset WAL once unpinned and threshold of new frames passes: pinned={pinned_ckpt:?}, drained={drained:?}"
+        );
+        db.close().await?;
         Ok(())
     }
 }

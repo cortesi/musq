@@ -1443,12 +1443,12 @@ pub struct DatabaseOptions {
     /// KiB; default: `-16384`).
     pub cache_size_kib: i32,
     /// SQLite `PRAGMA cache_size` value for the dedicated writer connection
-    /// (negative = KiB; default: `-65536`).
+    /// (negative = KiB; default: `-131072`).
     pub writer_cache_size_kib: i32,
-    /// SQLite `PRAGMA wal_autocheckpoint` threshold in pages (default:
-    /// `16384`).
+    /// Delta-based WAL auto-checkpoint threshold in newly appended pages
+    /// (default: `32768`; `0` disables automatic checkpointing).
     pub wal_autocheckpoint_pages: u32,
-    /// SQLite `PRAGMA mmap_size` in bytes (default: `0`).
+    /// SQLite `PRAGMA mmap_size` in bytes (default: `DEFAULT_MMAP_SIZE_BYTES`).
     pub mmap_size_bytes: u64,
     /// Maximum number of pooled connections for concurrent reads.
     pub max_connections: u32,

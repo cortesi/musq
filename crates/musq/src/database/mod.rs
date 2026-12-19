@@ -63,11 +63,17 @@ pub const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_secs(60);
 /// (`-16384` = 16 MiB).
 pub const DEFAULT_CACHE_SIZE_KIB: i32 = -16384;
 /// Default SQLite page cache size for the dedicated single writer connection
-/// (`-65536` = 64 MiB).
-pub const DEFAULT_WRITER_CACHE_SIZE_KIB: i32 = -65536;
-/// Default SQLite `PRAGMA wal_autocheckpoint` threshold in pages (`16384` =
-/// 64 MiB at 4 KiB pages).
-pub const DEFAULT_WAL_AUTOCHECKPOINT_PAGES: u32 = 16384;
+/// (`-131072` = 128 MiB).
+pub const DEFAULT_WRITER_CACHE_SIZE_KIB: i32 = -131_072;
+/// Default delta-based WAL auto-checkpoint threshold in pages (`32768` =
+/// 128 MiB of newly appended WAL frames at 4 KiB pages).
+pub const DEFAULT_WAL_AUTOCHECKPOINT_PAGES: u32 = 32_768;
+/// Default SQLite `PRAGMA mmap_size` in bytes (`512 MiB` on 64-bit platforms).
+#[cfg(target_pointer_width = "64")]
+pub const DEFAULT_MMAP_SIZE_BYTES: u64 = 512 * 1024 * 1024;
+/// Default SQLite `PRAGMA mmap_size` in bytes (`0` on 32-bit platforms).
+#[cfg(not(target_pointer_width = "64"))]
+pub const DEFAULT_MMAP_SIZE_BYTES: u64 = 0;
 /// Default maximum pooled connections for [`Database`].
 pub const DEFAULT_MAX_CONNECTIONS: u32 = 10;
 /// Default pool acquire timeout for [`Database`].
@@ -95,12 +101,12 @@ pub struct DatabaseOptions {
     /// KiB; default: `-16384`).
     pub cache_size_kib: i32,
     /// SQLite `PRAGMA cache_size` value for the dedicated writer connection
-    /// (negative = KiB; default: `-65536`).
+    /// (negative = KiB; default: `-131072`).
     pub writer_cache_size_kib: i32,
-    /// SQLite `PRAGMA wal_autocheckpoint` threshold in pages (default:
-    /// `16384`).
+    /// Delta-based WAL auto-checkpoint threshold in newly appended pages
+    /// (default: `32768`; `0` disables automatic checkpointing).
     pub wal_autocheckpoint_pages: u32,
-    /// SQLite `PRAGMA mmap_size` in bytes (default: `0`).
+    /// SQLite `PRAGMA mmap_size` in bytes (default: `DEFAULT_MMAP_SIZE_BYTES`).
     pub mmap_size_bytes: u64,
     /// Maximum number of pooled connections for concurrent reads.
     pub max_connections: u32,
@@ -144,7 +150,7 @@ impl DatabaseOptions {
             cache_size_kib: DEFAULT_CACHE_SIZE_KIB,
             writer_cache_size_kib: DEFAULT_WRITER_CACHE_SIZE_KIB,
             wal_autocheckpoint_pages: DEFAULT_WAL_AUTOCHECKPOINT_PAGES,
-            mmap_size_bytes: 0,
+            mmap_size_bytes: DEFAULT_MMAP_SIZE_BYTES,
             max_connections: DEFAULT_MAX_CONNECTIONS,
             acquire_timeout: DEFAULT_ACQUIRE_TIMEOUT,
             application_id: None,
@@ -828,10 +834,8 @@ fn build_writable_musq(options: &DatabaseOptions) -> Musq {
         .foreign_keys(true)
         .journal_mode(JournalMode::Wal)
         .synchronous(Synchronous::Normal)
-        .pragma(
-            "wal_autocheckpoint",
-            &options.wal_autocheckpoint_pages.to_string(),
-        );
+        .pragma("wal_autocheckpoint", "0")
+        .wal_delta_checkpoint_pages(options.wal_autocheckpoint_pages);
     if options.require_recursive_triggers {
         musq.pragma("recursive_triggers", "ON")
     } else {

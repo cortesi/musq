@@ -232,6 +232,24 @@ pub(in crate::sqlite) unsafe fn wal_checkpoint_v2(
     }
 }
 
+/// Wrapper around [`sqlite3_wal_hook`].
+///
+/// # Safety
+/// - `db` must be a valid pointer to an open SQLite connection.
+/// - `user_data` must outlive the connection or the hook registration.
+///
+/// See <https://www.sqlite.org/c3ref/wal_hook.html>.
+#[inline]
+pub(in crate::sqlite) unsafe fn wal_hook(
+    db: *mut sqlite3,
+    callback: Option<
+        unsafe extern "C" fn(*mut c_void, *mut sqlite3, *const c_char, c_int) -> c_int,
+    >,
+    user_data: *mut c_void,
+) -> *mut c_void {
+    unsafe { ffi_sys::sqlite3_wal_hook(db, callback, user_data) }
+}
+
 /// Wrapper around [`sqlite3_prepare_v3`].
 ///
 /// # Safety

@@ -164,6 +164,8 @@ pub struct Musq {
     pub(crate) defensive: bool,
     /// Optional per-statement runtime limit.
     pub(crate) statement_timeout: Option<Duration>,
+    /// Optional delta-based WAL checkpoint threshold in pages.
+    pub(crate) wal_delta_checkpoint_pages: Option<u32>,
     /// Scalar functions registered on every connection.
     pub(crate) functions: Vec<Arc<RegisteredFunction>>,
     /// Collations registered on every connection.
@@ -269,6 +271,7 @@ impl Musq {
             trusted_schema: false,
             defensive: false,
             statement_timeout: None,
+            wal_delta_checkpoint_pages: None,
             functions: Vec::new(),
             collations: Vec::new(),
         }
@@ -573,6 +576,18 @@ impl Musq {
         self
     }
 
+    /// Configure delta-based WAL auto-checkpointing in pages.
+    ///
+    /// Pass `0` to disable automatic checkpointing. Any non-zero value installs
+    /// a `sqlite3_wal_hook` after `PRAGMA` initialization that triggers a
+    /// passive checkpoint only after at least `pages` new WAL frames have
+    /// accumulated since the previous checkpoint attempt.
+    #[must_use]
+    pub(crate) const fn wal_delta_checkpoint_pages(mut self, pages: u32) -> Self {
+        self.wal_delta_checkpoint_pages = Some(pages);
+        self
+    }
+
     /// Register a scalar function on every connection opened from these
     /// options.
     ///
@@ -670,6 +685,13 @@ impl Musq {
         }
         // Execute PRAGMAs
         conn.execute(crate::query(&self.pragma_string())).await?;
+        if let Some(threshold_pages) = self.wal_delta_checkpoint_pages
+            && threshold_pages > 0
+        {
+            conn.worker
+                .install_wal_delta_checkpoint(threshold_pages)
+                .await?;
+        }
         Ok(conn)
     }
 

@@ -1,7 +1,7 @@
 use std::{
     cell::Cell,
     env,
-    ffi::{CStr, CString, c_void},
+    ffi::{CStr, CString, c_char, c_void},
     io,
     os::raw::c_int,
     path::{Path, PathBuf},
@@ -213,6 +213,45 @@ unsafe extern "C" fn progress_callback(p_arg: *mut c_void) -> c_int {
     c_int::from(matches!(timeout.deadline.get(), Some(deadline) if Instant::now() >= deadline))
 }
 
+/// Per-connection delta-based WAL auto-checkpoint state driven by
+/// `sqlite3_wal_hook`.
+///
+/// SQLite's built-in `sqlite3WalDefaultHook` triggers a synchronous passive
+/// checkpoint on every commit once total WAL frames reach the threshold, which
+/// causes repeated `fsync` stalls whenever a concurrent reader pins the WAL.
+/// This tracker instead triggers a passive checkpoint only after at least
+/// `threshold_pages` *new* WAL frames have accumulated since the last attempt.
+struct WalDeltaCheckpoint {
+    /// Minimum newly appended WAL frames between passive checkpoint attempts.
+    threshold_pages: u32,
+    /// Latest WAL frame count reported by `sqlite3_wal_hook`.
+    pending_frames: Cell<Option<u32>>,
+    /// WAL frame watermark at the previous checkpoint attempt.
+    last_attempt_frames: Cell<u32>,
+    /// Number of passive checkpoint attempts executed by this tracker.
+    #[cfg(test)]
+    attempts: Cell<u32>,
+}
+
+/// SQLite `sqlite3_wal_hook` callback that records the current WAL frame count
+/// without performing I/O inside `COMMIT`.
+unsafe extern "C" fn wal_delta_hook(
+    p_arg: *mut c_void,
+    _db: *mut libsqlite3_sys::sqlite3,
+    _schema: *const c_char,
+    n_frames: c_int,
+) -> c_int {
+    // SAFETY: the worker registers its boxed tracker and closes the connection
+    // before dropping that box.
+    let state = unsafe { &*p_arg.cast::<WalDeltaCheckpoint>() };
+    if let Ok(frames) = u32::try_from(n_frames)
+        && frames > 0
+    {
+        state.pending_frames.set(Some(frames));
+    }
+    libsqlite3_sys::SQLITE_OK
+}
+
 /// What SQLite compiled from one SQL text.
 #[derive(Debug)]
 pub struct Prepared {
@@ -376,6 +415,13 @@ enum Command {
         /// Response channel.
         tx: oneshot::Sender<Result<WalCheckpoint>>,
     },
+    /// Install a delta-based `sqlite3_wal_hook` checkpoint tracker.
+    InstallWalDeltaCheckpoint {
+        /// Minimum new WAL frames between passive checkpoint attempts.
+        threshold_pages: u32,
+        /// Response channel.
+        tx: oneshot::Sender<Result<()>>,
+    },
     /// Read a per-connection SQLite runtime limit.
     GetLimit {
         /// Limit category.
@@ -434,6 +480,8 @@ struct WorkerSession {
     shared: Arc<WorkerSharedState>,
     /// Optional per-statement timeout.
     timeout: Option<Box<StatementTimeout>>,
+    /// Optional delta-based WAL checkpoint tracker (must drop after `conn`).
+    wal_delta: Option<Box<WalDeltaCheckpoint>>,
     /// Skip the next drop-triggered rollback after a lost commit or rollback
     /// ack.
     ignore_next_start_rollback: bool,
@@ -509,6 +557,7 @@ impl WorkerSession {
             conn,
             shared,
             timeout,
+            wal_delta: None,
             ignore_next_start_rollback: false,
             transaction_aborted: false,
             authorizer: None,
@@ -581,15 +630,7 @@ impl WorkerSession {
                 dest_path,
                 pages_per_step,
                 tx,
-            } => {
-                tx.send(backup_to_path(
-                    &self.conn,
-                    &dest,
-                    &dest_path,
-                    pages_per_step,
-                ))
-                .ok();
-            }
+            } => self.run_backup(&dest, &dest_path, pages_per_step, tx),
             Command::SetUpdateHook { events, tx } => self.install_update_hook(events, tx),
             Command::SetCommitHook { events, tx } => self.install_commit_hook(events, tx),
             Command::SetRollbackHook { events, tx } => self.install_rollback_hook(events, tx),
@@ -611,6 +652,12 @@ impl WorkerSession {
             }
             Command::WalCheckpoint { schema, mode, tx } => {
                 self.run_wal_checkpoint(schema.as_ref(), mode, tx);
+            }
+            Command::InstallWalDeltaCheckpoint {
+                threshold_pages,
+                tx,
+            } => {
+                self.install_wal_delta_checkpoint(threshold_pages, tx);
             }
             Command::GetLimit { kind, tx } => {
                 tx.send(get_limit(&self.conn, kind)).ok();
@@ -635,6 +682,79 @@ impl WorkerSession {
         false
     }
 
+    /// Back up an attached schema to `dest_path` and report progress on `tx`.
+    fn run_backup(
+        &self,
+        dest: &CString,
+        dest_path: &Path,
+        pages_per_step: i32,
+        tx: oneshot::Sender<Result<BackupReport>>,
+    ) {
+        tx.send(backup_to_path(&self.conn, dest, dest_path, pages_per_step))
+            .ok();
+    }
+
+    /// Install the delta-based `sqlite3_wal_hook` after `PRAGMA` setup.
+    fn install_wal_delta_checkpoint(
+        &mut self,
+        threshold_pages: u32,
+        tx: oneshot::Sender<Result<()>>,
+    ) {
+        let tracker = Box::new(WalDeltaCheckpoint {
+            threshold_pages,
+            pending_frames: Cell::new(None),
+            last_attempt_frames: Cell::new(0),
+            #[cfg(test)]
+            attempts: Cell::new(0),
+        });
+        let ptr = ptr::from_ref(tracker.as_ref()).cast::<c_void>().cast_mut();
+        // Store the box before registering so `self.conn` always closes before
+        // `self.wal_delta` drops.
+        self.wal_delta = Some(tracker);
+        // SAFETY: `self.conn` is live and `self.wal_delta` drops after `conn`.
+        unsafe {
+            ffi::wal_hook(self.conn.handle.as_ptr(), Some(wal_delta_hook), ptr);
+        }
+        tx.send(Ok(())).ok();
+    }
+
+    /// Run a passive WAL checkpoint when at least `threshold_pages` new WAL
+    /// frames have accumulated since the previous checkpoint attempt.
+    fn maybe_delta_wal_checkpoint(&self) {
+        let Some(tracker) = self.wal_delta.as_deref() else {
+            return;
+        };
+        if self.conn.transaction_depth != 0 {
+            return;
+        }
+        let Some(wal_frames) = tracker.pending_frames.take() else {
+            return;
+        };
+        let last = tracker.last_attempt_frames.get();
+        let baseline = if wal_frames < last {
+            tracker.last_attempt_frames.set(0);
+            0
+        } else {
+            last
+        };
+        if wal_frames.saturating_sub(baseline) < tracker.threshold_pages {
+            return;
+        }
+        let _logger = self
+            .conn
+            .log_settings
+            .filter(LogSettings::is_enabled)
+            .map(|settings| {
+                QueryLogger::new(wal_checkpoint_log_sql(WalCheckpointMode::Passive), settings)
+            });
+        #[cfg(test)]
+        tracker.attempts.set(tracker.attempts.get() + 1);
+        match wal_checkpoint(&self.conn, None, WalCheckpointMode::Passive) {
+            Ok(ckpt) => record_checkpoint_watermark(tracker, ckpt, wal_frames),
+            Err(_) => tracker.last_attempt_frames.set(wal_frames),
+        }
+    }
+
     /// Run a WAL checkpoint under the active statement timeout and query
     /// logger, then reply on `tx`.
     fn run_wal_checkpoint(
@@ -652,6 +772,10 @@ impl WorkerSession {
                 .map(|settings| QueryLogger::new(wal_checkpoint_log_sql(mode), settings));
             wal_checkpoint(&self.conn, schema, mode)
         };
+        if let (Ok(ckpt), Some(tracker)) = (&res, self.wal_delta.as_deref()) {
+            tracker.pending_frames.set(None);
+            record_checkpoint_watermark(tracker, *ckpt, tracker.last_attempt_frames.get());
+        }
         tx.send(res).ok();
     }
 
@@ -727,6 +851,7 @@ impl WorkerSession {
         let _timeout = arm_timeout(self.timeout.as_deref());
         stream_rows(&mut self.conn, query, arguments, tx);
         reconcile_transaction_depth(&mut self.conn, &self.shared, &mut self.transaction_aborted);
+        self.maybe_delta_wal_checkpoint();
     }
 
     /// Begin a transaction or savepoint. Returns `true` if the worker should
@@ -800,6 +925,9 @@ impl WorkerSession {
             );
         } else {
             debug_assert_depth_matches_autocommit(&self.conn);
+            if depth == 1 {
+                self.maybe_delta_wal_checkpoint();
+            }
         }
         let res_ok = res.is_ok();
         if tx.blocking_send(res).is_err() && res_ok {
@@ -1254,6 +1382,15 @@ impl ConnectionWorker {
         .await?
     }
 
+    /// Install a delta-based WAL auto-checkpoint hook on this worker.
+    pub(crate) async fn install_wal_delta_checkpoint(&self, threshold_pages: u32) -> Result<()> {
+        self.oneshot_cmd(|tx| Command::InstallWalDeltaCheckpoint {
+            threshold_pages,
+            tx,
+        })
+        .await?
+    }
+
     /// Run a WAL checkpoint operation on the worker thread.
     pub(crate) async fn wal_checkpoint(
         &self,
@@ -1412,6 +1549,25 @@ fn db_status(
     let (current, highwater) =
         unsafe { ffi::db_status64(conn.handle.as_ptr(), kind.as_sqlite_code(), reset_highwater) }?;
     Ok(DbStatus { current, highwater })
+}
+
+/// Update `tracker.last_attempt_frames` from a completed checkpoint report.
+fn record_checkpoint_watermark(
+    tracker: &WalDeltaCheckpoint,
+    ckpt: WalCheckpoint,
+    fallback_frames: u32,
+) {
+    match (ckpt.log_frames, ckpt.checkpointed_frames) {
+        (Some(log), Some(checkpointed)) if checkpointed == log => {
+            tracker.last_attempt_frames.set(0);
+        }
+        (Some(log), _) => {
+            tracker
+                .last_attempt_frames
+                .set(u32::try_from(log).unwrap_or(fallback_frames));
+        }
+        (None, _) => tracker.last_attempt_frames.set(fallback_frames),
+    }
 }
 
 /// Return a readable pseudo-SQL label for slow-query logging of WAL
@@ -1731,6 +1887,7 @@ mod tests {
             conn,
             shared: Arc::clone(&shared),
             timeout: None,
+            wal_delta: None,
             ignore_next_start_rollback: false,
             transaction_aborted: false,
             authorizer: None,
@@ -1746,5 +1903,47 @@ mod tests {
                 .is_none(),
             "dropping a session must clear the published SQLite pointer"
         );
+    }
+}
+
+#[cfg(test)]
+mod wal_delta_tests {
+    use super::*;
+
+    #[test]
+    fn wal_delta_watermark_backs_off_when_pinned_and_resets_when_drained() {
+        let tracker = WalDeltaCheckpoint {
+            threshold_pages: 16,
+            pending_frames: Cell::new(None),
+            last_attempt_frames: Cell::new(0),
+            attempts: Cell::new(0),
+        };
+        // Pinned checkpoint at log=20, checkpointed=4 advances baseline to 20.
+        record_checkpoint_watermark(
+            &tracker,
+            WalCheckpoint {
+                log_frames: Some(20),
+                checkpointed_frames: Some(4),
+            },
+            20,
+        );
+        assert_eq!(tracker.last_attempt_frames.get(), 20);
+        // 15 more frames (20 -> 35) must stay below threshold (35 - 20 = 15 <
+        // 16).
+        assert!(35_u32.saturating_sub(tracker.last_attempt_frames.get()) < tracker.threshold_pages);
+        // 16th new frame (20 -> 36) crosses threshold.
+        assert!(
+            36_u32.saturating_sub(tracker.last_attempt_frames.get()) >= tracker.threshold_pages
+        );
+        // Full drain resets baseline to 0.
+        record_checkpoint_watermark(
+            &tracker,
+            WalCheckpoint {
+                log_frames: Some(36),
+                checkpointed_frames: Some(36),
+            },
+            36,
+        );
+        assert_eq!(tracker.last_attempt_frames.get(), 0);
     }
 }
