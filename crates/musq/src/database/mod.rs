@@ -59,8 +59,15 @@ mod writer;
 
 /// Default SQLite busy timeout (60 seconds).
 pub const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_secs(60);
-/// Default SQLite per-connection page cache size (`-8192` = 8 MiB).
-pub const DEFAULT_CACHE_SIZE_KIB: i32 = -8192;
+/// Default SQLite per-connection page cache size for pooled connections
+/// (`-16384` = 16 MiB).
+pub const DEFAULT_CACHE_SIZE_KIB: i32 = -16384;
+/// Default SQLite page cache size for the dedicated single writer connection
+/// (`-65536` = 64 MiB).
+pub const DEFAULT_WRITER_CACHE_SIZE_KIB: i32 = -65536;
+/// Default SQLite `PRAGMA wal_autocheckpoint` threshold in pages (`16384` =
+/// 64 MiB at 4 KiB pages).
+pub const DEFAULT_WAL_AUTOCHECKPOINT_PAGES: u32 = 16384;
 /// Default maximum pooled connections for [`Database`].
 pub const DEFAULT_MAX_CONNECTIONS: u32 = 10;
 /// Default pool acquire timeout for [`Database`].
@@ -84,8 +91,15 @@ pub struct DatabaseOptions {
     guard: Option<LifetimeGuard>,
     /// SQLite busy timeout (default: 60 seconds).
     pub busy_timeout: Duration,
-    /// SQLite `PRAGMA cache_size` value (negative = KiB; default: `-8192`).
+    /// SQLite `PRAGMA cache_size` value for pooled connections (negative =
+    /// KiB; default: `-16384`).
     pub cache_size_kib: i32,
+    /// SQLite `PRAGMA cache_size` value for the dedicated writer connection
+    /// (negative = KiB; default: `-65536`).
+    pub writer_cache_size_kib: i32,
+    /// SQLite `PRAGMA wal_autocheckpoint` threshold in pages (default:
+    /// `16384`).
+    pub wal_autocheckpoint_pages: u32,
     /// SQLite `PRAGMA mmap_size` in bytes (default: `0`).
     pub mmap_size_bytes: u64,
     /// Maximum number of pooled connections for concurrent reads.
@@ -128,6 +142,8 @@ impl DatabaseOptions {
             guard: None,
             busy_timeout: DEFAULT_BUSY_TIMEOUT,
             cache_size_kib: DEFAULT_CACHE_SIZE_KIB,
+            writer_cache_size_kib: DEFAULT_WRITER_CACHE_SIZE_KIB,
+            wal_autocheckpoint_pages: DEFAULT_WAL_AUTOCHECKPOINT_PAGES,
             mmap_size_bytes: 0,
             max_connections: DEFAULT_MAX_CONNECTIONS,
             acquire_timeout: DEFAULT_ACQUIRE_TIMEOUT,
@@ -163,10 +179,26 @@ impl DatabaseOptions {
         self
     }
 
-    /// Set `PRAGMA cache_size` (negative values specify KiB).
+    /// Set `PRAGMA cache_size` for pooled connections (negative values specify
+    /// KiB).
     #[must_use]
     pub const fn cache_size_kib(mut self, cache_size_kib: i32) -> Self {
         self.cache_size_kib = cache_size_kib;
+        self
+    }
+
+    /// Set `PRAGMA cache_size` for the dedicated writer connection (negative
+    /// values specify KiB).
+    #[must_use]
+    pub const fn writer_cache_size_kib(mut self, writer_cache_size_kib: i32) -> Self {
+        self.writer_cache_size_kib = writer_cache_size_kib;
+        self
+    }
+
+    /// Set `PRAGMA wal_autocheckpoint` in pages on writable connections.
+    #[must_use]
+    pub const fn wal_autocheckpoint_pages(mut self, pages: u32) -> Self {
+        self.wal_autocheckpoint_pages = pages;
         self
     }
 
@@ -345,8 +377,11 @@ impl Database {
         } else {
             pool
         };
+        let writer_musq = musq
+            .pragma("cache_size", &options.writer_cache_size_kib.to_string())
+            .filename(&canonical);
         let writer = LazyWriter::new(
-            musq.filename(&canonical),
+            writer_musq,
             options.writer_thread_name,
             options.require_recursive_triggers,
         );
@@ -792,7 +827,11 @@ fn build_writable_musq(options: &DatabaseOptions) -> Musq {
         .create_if_missing(true)
         .foreign_keys(true)
         .journal_mode(JournalMode::Wal)
-        .synchronous(Synchronous::Normal);
+        .synchronous(Synchronous::Normal)
+        .pragma(
+            "wal_autocheckpoint",
+            &options.wal_autocheckpoint_pages.to_string(),
+        );
     if options.require_recursive_triggers {
         musq.pragma("recursive_triggers", "ON")
     } else {
@@ -808,7 +847,7 @@ fn host_musq(options: &DatabaseOptions) -> Musq {
         .busy_timeout(options.busy_timeout)
         .max_connections(options.max_connections)
         .acquire_timeout(options.acquire_timeout)
-        .pragma("temp_store", "FILE")
+        .pragma("temp_store", "MEMORY")
         .pragma("cache_size", &options.cache_size_kib.to_string())
         .pragma("mmap_size", &options.mmap_size_bytes.to_string())
 }

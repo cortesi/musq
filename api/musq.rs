@@ -1439,8 +1439,15 @@ pub struct DatabaseId(_);
 pub struct DatabaseOptions {
     /// SQLite busy timeout (default: 60 seconds).
     pub busy_timeout: Duration,
-    /// SQLite `PRAGMA cache_size` value (negative = KiB; default: `-8192`).
+    /// SQLite `PRAGMA cache_size` value for pooled connections (negative =
+    /// KiB; default: `-16384`).
     pub cache_size_kib: i32,
+    /// SQLite `PRAGMA cache_size` value for the dedicated writer connection
+    /// (negative = KiB; default: `-65536`).
+    pub writer_cache_size_kib: i32,
+    /// SQLite `PRAGMA wal_autocheckpoint` threshold in pages (default:
+    /// `16384`).
+    pub wal_autocheckpoint_pages: u32,
     /// SQLite `PRAGMA mmap_size` in bytes (default: `0`).
     pub mmap_size_bytes: u64,
     /// Maximum number of pooled connections for concurrent reads.
@@ -1483,7 +1490,8 @@ impl DatabaseOptions {
     #[must_use]
     pub const fn busy_timeout(self, timeout: Duration) -> Self;
 
-    /// Set `PRAGMA cache_size` (negative values specify KiB).
+    /// Set `PRAGMA cache_size` for pooled connections (negative values specify
+    /// KiB).
     #[must_use]
     pub const fn cache_size_kib(self, cache_size_kib: i32) -> Self;
 
@@ -1517,6 +1525,15 @@ impl DatabaseOptions {
     /// Set the host-owned `PRAGMA user_version`.
     #[must_use]
     pub const fn user_version(self, user_version: i32) -> Self;
+
+    /// Set `PRAGMA wal_autocheckpoint` in pages on writable connections.
+    #[must_use]
+    pub const fn wal_autocheckpoint_pages(self, pages: u32) -> Self;
+
+    /// Set `PRAGMA cache_size` for the dedicated writer connection (negative
+    /// values specify KiB).
+    #[must_use]
+    pub const fn writer_cache_size_kib(self, writer_cache_size_kib: i32) -> Self;
 
     /// Set the thread name for the lazy writer thread.
     #[must_use]

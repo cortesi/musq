@@ -184,6 +184,57 @@ mod tests {
         assert!(event.fields.contains_key("sorts"));
 
         conn.close().await?;
+        assert_slow_commit_and_wal_checkpoint_warn(&subscriber).await?;
+        Ok(())
+    }
+
+    async fn assert_slow_commit_and_wal_checkpoint_warn(
+        subscriber: &QueryCapturingSubscriber,
+    ) -> anyhow::Result<()> {
+        let wal_dir = tempfile::tempdir()?;
+        let wal_pool = Musq::new()
+            .create_if_missing(true)
+            .journal_mode(musq::JournalMode::Wal)
+            .max_connections(1)
+            .log_statements(LevelFilter::Off)
+            .log_slow_statements(LevelFilter::Warn, Duration::ZERO)
+            .open(wal_dir.path().join("slow-commit.sqlite"))
+            .await?;
+        query("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+            .execute(&wal_pool)
+            .await?;
+        drop(subscriber.take_events());
+
+        let mut wal_conn = wal_pool.acquire().await?;
+        let tx = wal_conn.begin().await?;
+        query("INSERT INTO t VALUES (1)").execute(&tx).await?;
+        tx.commit().await?;
+        wal_conn
+            .wal_checkpoint(Some("main"), musq::WalCheckpointMode::Truncate)
+            .await?;
+        drop(wal_conn);
+        let commit_events = subscriber.take_events();
+        assert!(
+            commit_events.iter().any(|ev| {
+                ev.level == Level::WARN
+                    && ev
+                        .fields
+                        .get("summary")
+                        .is_some_and(|stmt| stmt.contains("COMMIT"))
+            }),
+            "expected slow COMMIT WARN event, got {commit_events:?}"
+        );
+        assert!(
+            commit_events.iter().any(|ev| {
+                ev.level == Level::WARN
+                    && ev
+                        .fields
+                        .get("summary")
+                        .is_some_and(|stmt| stmt.contains("PRAGMA wal_checkpoint(TRUNCATE)"))
+            }),
+            "expected slow wal_checkpoint WARN event, got {commit_events:?}"
+        );
+        wal_pool.close().await;
         Ok(())
     }
 }

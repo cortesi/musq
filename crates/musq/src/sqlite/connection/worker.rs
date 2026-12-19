@@ -610,9 +610,7 @@ impl WorkerSession {
                 tx.send(db_status(&self.conn, kind, reset_highwater)).ok();
             }
             Command::WalCheckpoint { schema, mode, tx } => {
-                let _timeout = arm_timeout(self.timeout.as_deref());
-                tx.send(wal_checkpoint(&self.conn, schema.as_ref(), mode))
-                    .ok();
+                self.run_wal_checkpoint(schema.as_ref(), mode, tx);
             }
             Command::GetLimit { kind, tx } => {
                 tx.send(get_limit(&self.conn, kind)).ok();
@@ -635,6 +633,26 @@ impl WorkerSession {
             }
         }
         false
+    }
+
+    /// Run a WAL checkpoint under the active statement timeout and query
+    /// logger, then reply on `tx`.
+    fn run_wal_checkpoint(
+        &self,
+        schema: Option<&CString>,
+        mode: WalCheckpointMode,
+        tx: oneshot::Sender<Result<WalCheckpoint>>,
+    ) {
+        let _timeout = arm_timeout(self.timeout.as_deref());
+        let res = {
+            let _logger = self
+                .conn
+                .log_settings
+                .filter(LogSettings::is_enabled)
+                .map(|settings| QueryLogger::new(wal_checkpoint_log_sql(mode), settings));
+            wal_checkpoint(&self.conn, schema, mode)
+        };
+        tx.send(res).ok();
     }
 
     /// Limit subsequent statements on this connection.
@@ -721,7 +739,16 @@ impl WorkerSession {
         self.transaction_aborted = false;
         let _timeout = arm_timeout(self.timeout.as_deref());
         let depth = self.conn.transaction_depth;
-        let res = self.conn.handle.exec(begin_sql(depth, behavior)).map(|_| {
+        let sql = begin_sql(depth, behavior);
+        let res = {
+            let _logger = self
+                .conn
+                .log_settings
+                .filter(LogSettings::is_enabled)
+                .map(|settings| QueryLogger::new(&sql, settings));
+            self.conn.handle.exec(&sql)
+        }
+        .map(|_| {
             set_transaction_depth(&mut self.conn, &self.shared, depth + 1);
         });
         reconcile_transaction_depth(&mut self.conn, &self.shared, &mut self.transaction_aborted);
@@ -750,7 +777,16 @@ impl WorkerSession {
         let _timeout = arm_timeout(self.timeout.as_deref());
         let depth = self.conn.transaction_depth;
         let res = if depth > 0 {
-            self.conn.handle.exec(commit_sql(depth)).map(|_| {
+            let sql = commit_sql(depth);
+            let exec_res = {
+                let _logger = self
+                    .conn
+                    .log_settings
+                    .filter(LogSettings::is_enabled)
+                    .map(|settings| QueryLogger::new(&sql, settings));
+                self.conn.handle.exec(&sql)
+            };
+            exec_res.map(|_| {
                 set_transaction_depth(&mut self.conn, &self.shared, depth - 1);
             })
         } else {
@@ -789,7 +825,16 @@ impl WorkerSession {
         let _timeout = arm_timeout(self.timeout.as_deref());
         let depth = self.conn.transaction_depth;
         let res = if depth > 0 {
-            self.conn.handle.exec(rollback_sql(depth)).map(|_| {
+            let sql = rollback_sql(depth);
+            let exec_res = {
+                let _logger = self
+                    .conn
+                    .log_settings
+                    .filter(LogSettings::is_enabled)
+                    .map(|settings| QueryLogger::new(&sql, settings));
+                self.conn.handle.exec(&sql)
+            };
+            exec_res.map(|_| {
                 set_transaction_depth(&mut self.conn, &self.shared, depth - 1);
             })
         } else {
@@ -1367,6 +1412,18 @@ fn db_status(
     let (current, highwater) =
         unsafe { ffi::db_status64(conn.handle.as_ptr(), kind.as_sqlite_code(), reset_highwater) }?;
     Ok(DbStatus { current, highwater })
+}
+
+/// Return a readable pseudo-SQL label for slow-query logging of WAL
+/// checkpoints.
+const fn wal_checkpoint_log_sql(mode: WalCheckpointMode) -> &'static str {
+    match mode {
+        WalCheckpointMode::Noop => "PRAGMA wal_checkpoint(NOOP)",
+        WalCheckpointMode::Passive => "PRAGMA wal_checkpoint(PASSIVE)",
+        WalCheckpointMode::Full => "PRAGMA wal_checkpoint(FULL)",
+        WalCheckpointMode::Restart => "PRAGMA wal_checkpoint(RESTART)",
+        WalCheckpointMode::Truncate => "PRAGMA wal_checkpoint(TRUNCATE)",
+    }
 }
 
 /// Run a WAL checkpoint operation for the active connection.

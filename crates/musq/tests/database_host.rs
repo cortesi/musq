@@ -1286,4 +1286,66 @@ mod tests {
         first.close().await?;
         Ok(())
     }
+
+    #[tokio::test]
+    async fn writable_host_applies_wal_cache_temp_store_and_checkpoint_pragmas()
+    -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let db = Database::open(
+            dir.path().join("defaults.sqlite"),
+            DatabaseOptions::new().require_recursive_triggers(),
+        )
+        .await?;
+        let (writer_cache, writer_temp, writer_ckpt, writer_sync) = db
+            .write(async |tx| {
+                let cache: i64 = query_scalar("PRAGMA cache_size").fetch_one(&*tx).await?;
+                let temp: i64 = query_scalar("PRAGMA temp_store").fetch_one(&*tx).await?;
+                let ckpt: i64 = query_scalar("PRAGMA wal_autocheckpoint")
+                    .fetch_one(&*tx)
+                    .await?;
+                let sync: i64 = query_scalar("PRAGMA synchronous").fetch_one(&*tx).await?;
+                Ok::<_, Error>((cache, temp, ckpt, sync))
+            })
+            .await?;
+        assert_eq!(writer_cache, -65536);
+        assert_eq!(writer_temp, 2, "temp_store = MEMORY (2)");
+        assert_eq!(writer_ckpt, 16384);
+        assert_eq!(writer_sync, 1, "synchronous = NORMAL (1)");
+
+        let pool_cache: i64 = query_scalar("PRAGMA cache_size")
+            .fetch_one(db.pool())
+            .await?;
+        let pool_temp: i64 = query_scalar("PRAGMA temp_store")
+            .fetch_one(db.pool())
+            .await?;
+        assert_eq!(pool_cache, -16384);
+        assert_eq!(pool_temp, 2);
+        db.close().await?;
+
+        let custom = Database::open(
+            dir.path().join("custom.sqlite"),
+            DatabaseOptions::new()
+                .cache_size_kib(-4096)
+                .writer_cache_size_kib(-12288)
+                .wal_autocheckpoint_pages(4096),
+        )
+        .await?;
+        let (w_cache, w_ckpt) = custom
+            .write(async |tx| {
+                let cache: i64 = query_scalar("PRAGMA cache_size").fetch_one(&*tx).await?;
+                let ckpt: i64 = query_scalar("PRAGMA wal_autocheckpoint")
+                    .fetch_one(&*tx)
+                    .await?;
+                Ok::<_, Error>((cache, ckpt))
+            })
+            .await?;
+        assert_eq!(w_cache, -12288);
+        assert_eq!(w_ckpt, 4096);
+        let p_cache: i64 = query_scalar("PRAGMA cache_size")
+            .fetch_one(custom.pool())
+            .await?;
+        assert_eq!(p_cache, -4096);
+        custom.close().await?;
+        Ok(())
+    }
 }
