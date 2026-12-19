@@ -189,6 +189,8 @@ impl EstablishParams {
 
         if let Some(pinned) = &self.pinned_file {
             pinned.verify()?;
+            #[cfg(test)]
+            test_hooks::fire_before_open(pinned.canonical_path());
         }
 
         // <https://www.sqlite.org/c3ref/open.html>
@@ -217,6 +219,8 @@ impl EstablishParams {
         let handle = unsafe { ConnectionHandle::new(handle) };
 
         if let Some(pinned) = &self.pinned_file {
+            #[cfg(test)]
+            test_hooks::fire_after_open(pinned.canonical_path());
             pinned.verify()?;
             // SAFETY: `handle` is a newly opened live connection owned by this
             // thread.
@@ -366,4 +370,186 @@ fn validate_parser_depth_limit(limit: Option<u32>) -> Result<Option<i32>> {
     i32::try_from(limit).map(Some).map_err(|_| {
         Error::Configuration(format!("parser_depth_limit must fit into i32, got {limit}"))
     })
+}
+
+#[cfg(test)]
+mod test_hooks {
+    use std::{
+        collections::HashMap,
+        path::{Path, PathBuf},
+        sync::{Mutex, OnceLock},
+    };
+
+    /// One-shot callback invoked around `sqlite3_open_v2` for one canonical
+    /// path.
+    type Hook = Box<dyn FnOnce() + Send>;
+
+    /// Path-keyed hooks fired immediately before `sqlite3_open_v2`.
+    fn before_open_map() -> &'static Mutex<HashMap<PathBuf, Hook>> {
+        static HOOKS: OnceLock<Mutex<HashMap<PathBuf, Hook>>> = OnceLock::new();
+        HOOKS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    /// Path-keyed hooks fired immediately after `sqlite3_open_v2`.
+    fn after_open_map() -> &'static Mutex<HashMap<PathBuf, Hook>> {
+        static HOOKS: OnceLock<Mutex<HashMap<PathBuf, Hook>>> = OnceLock::new();
+        HOOKS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    /// Register a one-shot hook fired immediately before `sqlite3_open_v2` for
+    /// `path`.
+    pub(super) fn set_before_open(path: PathBuf, hook: impl FnOnce() + Send + 'static) {
+        before_open_map()
+            .lock()
+            .expect("before_open hook mutex")
+            .insert(path, Box::new(hook));
+    }
+
+    /// Register a one-shot hook fired immediately after `sqlite3_open_v2` for
+    /// `path`.
+    pub(super) fn set_after_open(path: PathBuf, hook: impl FnOnce() + Send + 'static) {
+        after_open_map()
+            .lock()
+            .expect("after_open hook mutex")
+            .insert(path, Box::new(hook));
+    }
+
+    /// Fire any registered pre-open hook for `path`.
+    pub(super) fn fire_before_open(path: &Path) {
+        let hook = before_open_map()
+            .lock()
+            .expect("before_open hook mutex")
+            .remove(path);
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    /// Fire any registered post-open hook for `path`.
+    pub(super) fn fire_after_open(path: &Path) {
+        let hook = after_open_map()
+            .lock()
+            .expect("after_open hook mutex")
+            .remove(path);
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(unix)]
+    use std::{fs, os::unix::fs::symlink};
+
+    #[cfg(unix)]
+    use super::test_hooks;
+    #[cfg(unix)]
+    use crate::{
+        Error, Musq, QuerySurface, ReadOnlySandbox, SandboxBindings, SandboxError,
+        SandboxQueryOptions, query,
+    };
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cantopen_symlink_during_open_v2_maps_to_target_changed() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let data_dir = dir.path().join("data");
+        let data_orig = dir.path().join("data_orig");
+        let outside_dir = dir.path().join("outside");
+        fs::create_dir(&data_dir)?;
+        fs::create_dir(&outside_dir)?;
+
+        let inside_path = data_dir.join("db.sqlite");
+        let outside_path = outside_dir.join("db.sqlite");
+        for path in [&inside_path, &outside_path] {
+            let pool = Musq::new().create_if_missing(true).open(path).await?;
+            query("CREATE TABLE t(v INTEGER)").execute(&pool).await?;
+            pool.close().await;
+        }
+
+        let sandbox = ReadOnlySandbox::from_surface(&inside_path, false, QuerySurface::new());
+        let canonical_target = sandbox.path().to_path_buf();
+        let canonical_data = canonical_target
+            .parent()
+            .expect("data parent")
+            .to_path_buf();
+        let canonical_orig = fs::canonicalize(dir.path())?.join("data_orig");
+        let canonical_outside = fs::canonicalize(&outside_dir)?;
+
+        test_hooks::set_before_open(canonical_target, move || {
+            fs::rename(&canonical_data, &canonical_orig).expect("rename data");
+            symlink(&canonical_outside, &canonical_data).expect("symlink outside");
+        });
+
+        let err = sandbox
+            .query(
+                "SELECT 1",
+                &SandboxBindings::None,
+                &SandboxQueryOptions::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Sandbox(SandboxError::TargetChanged)),
+            "expected SandboxError::TargetChanged from SQLITE_CANTOPEN_SYMLINK, got {err:?}"
+        );
+        let _ = (&data_orig, &outside_dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn swap_and_back_across_open_v2_is_caught_by_main_db_has_moved() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let inside_path = dir.path().join("inside.sqlite");
+        let backup_path = dir.path().join("inside.backup");
+        let outside_path = dir.path().join("outside.sqlite");
+
+        for (path, val) in [(&inside_path, 1_i64), (&outside_path, 2_i64)] {
+            let pool = Musq::new().create_if_missing(true).open(path).await?;
+            query("CREATE TABLE t(v INTEGER)").execute(&pool).await?;
+            query("INSERT INTO t VALUES (?)")
+                .bind(val)
+                .execute(&pool)
+                .await?;
+            pool.close().await;
+        }
+
+        let sandbox = ReadOnlySandbox::from_surface(&inside_path, false, QuerySurface::new());
+        let canonical_inside = sandbox.path().to_path_buf();
+        let canonical_backup = fs::canonicalize(dir.path())?.join("inside.backup");
+        let canonical_outside = fs::canonicalize(&outside_path)?;
+
+        let pre_inside = canonical_inside.clone();
+        let pre_backup = canonical_backup.clone();
+        let pre_outside = canonical_outside.clone();
+        test_hooks::set_before_open(canonical_inside.clone(), move || {
+            fs::rename(&pre_inside, &pre_backup).expect("move original aside");
+            fs::rename(&pre_outside, &pre_inside).expect("swap outside in");
+        });
+
+        let post_inside = canonical_inside.clone();
+        let post_backup = canonical_backup.clone();
+        let post_outside = canonical_outside.clone();
+        test_hooks::set_after_open(canonical_inside, move || {
+            fs::rename(&post_inside, &post_outside).expect("move outside back");
+            fs::rename(&post_backup, &post_inside).expect("restore original");
+        });
+
+        let err = sandbox
+            .query(
+                "SELECT 1",
+                &SandboxBindings::None,
+                &SandboxQueryOptions::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Sandbox(SandboxError::TargetChanged)),
+            "expected SandboxError::TargetChanged from SQLITE_FCNTL_HAS_MOVED, got {err:?}"
+        );
+        let _ = backup_path;
+        Ok(())
+    }
 }

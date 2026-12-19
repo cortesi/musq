@@ -11,10 +11,13 @@ use crate::{Error, Result, SandboxError};
 
 /// On-disk identity of a regular database file.
 ///
-/// On Unix, this pairs the device ID and inode number (`dev`, `ino`) so
-/// replacing a file or redirecting a parent directory through a symbolic link
-/// is detected even when the path spelling does not change. On other platforms,
-/// this records the file length and modification timestamp.
+/// On Unix, this pairs the device ID and inode number (`dev`, `ino`) to detect
+/// persistent file replacement or symbolic-link redirection across opens when
+/// the path spelling does not change. On other platforms, this records the file
+/// length and modification timestamp.
+///
+/// Path-based re-verification assumes untrusted principals do not control
+/// ancestor directories of the pinned canonical path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FileIdentity {
     /// Device ID containing the file.

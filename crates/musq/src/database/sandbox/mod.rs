@@ -422,11 +422,19 @@ enum SandboxTarget {
 ///
 /// Each [`Self::query`] call opens a fresh unpooled read-only SQLite
 /// connection with `SQLITE_OPEN_NOFOLLOW`, canonical-path and [`FileIdentity`]
-/// verification, `SQLITE_DBCONFIG_DEFENSIVE`, `trusted_schema = OFF`,
+/// verification around open and after read-snapshot acquisition,
+/// `SQLITE_DBCONFIG_DEFENSIVE`, `trusted_schema = OFF`,
 /// `PRAGMA query_only = ON`, `SqliteLimit` caps, `statement_timeout`,
 /// `TEMP` views, pre-authorizer `prepare_hooks`, and a strict SQLite
 /// authorizer blocking `_musq_modules`, `sqlite_*` catalog tables, unexposed
 /// base tables, writes, PRAGMAs, and `ATTACH`.
+///
+/// Path-based checks detect persistent file replacements and symbolic-link
+/// redirections across opens and assume untrusted principals do not control
+/// ancestor directories of the pinned path. When `immutable` is `false`,
+/// SQLite opens `-wal` and `-shm` sidecars beside the canonical path on the
+/// first read transaction; use `immutable = true` for standalone archive files
+/// where sidecars must not be consulted.
 ///
 /// Musq suppresses statement logs and SQLite compiler error logs. Hosts must
 /// leave the process-wide SQLite log callback disabled. Runtime errors and
@@ -544,6 +552,7 @@ impl ReadOnlySandbox {
             let outcome = async {
                 let tx = conn.begin_with(TransactionBehavior::Deferred).await?;
                 let catalog = SchemaCatalog::read_pinned(&tx, CatalogSource::File).await?;
+                sandbox.require_pinned()?.verify()?;
                 tx.rollback().await?;
                 Result::Ok(catalog)
             }
@@ -651,7 +660,8 @@ impl ReadOnlySandbox {
         .map_err(|err| redact_sqlite(err, SandboxStage::Setup, None))
     }
 
-    /// Return the target database path.
+    /// Return the target database path (canonicalized when pinned at
+    /// construction).
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
@@ -714,7 +724,6 @@ impl ReadOnlySandbox {
     ) -> Result<Connection> {
         work.check()?;
         let pinned = self.require_pinned()?;
-        pinned.verify()?;
         if self.immutable {
             ensure_no_live_wal(pinned.canonical_path())?;
         }
@@ -732,14 +741,9 @@ impl ReadOnlySandbox {
 
         musq_opts.guard = self.guard.clone();
         musq_opts.pinned_file = Some(pinned.clone());
-        let conn = Connection::connect_with(&musq_opts)
+        Connection::connect_with(&musq_opts)
             .await
-            .map_err(|err| redact_sqlite(err, SandboxStage::Open, None))?;
-        if let Err(err) = pinned.verify() {
-            conn.close().await.ok();
-            return Err(err);
-        }
-        Ok(conn)
+            .map_err(|err| redact_sqlite(err, SandboxStage::Open, None))
     }
 
     /// Open one hardened connection and pin main before resolving membership.
@@ -835,7 +839,18 @@ impl ReadOnlySandbox {
         };
         validate_input(sql, options)?;
         let conn = self.open_conn(options, work).await?;
-        execute_on_sandbox_conn(conn, &self.surface, sql, params, options, deadline, rows).await
+        let pinned = self.require_pinned()?;
+        execute_on_sandbox_conn(
+            conn,
+            Some(pinned),
+            &self.surface,
+            sql,
+            params,
+            options,
+            deadline,
+            rows,
+        )
+        .await
     }
 
     /// List allowlisted views exposed by this sandbox with their host-supplied
@@ -914,34 +929,69 @@ pub async fn fleet_query<P: AsRef<Path>>(
     params: &SandboxBindings,
     options: &SandboxQueryOptions,
 ) -> Result<SandboxQueryResult> {
+    let targets: Vec<(&Path, Option<FileIdentity>)> =
+        paths.iter().map(|path| (path.as_ref(), None)).collect();
     let work = SandboxWork::new(options);
-    work.run(fleet_with_work(paths, surface, sql, params, options, &work))
-        .await
+    work.run(fleet_with_work(
+        &targets, surface, sql, params, options, &work,
+    ))
+    .await
+}
+
+/// Execute one bounded read-only SQL query across multiple database files whose
+/// on-disk [`FileIdentity`] values were already captured during host
+/// authorization.
+///
+/// Fails closed with [`SandboxError::TargetChanged`] if any target no longer
+/// resolves to a regular file matching its supplied [`FileIdentity`].
+pub async fn fleet_query_pinned<P: AsRef<Path>>(
+    targets: &[(P, FileIdentity)],
+    surface: &QuerySurface,
+    sql: &str,
+    params: &SandboxBindings,
+    options: &SandboxQueryOptions,
+) -> Result<SandboxQueryResult> {
+    let entries: Vec<(&Path, Option<FileIdentity>)> = targets
+        .iter()
+        .map(|(path, identity)| (path.as_ref(), Some(*identity)))
+        .collect();
+    let work = SandboxWork::new(options);
+    work.run(fleet_with_work(
+        &entries, surface, sql, params, options, &work,
+    ))
+    .await
 }
 
 /// Execute the fleet on one operation budget.
-async fn fleet_with_work<P: AsRef<Path>>(
-    paths: &[P],
+async fn fleet_with_work(
+    targets: &[(&Path, Option<FileIdentity>)],
     surface: &QuerySurface,
     sql: &str,
     params: &SandboxBindings,
     options: &SandboxQueryOptions,
     work: &SandboxWork,
 ) -> Result<SandboxQueryResult> {
-    if paths.is_empty() {
+    if targets.is_empty() {
         return Err(rejected(SandboxRejection::EmptyFleet));
     }
 
     let mut rows = CappedRows::new(options, work, ReadMode::Query)?;
-    for path in paths {
+    for &(path, identity) in targets {
         work.check()?;
-        let path = path.as_ref();
         let label = path
             .to_str()
             .ok_or_else(|| rejected(SandboxRejection::InvalidFleetLabel))?;
         rows.set_label(label)?;
-        let sandbox = ReadOnlySandbox::from_surface(path, options.immutable, surface.clone())
-            .limits(options.fleet_limits);
+        let sandbox = match identity {
+            Some(identity) => ReadOnlySandbox::from_surface_pinned(
+                path,
+                options.immutable,
+                surface.clone(),
+                identity,
+            )?,
+            None => ReadOnlySandbox::from_surface(path, options.immutable, surface.clone()),
+        }
+        .limits(options.fleet_limits);
         rows = sandbox
             .query_with_work(sql, params, options, work, rows)
             .await?;
@@ -1878,8 +1928,13 @@ async fn check_names(
 ///
 /// The connection is closed on each path, so a connection that a failed step
 /// left with stubs, or without a view, runs no statement.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal query execution passes explicit connection, pin, surface, and bounds"
+)]
 async fn execute_on_sandbox_conn(
     mut conn: Connection,
+    pinned: Option<&PinnedFile>,
     surface: &QuerySurface,
     sql: &str,
     params: &SandboxBindings,
@@ -1887,8 +1942,10 @@ async fn execute_on_sandbox_conn(
     deadline: QueryDeadline,
     rows: CappedRows,
 ) -> Result<CappedRows> {
-    let outcome =
-        query_in_two_passes(&mut conn, surface, sql, params, options, deadline, rows).await;
+    let outcome = query_in_two_passes(
+        &mut conn, pinned, surface, sql, params, options, deadline, rows,
+    )
+    .await;
     // The deadline can also interrupt a trusted step. An interruption before
     // the deadline has another cause, and stays as it is.
     let outcome = outcome
@@ -1946,8 +2003,13 @@ async fn execute_on_sandbox_conn(
 ///
 /// On an error the connection can hold stubs in place of views. The caller
 /// must close it.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal two-pass execution keeps connection, pin, surface, and bounds explicit"
+)]
 async fn query_in_two_passes(
     conn: &mut Connection,
+    pinned: Option<&PinnedFile>,
     surface: &QuerySurface,
     sql: &str,
     params: &SandboxBindings,
@@ -1958,6 +2020,9 @@ async fn query_in_two_passes(
     conn.set_deadline(deadline.at).await?;
     deadline.check()?;
     pin(conn).await?;
+    if let Some(pinned) = pinned {
+        pinned.verify()?;
+    }
     let surface = surface.resolve(conn).await?;
     let hint = sql_hint(sql, rows.mode)?;
     let setup = open_query_surface(conn, &surface, hint, deadline).await;
@@ -2377,7 +2442,7 @@ mod tests {
     ) -> crate::Result<SandboxQueryResult> {
         let deadline = QueryDeadline::start(options.timeout);
         let rows = CappedRows::new(options, &crate::SandboxWork::new(options), ReadMode::Query)?;
-        execute_on_sandbox_conn(conn, surface, sql, params, options, deadline, rows)
+        execute_on_sandbox_conn(conn, None, surface, sql, params, options, deadline, rows)
             .await?
             .finish()
     }
@@ -2635,6 +2700,7 @@ mod tests {
             let options = SandboxQueryOptions::new();
             let outcome = query_in_two_passes(
                 &mut conn,
+                None,
                 &surface,
                 sql,
                 &SandboxBindings::None,
@@ -3118,6 +3184,7 @@ mod tests {
         let options = SandboxQueryOptions::new();
         let outcome = query_in_two_passes(
             &mut conn,
+            None,
             &surface,
             "SELECT id FROM v_items",
             &SandboxBindings::None,

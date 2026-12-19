@@ -431,8 +431,12 @@ impl Musq {
         self
     }
 
-    /// Reject symbolic links in the database path by setting
+    /// Reject symbolic links in the database path at open time by setting
     /// `SQLITE_OPEN_NOFOLLOW`.
+    ///
+    /// This detects symbolic links present when SQLite resolves and opens the
+    /// path; hosts must ensure untrusted principals do not control ancestor
+    /// directories.
     #[must_use]
     pub const fn nofollow(mut self, nofollow: bool) -> Self {
         self.nofollow = nofollow;

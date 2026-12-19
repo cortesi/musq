@@ -98,7 +98,7 @@ pub use crate::{
         SandboxQueryResult, SandboxTableInfo, SandboxTableSchema, SchemaCatalog, Scope,
         SearchCorpus, SearchFragments, SearchPage, SearchSource, SearchTokenizer, Selection,
         StorageReport, TableBuilder, TreeKind, TreeStorage, ViewMetadata, ensure_no_live_wal,
-        fleet_query, validate_single_statement,
+        fleet_query, fleet_query_pinned, validate_single_statement,
     },
     encode::Null,
     error::{

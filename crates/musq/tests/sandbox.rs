@@ -20,7 +20,7 @@ mod tests {
         SandboxRejection, SandboxStage, SandboxTableInfo, Text, Transaction, Value,
         ensure_no_live_wal,
         error::{ExtendedErrCode, PrimaryErrCode},
-        fleet_query, query, query_as,
+        fleet_query, fleet_query_pinned, query, query_as,
     };
     use tempfile::tempdir;
 
@@ -2770,6 +2770,127 @@ mod tests {
             ),
             "expected closed open failure for unpinned sandbox, got {err:?}"
         );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn immutable_sandbox_rejects_parent_symlink_swap_and_file_replacement()
+    -> anyhow::Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir()?;
+        let data_dir = dir.path().join("data");
+        let data_orig = dir.path().join("data_orig");
+        let outside_dir = dir.path().join("outside");
+        fs::create_dir(&data_dir)?;
+        fs::create_dir(&outside_dir)?;
+
+        let inside_live = dir.path().join("inside_live.sqlite");
+        let outside_live = dir.path().join("outside_live.sqlite");
+        let inside_db = seed_db(&inside_live, "inside").await?;
+        let outside_db = seed_db(&outside_live, "outside").await?;
+        let surface = inside_db.query_surface(&[ModA::ID])?;
+
+        let inside_archive = data_dir.join("archive.sqlite");
+        let outside_archive = outside_dir.join("archive.sqlite");
+        inside_db.export_archive(&inside_archive).await?;
+        outside_db.export_archive(&outside_archive).await?;
+        inside_db.close().await?;
+        outside_db.close().await?;
+
+        let empty = SandboxBindings::None;
+        let opts = SandboxQueryOptions::new();
+
+        let sandbox = ReadOnlySandbox::from_surface(&inside_archive, true, surface.clone());
+        let initial = sandbox
+            .query("SELECT name FROM v_a_items WHERE id = 1", &empty, &opts)
+            .await?;
+        assert_eq!(initial.rows[0][0].text()?, "inside-item-1");
+
+        // Parent directory symlink swap fails closed in immutable mode.
+        fs::rename(&data_dir, &data_orig)?;
+        symlink(&outside_dir, &data_dir)?;
+        let symlink_err = sandbox
+            .query("SELECT name FROM v_a_items WHERE id = 1", &empty, &opts)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(symlink_err, Error::Sandbox(SandboxError::TargetChanged)),
+            "expected TargetChanged for immutable symlink swap, got {symlink_err:?}"
+        );
+
+        // Restore directory, then replace the archive file in place without
+        // symlinks.
+        fs::remove_file(&data_dir)?;
+        fs::rename(&data_orig, &data_dir)?;
+        let fresh = ReadOnlySandbox::from_surface(&inside_archive, true, surface);
+        fs::remove_file(&inside_archive)?;
+        fs::rename(&outside_archive, &inside_archive)?;
+        let replace_err = fresh
+            .query("SELECT name FROM v_a_items WHERE id = 1", &empty, &opts)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(replace_err, Error::Sandbox(SandboxError::TargetChanged)),
+            "expected TargetChanged for immutable in-place swap, got {replace_err:?}"
+        );
+
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fleet_query_pinned_enforces_supplied_identities_across_all_targets()
+    -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let p1 = dir.path().join("one.sqlite");
+        let p2 = dir.path().join("two.sqlite");
+        let rogue = dir.path().join("rogue.sqlite");
+
+        let db1 = seed_db(&p1, "one").await?;
+        let db2 = seed_db(&p2, "two").await?;
+        let db_rogue = seed_db(&rogue, "rogue").await?;
+        let surface = db1.query_surface(&[ModA::ID])?;
+        db1.close().await?;
+        db2.close().await?;
+        db_rogue.close().await?;
+
+        let id1 = FileIdentity::from_file(&fs::File::open(&p1)?)?;
+        let id2 = FileIdentity::from_file(&fs::File::open(&p2)?)?;
+
+        let empty = SandboxBindings::None;
+        let opts = SandboxQueryOptions::new();
+
+        let res = fleet_query_pinned(
+            &[(&p1, id1), (&p2, id2)],
+            &surface,
+            "SELECT name FROM v_a_items WHERE id = 1",
+            &empty,
+            &opts,
+        )
+        .await?;
+        assert_eq!(res.rows.len(), 2);
+        assert_eq!(res.rows[0][1].text()?, "one-item-1");
+        assert_eq!(res.rows[1][1].text()?, "two-item-1");
+
+        // Replace second target before calling fleet_query_pinned.
+        fs::remove_file(&p2)?;
+        fs::rename(&rogue, &p2)?;
+        let err = fleet_query_pinned(
+            &[(&p1, id1), (&p2, id2)],
+            &surface,
+            "SELECT name FROM v_a_items WHERE id = 1",
+            &empty,
+            &opts,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::Sandbox(SandboxError::TargetChanged)),
+            "expected TargetChanged when second fleet target changed, got {err:?}"
+        );
+
         Ok(())
     }
 }

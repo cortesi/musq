@@ -92,10 +92,13 @@ pub(in crate::sqlite) unsafe fn main_db_has_moved(
     };
     if rc == ffi_sys::SQLITE_OK {
         Ok(moved != 0)
-    } else if rc == ffi_sys::SQLITE_NOTFOUND {
+    } else if cfg!(not(unix)) && rc == ffi_sys::SQLITE_NOTFOUND {
         Ok(false)
     } else {
-        Err(SqliteError::new(db))
+        Err(SqliteError::from_code(
+            rc,
+            "sqlite3_file_control(SQLITE_FCNTL_HAS_MOVED) failed",
+        ))
     }
 }
 

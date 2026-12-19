@@ -1854,10 +1854,13 @@ impl IntoValuesEntry for Expr {}
 
 /// On-disk identity of a regular database file.
 ///
-/// On Unix, this pairs the device ID and inode number (`dev`, `ino`) so
-/// replacing a file or redirecting a parent directory through a symbolic link
-/// is detected even when the path spelling does not change. On other platforms,
-/// this records the file length and modification timestamp.
+/// On Unix, this pairs the device ID and inode number (`dev`, `ino`) to detect
+/// persistent file replacement or symbolic-link redirection across opens when
+/// the path spelling does not change. On other platforms, this records the file
+/// length and modification timestamp.
+///
+/// Path-based re-verification assumes untrusted principals do not control
+/// ancestor directories of the pinned canonical path.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct FileIdentity {/* private fields */}
 
@@ -2315,8 +2318,12 @@ impl Musq {
     #[must_use]
     pub fn new() -> Self;
 
-    /// Reject symbolic links in the database path by setting
+    /// Reject symbolic links in the database path at open time by setting
     /// `SQLITE_OPEN_NOFOLLOW`.
+    ///
+    /// This detects symbolic links present when SQLite resolves and opens the
+    /// path; hosts must ensure untrusted principals do not control ancestor
+    /// directories.
     #[must_use]
     pub const fn nofollow(self, nofollow: bool) -> Self;
 
@@ -3183,11 +3190,19 @@ impl QuerySurfaceBuilder {
 ///
 /// Each [`Self::query`] call opens a fresh unpooled read-only SQLite
 /// connection with `SQLITE_OPEN_NOFOLLOW`, canonical-path and [`FileIdentity`]
-/// verification, `SQLITE_DBCONFIG_DEFENSIVE`, `trusted_schema = OFF`,
+/// verification around open and after read-snapshot acquisition,
+/// `SQLITE_DBCONFIG_DEFENSIVE`, `trusted_schema = OFF`,
 /// `PRAGMA query_only = ON`, `SqliteLimit` caps, `statement_timeout`,
 /// `TEMP` views, pre-authorizer `prepare_hooks`, and a strict SQLite
 /// authorizer blocking `_musq_modules`, `sqlite_*` catalog tables, unexposed
 /// base tables, writes, PRAGMAs, and `ATTACH`.
+///
+/// Path-based checks detect persistent file replacements and symbolic-link
+/// redirections across opens and assume untrusted principals do not control
+/// ancestor directories of the pinned path. When `immutable` is `false`,
+/// SQLite opens `-wal` and `-shm` sidecars beside the canonical path on the
+/// first read transaction; use `immutable = true` for standalone archive files
+/// where sidecars must not be consulted.
 ///
 /// Musq suppresses statement logs and SQLite compiler error logs. Hosts must
 /// leave the process-wide SQLite log callback disabled. Runtime errors and
@@ -3287,7 +3302,8 @@ impl ReadOnlySandbox {
     /// Select exactly the given registered modules of `db`.
     pub fn new(db: &Database, modules: &[&str]) -> crate::Result<Self>;
 
-    /// Return the target database path.
+    /// Return the target database path (canonicalized when pinned at
+    /// construction).
     #[must_use]
     pub fn path(&self) -> &Path;
 
@@ -4917,6 +4933,20 @@ pub fn ensure_no_live_wal(path: &Path) -> crate::Result<()>;
 /// rows.
 pub async fn fleet_query<P: AsRef<Path>>(
     paths: &[P],
+    surface: &QuerySurface,
+    sql: &str,
+    params: &SandboxBindings,
+    options: &SandboxQueryOptions,
+) -> crate::Result<SandboxQueryResult>;
+
+/// Execute one bounded read-only SQL query across multiple database files whose
+/// on-disk [`FileIdentity`] values were already captured during host
+/// authorization.
+///
+/// Fails closed with [`SandboxError::TargetChanged`] if any target no longer
+/// resolves to a regular file matching its supplied [`FileIdentity`].
+pub async fn fleet_query_pinned<P: AsRef<Path>>(
+    targets: &[(P, FileIdentity)],
     surface: &QuerySurface,
     sql: &str,
     params: &SandboxBindings,

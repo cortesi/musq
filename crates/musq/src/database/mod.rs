@@ -17,17 +17,23 @@ use std::{
 
 use indexmap::IndexMap;
 
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "keep PinnedFile explicitly crate-private beside public re-exports"
+)]
+pub(crate) use self::identity::PinnedFile;
 use self::writer::{Commit, LazyWriter, ShutdownMode};
 pub use self::{
     archive::ArchivePublication,
     catalog::{DdlScope, SchemaCatalog},
-    identity::{FileIdentity, PinnedFile},
+    identity::FileIdentity,
     module::{Module, ModuleMount, ModuleRecord, module_record_on, verify_module_on},
     registry::DatabaseRegistry,
     sandbox::{
         ReadOnlySandbox, ReadSession, SandboxColumnInfo, SandboxQueryOptions, SandboxQueryResult,
         SandboxTableInfo, SandboxTableSchema, SearchCorpus, SearchFragments, SearchPage,
-        SearchSource, SearchTokenizer, Selection, fleet_query, validate_single_statement,
+        SearchSource, SearchTokenizer, Selection, fleet_query, fleet_query_pinned,
+        validate_single_statement,
     },
     storage::{StorageReport, TreeKind, TreeStorage},
     surface::{
