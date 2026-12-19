@@ -313,7 +313,7 @@ impl ReadSession {
                 .await?;
             let result = reader
                 .ready
-                .execute(&mut reader.conn, sql, params, options, rows)
+                .execute(&reader.conn, sql, params, options, rows)
                 .await?;
             if refresh {
                 reader.refresh("").await?;

@@ -2893,4 +2893,165 @@ mod tests {
 
         Ok(())
     }
+
+    /// 81-view, 80-table, 120-index module exercising batched catalog
+    /// inventory, batched declaration validation, and batched two-pass
+    /// execution without relaxing any sandbox security boundary.
+    struct LargeSurfaceMod;
+
+    impl Module for LargeSurfaceMod {
+        const ID: &'static str = "sandbox.large_surface";
+        const TABLE_PREFIX: &'static str = "ls_";
+        const SCHEMA_VERSION: u32 = 1;
+
+        async fn install(tx: &mut Transaction<&mut Connection>) -> Result<()> {
+            for idx in 0..80 {
+                let table_sql = format!(
+                    "CREATE TABLE ls_t_{idx} (id INTEGER PRIMARY KEY, label TEXT NOT NULL, val INTEGER NOT NULL)"
+                );
+                query(&table_sql).execute(&**tx).await?;
+                let idx_a = format!("CREATE INDEX ls_idx_{idx}_label ON ls_t_{idx}(label)");
+                query(&idx_a).execute(&**tx).await?;
+                if idx % 2 == 0 {
+                    let idx_b = format!("CREATE INDEX ls_idx_{idx}_val ON ls_t_{idx}(val)");
+                    query(&idx_b).execute(&**tx).await?;
+                }
+            }
+            Ok(())
+        }
+
+        fn query_surface(&self) -> QuerySurface {
+            let mut ddl = String::new();
+            let mut exports = Vec::with_capacity(81);
+            for idx in 0..80 {
+                let view_name = format!("v_ls_{idx}");
+                ddl.push_str(&format!(
+                    "CREATE TEMP VIEW {view_name} AS SELECT id, label, val FROM main.ls_t_{idx};\n"
+                ));
+                exports.push(view_name);
+            }
+            ddl.push_str(
+                "CREATE TEMP VIEW v_ls_joined AS SELECT v_ls_0.id, v_ls_0.label, v_ls_1.val FROM v_ls_0 INNER JOIN v_ls_1 ON v_ls_0.id = v_ls_1.id;\n",
+            );
+            exports.push("v_ls_joined".to_owned());
+            QuerySurface::builder()
+                .module(Self::ID, Self::TABLE_PREFIX, Self::SCHEMA_VERSION)
+                .views(ddl, exports)
+                .build()
+                .expect("large surface declaration must build")
+        }
+    }
+
+    #[tokio::test]
+    async fn large_81_view_surface_preserves_security_and_parity() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("large_surface.sqlite");
+        let db = Database::open(&path, DatabaseOptions::new()).await?;
+        db.mount(LargeSurfaceMod).await?;
+        db.write(async |tx| {
+            query("INSERT INTO ls_t_0 (id, label, val) VALUES (1, 'alpha', 10)")
+                .execute(&**tx)
+                .await?;
+            query("INSERT INTO ls_t_1 (id, label, val) VALUES (1, 'beta', 20)")
+                .execute(&**tx)
+                .await?;
+            Ok::<_, Error>(())
+        })
+        .await?;
+
+        let sandbox = ReadOnlySandbox::new(&db, &[LargeSurfaceMod::ID])?;
+        let opts = SandboxQueryOptions::new();
+
+        // One-shot query over both a direct view and a view-to-view join.
+        let direct = sandbox
+            .query(
+                "SELECT id, label FROM v_ls_0",
+                &SandboxBindings::None,
+                &opts,
+            )
+            .await?;
+        assert_eq!(direct.columns, ["id", "label"]);
+        assert_eq!(direct.rows.len(), 1);
+        assert_eq!(direct.rows[0][1].text()?, "alpha");
+
+        let joined = sandbox
+            .query(
+                "SELECT id, label, val FROM v_ls_joined",
+                &SandboxBindings::None,
+                &opts,
+            )
+            .await?;
+        assert_eq!(joined.columns, ["id", "label", "val"]);
+        assert_eq!(joined.rows.len(), 1);
+        assert_eq!(joined.rows[0][1].text()?, "alpha");
+        assert_eq!(joined.rows[0][2].int64()?, 20);
+
+        // ReadSession parity on the same 81-view surface.
+        let session = sandbox.read_session(&opts).await?;
+        let via_session = session
+            .query(
+                "SELECT id, label, val FROM v_ls_joined",
+                &SandboxBindings::None,
+            )
+            .await?;
+        assert_eq!(via_session.rows.len(), 1);
+        assert_eq!(via_session.rows[0][0].int64()?, 1);
+        assert_eq!(via_session.rows[0][1].text()?, "alpha");
+        assert_eq!(via_session.rows[0][2].int64()?, 20);
+        session.close().await?;
+
+        // Direct base table read must remain denied.
+        let base_err = sandbox
+            .query("SELECT id FROM ls_t_0", &SandboxBindings::None, &opts)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(base_err, Error::Sandbox(SandboxError::Denied(_))),
+            "expected Denied on base table, got {base_err:?}"
+        );
+
+        // Catalog table read must remain denied.
+        let cat_err = sandbox
+            .query(
+                "SELECT name FROM sqlite_schema",
+                &SandboxBindings::None,
+                &opts,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(cat_err, Error::Sandbox(SandboxError::Denied(_))),
+            "expected Denied on sqlite_schema, got {cat_err:?}"
+        );
+
+        // CTE collision with an allowlisted view must remain rejected.
+        let cte_err = sandbox
+            .query(
+                "WITH v_ls_0 AS (SELECT 1 AS id) SELECT id FROM v_ls_0",
+                &SandboxBindings::None,
+                &opts,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                cte_err,
+                Error::Sandbox(SandboxError::Rejected(SandboxRejection::CteCollision))
+            ),
+            "expected CteCollision, got {cte_err:?}"
+        );
+
+        // Unified QueryDeadline (zero timeout) must fail closed as Timeout.
+        let expired = SandboxQueryOptions::new().timeout(Duration::ZERO);
+        let timeout_err = sandbox
+            .query("SELECT id FROM v_ls_0", &SandboxBindings::None, &expired)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(timeout_err, Error::Sandbox(SandboxError::Timeout(_))),
+            "expected QueryTimeout on zero deadline, got {timeout_err:?}"
+        );
+
+        Ok(())
+    }
 }

@@ -19,7 +19,6 @@ use futures_core::{future::BoxFuture, stream::BoxStream};
 use futures_util::{FutureExt, StreamExt, TryFutureExt, TryStreamExt, future};
 pub use handle::ConnectionHandle;
 pub use worker::InterruptHandle;
-use worker::Prepared;
 
 use crate::{
     ActionCode, Arguments, AuthResult, FunctionFlags, Module, ModuleRecord, QueryResult, Result,
@@ -49,7 +48,7 @@ pub mod execute;
 /// Low-level connection handle.
 mod handle;
 /// Worker task driving the connection.
-mod worker;
+pub mod worker;
 
 /// How [`Connection::deserialize`] treats the loaded image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -651,14 +650,6 @@ impl Connection {
     pub async fn prepare(&self, sql: &str) -> Result<()> {
         self.worker.prepare(sql).await
     }
-
-    /// Compile each statement of `sql` without stepping it, warm the statement
-    /// cache, and return the result column names of the first statement and
-    /// the statement count.
-    pub(crate) async fn prepare_described(&self, sql: &str) -> Result<Prepared> {
-        self.worker.prepare_described(sql).await
-    }
-
     /// Execute a query and stream only rows.
     pub(crate) fn fetch<'c, 'q: 'c, E>(&'c self, query: E) -> BoxStream<'c, Result<Row>>
     where
@@ -804,7 +795,7 @@ mod tests {
         // The table is empty, so this step re-prepares the statement but
         // builds no row.
         query("SELECT * FROM shape").fetch_all(&conn).await?;
-        let prepared = conn.prepare_described("SELECT * FROM shape").await?;
+        let prepared = conn.worker.prepare_described("SELECT * FROM shape").await?;
         assert_eq!(prepared.columns, ["a", "b"]);
         conn.close().await?;
         Ok(())

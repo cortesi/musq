@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{SchemaObject, reject};
-use crate::{Connection, Result, Row, query, quote_identifier, sql_tokens};
+use crate::{Result, quote_identifier, sql_tokens, sqlite::connection::worker::WorkerSession};
 
 /// Physical relation class. A stored view is never a public projection.
 #[derive(Debug, PartialEq, Eq)]
@@ -198,45 +198,67 @@ fn is_fts5(obj: &SchemaObject) -> Result<bool> {
 
 /// Reconcile both inventories. A missing module can hide a table's shadow
 /// status, so require every virtual table to yield its column metadata.
-pub(super) async fn inventory(
-    conn: &Connection,
+pub(super) fn inventory_sync(
+    session: &mut WorkerSession,
     objects: &[SchemaObject],
 ) -> Result<BTreeMap<String, Table>> {
     let mut declared = BTreeSet::new();
     let mut virtuals = BTreeMap::new();
+    let mut auto_indexes = Vec::new();
     for obj in objects {
-        if matches!(obj.obj_type.as_str(), "table" | "view") && !declared.insert(&obj.name) {
+        if matches!(obj.obj_type.as_str(), "table" | "view") && !declared.insert(obj.name.clone()) {
             return Err(reject());
         }
         if is_fts5(obj)? {
-            virtuals.insert(&obj.name, Vec::new());
+            virtuals.insert(obj.name.clone(), Vec::new());
+        }
+        if obj.sql.is_none() {
+            auto_indexes.push((obj.tbl_name.clone(), obj.name.clone()));
         }
     }
     // An unresolved stored view can stop table_list before it initializes
     // a virtual table. Connect each supported table explicitly first.
     for (name, fields) in &mut virtuals {
-        *fields = columns(conn, &quote_identifier(name)).await?;
+        *fields = columns_sync(session, &quote_identifier(name))?;
     }
-    let mut tables = BTreeMap::new();
-    for row in query("PRAGMA main.table_list").fetch_all(conn).await? {
-        let name: String = row.get_value("name")?;
-        if name == "sqlite_schema" {
-            continue;
+    let mut entries = Vec::new();
+    session.query_oneshot_sync("PRAGMA main.table_list", |stmt| {
+        let name_col = stmt.column_index("name")?;
+        let type_col = stmt.column_index("type")?;
+        let strict_col = stmt.column_index("strict")?;
+        let wr_col = stmt.column_index("wr")?;
+        let ncol_col = stmt.column_index("ncol")?;
+        while stmt.step()? {
+            let name = stmt.column_str(name_col)?;
+            if name == "sqlite_schema" {
+                continue;
+            }
+            let kind = match stmt.column_str(type_col)? {
+                "table" => Kind::Table,
+                "shadow" => Kind::Shadow,
+                "virtual" => Kind::Fts5,
+                "view" => Kind::View,
+                _ => return Err(reject()),
+            };
+            entries.push((
+                name.to_owned(),
+                kind,
+                stmt.column_bool(strict_col)?,
+                stmt.column_bool(wr_col)?,
+                stmt.column_usize(ncol_col)?,
+            ));
         }
-        let kind = match row.get_value::<&str>("type")? {
-            "table" => Kind::Table,
-            "shadow" => Kind::Shadow,
-            "virtual" => Kind::Fts5,
-            "view" => Kind::View,
-            _ => return Err(reject()),
-        };
+        Ok(())
+    })?;
+    let mut tables = BTreeMap::new();
+    for (name, kind, strict, without_rowid, ncol) in entries {
         if !declared.remove(&name) || virtuals.contains_key(&name) != (kind == Kind::Fts5) {
             return Err(reject());
         }
         let mut table = Table {
             kind,
-            strict: row.get_value("strict")?,
-            without_rowid: row.get_value("wr")?,
+            strict,
+            without_rowid,
             columns: Vec::new(),
             foreign_keys: BTreeMap::new(),
             indexes: BTreeMap::new(),
@@ -245,23 +267,23 @@ pub(super) async fn inventory(
             let ident = quote_identifier(&name);
             table.columns = match virtuals.remove(&name) {
                 Some(fields) => fields,
-                None => columns(conn, &ident).await?,
+                None => columns_sync(session, &ident)?,
             };
-            if table.columns.is_empty() || table.columns.len() != row.get_value::<usize>("ncol")? {
+            if table.columns.is_empty() || table.columns.len() != ncol {
                 return Err(reject());
             }
-            table.foreign_keys = foreign_keys(conn, &ident).await?;
-            table.indexes = indexes(conn, &ident).await?;
+            table.foreign_keys = foreign_keys_sync(session, &ident)?;
+            table.indexes = indexes_sync(session, &ident)?;
         }
         tables.insert(name, table);
     }
     if !declared.is_empty() {
         return Err(reject());
     }
-    for obj in objects.iter().filter(|obj| obj.sql.is_none()) {
+    for (tbl_name, name) in &auto_indexes {
         let index = tables
-            .get(&obj.tbl_name)
-            .and_then(|table| table.indexes.get(&obj.name));
+            .get(tbl_name)
+            .and_then(|table| table.indexes.get(name));
         if !index.is_some_and(|index| index.origin != Origin::Created) {
             return Err(reject());
         }
@@ -269,72 +291,108 @@ pub(super) async fn inventory(
     Ok(tables)
 }
 
-/// Query a fixed pragma on one already quoted identifier.
-async fn pragma(conn: &Connection, name: &str, ident: &str) -> Result<Vec<Row>> {
-    query(&format!("PRAGMA main.{name}({ident})"))
-        .fetch_all(conn)
-        .await
-}
-
 /// Preserve the column order, including hidden arguments.
-async fn columns(conn: &Connection, ident: &str) -> Result<Vec<Column>> {
+fn columns_sync(session: &mut WorkerSession, ident: &str) -> Result<Vec<Column>> {
+    let sql = format!("PRAGMA main.table_xinfo({ident})");
     let mut columns = Vec::new();
-    for row in pragma(conn, "table_xinfo", ident).await? {
-        let ty: String = row.get_value("type")?;
-        if row.get_value::<usize>("cid")? != columns.len() {
-            return Err(reject());
+    session.query_oneshot_sync(&sql, |stmt| {
+        let cid_col = stmt.column_index("cid")?;
+        let name_col = stmt.column_index("name")?;
+        let type_col = stmt.column_index("type")?;
+        let notnull_col = stmt.column_index("notnull")?;
+        let pk_col = stmt.column_index("pk")?;
+        let hidden_col = stmt.column_index("hidden")?;
+        while stmt.step()? {
+            if stmt.column_usize(cid_col)? != columns.len() {
+                return Err(reject());
+            }
+            let ty = stmt.column_str(type_col)?;
+            columns.push(Column {
+                name: stmt.column_str(name_col)?.to_owned(),
+                declared_type: (!ty.is_empty()).then(|| ty.to_owned()),
+                not_null: stmt.column_bool(notnull_col)?,
+                primary_key: stmt.column_u32(pk_col)?,
+                kind: match stmt.column_u8(hidden_col)? {
+                    0 => ColumnKind::Ordinary,
+                    1 => ColumnKind::Hidden,
+                    2 => ColumnKind::Virtual,
+                    3 => ColumnKind::Stored,
+                    _ => return Err(reject()),
+                },
+            });
         }
-        columns.push(Column {
-            name: row.get_value("name")?,
-            declared_type: (!ty.is_empty()).then_some(ty),
-            not_null: row.get_value("notnull")?,
-            primary_key: row.get_value("pk")?,
-            kind: match row.get_value::<u8>("hidden")? {
-                0 => ColumnKind::Ordinary,
-                1 => ColumnKind::Hidden,
-                2 => ColumnKind::Virtual,
-                3 => ColumnKind::Stored,
-                _ => return Err(reject()),
-            },
-        });
-    }
+        Ok(())
+    })?;
     Ok(columns)
 }
 
 /// Group composite references in constraint order.
-async fn foreign_keys(conn: &Connection, ident: &str) -> Result<BTreeMap<u32, Vec<Reference>>> {
+fn foreign_keys_sync(
+    session: &mut WorkerSession,
+    ident: &str,
+) -> Result<BTreeMap<u32, Vec<Reference>>> {
+    let sql = format!("PRAGMA main.foreign_key_list({ident})");
     let mut keys = BTreeMap::new();
-    for row in pragma(conn, "foreign_key_list", ident).await? {
-        let group = keys.entry(row.get_value("id")?).or_insert_with(Vec::new);
-        if row.get_value::<usize>("seq")? != group.len() {
-            return Err(reject());
+    session.query_oneshot_sync(&sql, |stmt| {
+        let id_col = stmt.column_index("id")?;
+        let seq_col = stmt.column_index("seq")?;
+        let from_col = stmt.column_index("from")?;
+        let table_col = stmt.column_index("table")?;
+        let to_col = stmt.column_index("to")?;
+        let on_update_col = stmt.column_index("on_update")?;
+        let on_delete_col = stmt.column_index("on_delete")?;
+        while stmt.step()? {
+            let group = keys
+                .entry(stmt.column_u32(id_col)?)
+                .or_insert_with(Vec::new);
+            if stmt.column_usize(seq_col)? != group.len() {
+                return Err(reject());
+            }
+            group.push(Reference {
+                from: stmt.column_str(from_col)?.to_owned(),
+                table: stmt.column_str(table_col)?.to_owned(),
+                to: stmt.column_opt_str(to_col)?.map(str::to_owned),
+                on_update: stmt.column_str(on_update_col)?.to_owned(),
+                on_delete: stmt.column_str(on_delete_col)?.to_owned(),
+            });
         }
-        group.push(Reference {
-            from: row.get_value("from")?,
-            table: row.get_value("table")?,
-            to: row.get_value("to")?,
-            on_update: row.get_value("on_update")?,
-            on_delete: row.get_value("on_delete")?,
-        });
-    }
+        Ok(())
+    })?;
     Ok(keys)
 }
 
 /// Inspect each index independently of creation order.
-async fn indexes(conn: &Connection, ident: &str) -> Result<BTreeMap<String, Index>> {
-    let mut indexes = BTreeMap::new();
-    for row in pragma(conn, "index_list", ident).await? {
-        let name: String = row.get_value("name")?;
-        let index = Index {
-            origin: match row.get_value::<&str>("origin")? {
+fn indexes_sync(session: &mut WorkerSession, ident: &str) -> Result<BTreeMap<String, Index>> {
+    let sql = format!("PRAGMA main.index_list({ident})");
+    let mut raw = Vec::new();
+    session.query_oneshot_sync(&sql, |stmt| {
+        let name_col = stmt.column_index("name")?;
+        let origin_col = stmt.column_index("origin")?;
+        let unique_col = stmt.column_index("unique")?;
+        let partial_col = stmt.column_index("partial")?;
+        while stmt.step()? {
+            let origin = match stmt.column_str(origin_col)? {
                 "c" => Origin::Created,
                 "u" => Origin::Unique,
                 "pk" => Origin::PrimaryKey,
                 _ => return Err(reject()),
-            },
-            unique: row.get_value("unique")?,
-            partial: row.get_value("partial")?,
-            terms: terms(conn, &quote_identifier(&name)).await?,
+            };
+            raw.push((
+                stmt.column_str(name_col)?.to_owned(),
+                origin,
+                stmt.column_bool(unique_col)?,
+                stmt.column_bool(partial_col)?,
+            ));
+        }
+        Ok(())
+    })?;
+    let mut indexes = BTreeMap::new();
+    for (name, origin, unique, partial) in raw {
+        let index = Index {
+            origin,
+            unique,
+            partial,
+            terms: terms_sync(session, &quote_identifier(&name))?,
         };
         if index.terms.is_empty() || indexes.insert(name, index).is_some() {
             return Err(reject());
@@ -344,23 +402,34 @@ async fn indexes(conn: &Connection, ident: &str) -> Result<BTreeMap<String, Inde
 }
 
 /// Distinguish row identifiers and expressions even when both lack names.
-async fn terms(conn: &Connection, ident: &str) -> Result<Vec<Term>> {
+fn terms_sync(session: &mut WorkerSession, ident: &str) -> Result<Vec<Term>> {
+    let sql = format!("PRAGMA main.index_xinfo({ident})");
     let mut terms = Vec::new();
-    for row in pragma(conn, "index_xinfo", ident).await? {
-        if row.get_value::<usize>("seqno")? != terms.len() {
-            return Err(reject());
-        }
-        terms.push(Term {
-            value: match row.get_value::<i32>("cid")? {
+    session.query_oneshot_sync(&sql, |stmt| {
+        let seqno_col = stmt.column_index("seqno")?;
+        let cid_col = stmt.column_index("cid")?;
+        let name_col = stmt.column_index("name")?;
+        let desc_col = stmt.column_index("desc")?;
+        let coll_col = stmt.column_index("coll")?;
+        let key_col = stmt.column_index("key")?;
+        while stmt.step()? {
+            if stmt.column_usize(seqno_col)? != terms.len() {
+                return Err(reject());
+            }
+            let value = match stmt.column_i32(cid_col)? {
                 -2 => Value::Expression,
                 -1 => Value::RowId,
-                0.. => Value::Column(row.get_value("name")?),
+                0.. => Value::Column(stmt.column_str(name_col)?.to_owned()),
                 _ => return Err(reject()),
-            },
-            descending: row.get_value("desc")?,
-            collation: row.get_value("coll")?,
-            key: row.get_value("key")?,
-        });
-    }
+            };
+            terms.push(Term {
+                value,
+                descending: stmt.column_bool(desc_col)?,
+                collation: stmt.column_opt_str(coll_col)?.map(str::to_owned),
+                key: stmt.column_bool(key_col)?,
+            });
+        }
+        Ok(())
+    })?;
     Ok(terms)
 }

@@ -10,12 +10,12 @@ use std::{
 use super::{
     ActionCode, AuthResult, Connection, QuerySurface, Result, SandboxRejection, SqlTokenKind,
     Value, ViewShape, allowed_function_names, contains_ascii_ci, is_builtin_table_function,
-    is_forbidden_catalog_table, query, rejected, sql_tokens, temp_view_texts, view_shapes,
-    with_stubs,
+    is_forbidden_catalog_table, query, rejected, sql_tokens, temp_view_texts_sync,
+    view_shapes_sync, with_stubs_sync,
 };
 use crate::{
     database::{SchemaCatalog, catalog::table::Kind, surface::Declaration},
-    sqlite::table::Module as TableModule,
+    sqlite::{connection::worker::WorkerSession, table::Module as TableModule},
 };
 
 /// Host-only identity of a resolved selection. Compare privately across opens.
@@ -175,14 +175,14 @@ pub(super) fn active(surface: &QuerySurface) -> Vec<&Declaration> {
 
 /// Capture the views SQLite created for each declaration. Accept only TEMP
 /// view installation, including SQLite's own TEMP catalog writes.
-async fn install(
-    conn: &Connection,
+fn install_sync(
+    session: &mut WorkerSession,
     declarations: &[&Declaration],
 ) -> Result<BTreeMap<String, usize>> {
     let owners = Arc::new(Mutex::new(BTreeMap::new()));
     for (index, d) in declarations.iter().enumerate() {
         let recorded = Arc::clone(&owners);
-        conn.set_authorizer(move |op, name, _, db, _| {
+        session.set_authorizer_sync(Box::new(move |op, name, _, db, _| {
             match op {
                 ActionCode::CreateTempView => {
                     let Some(name) = name else {
@@ -198,12 +198,11 @@ async fn install(
                 _ => return AuthResult::Deny,
             }
             AuthResult::Ok
-        })
-        .await?;
+        }))?;
         for script in &d.scripts {
-            query(script).execute(conn).await?;
+            session.exec_sync(script)?;
         }
-        conn.clear_authorizer().await?;
+        session.clear_authorizer_sync()?;
     }
     let map = owners
         .lock()
@@ -241,24 +240,34 @@ struct Reads {
     functions: BTreeSet<(String, String)>,
 }
 
-/// Prepare a trusted view body without executing any row or expanding its
-/// children. SQLite stored this text after parsing the CREATE VIEW statement.
-async fn record(conn: &Connection, view: &ViewShape) -> Result<Reads> {
-    let mut body = None;
+/// Extract the SELECT body after the first `AS` keyword of a stored CREATE VIEW.
+fn view_body_sql(view: &ViewShape) -> Result<&str> {
     for token in sql_tokens(&view.sql) {
         let token = token.map_err(|_| rejected(SandboxRejection::Surface))?;
         if token.kind == SqlTokenKind::Word && token.text.eq_ignore_ascii_case("as") {
-            body = Some(&view.sql[token.start + token.text.len()..]);
-            break;
+            return Ok(&view.sql[token.start + token.text.len()..]);
         }
     }
-    let sql = body.ok_or_else(|| rejected(SandboxRejection::Surface))?;
-    let reads = Arc::new(Mutex::new(Reads::default()));
-    let recorded = Arc::clone(&reads);
-    let owner = view.name.to_ascii_lowercase();
-    conn.set_authorizer(move |action, table, column, db, accessor| {
-        let mut data = recorded.lock().unwrap_or_else(PoisonError::into_inner);
-        let context = || accessor.unwrap_or(&owner).to_ascii_lowercase();
+    Err(rejected(SandboxRejection::Surface))
+}
+
+/// Prepare all trusted view bodies under one shared recording authorizer without
+/// executing any row or expanding their stubbed children.
+fn record_all_sync(
+    session: &mut WorkerSession,
+    shapes: &[ViewShape],
+    unsupported: &BTreeSet<String>,
+    graph: &mut Graph<'_>,
+) -> Result<()> {
+    if shapes.is_empty() {
+        return Ok(());
+    }
+    let state = Arc::new(Mutex::new((String::new(), Reads::default())));
+    let recorded = Arc::clone(&state);
+    session.set_authorizer_sync(Box::new(move |action, table, column, db, accessor| {
+        let mut guard = recorded.lock().unwrap_or_else(PoisonError::into_inner);
+        let (owner, data) = &mut *guard;
+        let context = || accessor.unwrap_or(owner.as_str()).to_ascii_lowercase();
         match action {
             ActionCode::Read => {
                 let Some(table) = table else {
@@ -284,15 +293,37 @@ async fn record(conn: &Connection, view: &ViewShape) -> Result<Reads> {
             _ => return AuthResult::Deny,
         }
         AuthResult::Ok
-    })
-    .await?;
-    let result = conn.prepare_described(sql).await;
-    conn.clear_authorizer().await?;
-    if result?.statements != 1 {
-        return Err(rejected(SandboxRejection::Surface));
-    }
-    let mut data = reads.lock().unwrap_or_else(PoisonError::into_inner);
-    Ok(mem::take(&mut *data))
+    }))?;
+    let outcome = (|| {
+        for view in shapes {
+            let sql = view_body_sql(view)?;
+            let name = view.name.to_ascii_lowercase();
+            {
+                let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+                guard.0.clone_from(&name);
+                guard.1 = Reads::default();
+            }
+            if session.prepare_count_sync(sql)? != 1 {
+                return Err(rejected(SandboxRejection::Surface));
+            }
+            let reads = {
+                let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+                mem::take(&mut guard.1)
+            };
+            if reads
+                .tables
+                .iter()
+                .any(|(db, table, _)| db == "main" && unsupported.contains(table))
+            {
+                return Err(rejected(SandboxRejection::Surface));
+            }
+            graph.check(&name, &reads)?;
+            graph.reads.insert(name, reads);
+        }
+        Ok(())
+    })();
+    session.clear_authorizer_sync()?;
+    outcome
 }
 
 /// Validate module identities and versions against the pinned inventory.
@@ -484,43 +515,53 @@ struct Registry {
 /// SQLite reports both window-only functions and window-capable aggregates as
 /// w.
 async fn registry(conn: &Connection) -> Result<Registry> {
+    conn.worker.batch(registry_sync).await
+}
+
+/// Synchronous version of [`registry`] running on the worker thread.
+fn registry_sync(session: &mut WorkerSession) -> Result<Registry> {
     let mut result = Registry::default();
-    for row in query("PRAGMA function_list").fetch_all(conn).await? {
-        let name = row.get_value::<String>("name")?.to_ascii_lowercase();
-        *result.counts.entry(name.clone()).or_default() += 1;
-        let kind = match row.get_value::<String>("type")?.as_str() {
-            "w" if matches!(
-                name.as_str(),
-                "cume_dist"
-                    | "dense_rank"
-                    | "first_value"
-                    | "lag"
-                    | "last_value"
-                    | "lead"
-                    | "nth_value"
-                    | "ntile"
-                    | "percent_rank"
-                    | "rank"
-                    | "row_number"
-            ) =>
-            {
-                "window"
-            }
-            "w" | "a" => "aggregate",
-            "s" => {
-                result.kinds.entry(name).or_insert("scalar");
-                continue;
-            }
-            _ => continue,
-        };
-        result.kinds.insert(name, kind);
-    }
+    session.query_oneshot_sync("PRAGMA function_list", |stmt| {
+        let name_col = stmt.column_index("name")?;
+        let type_col = stmt.column_index("type")?;
+        while stmt.step()? {
+            let name = stmt.column_str(name_col)?.to_ascii_lowercase();
+            *result.counts.entry(name.clone()).or_default() += 1;
+            let kind = match stmt.column_str(type_col)? {
+                "w" if matches!(
+                    name.as_str(),
+                    "cume_dist"
+                        | "dense_rank"
+                        | "first_value"
+                        | "lag"
+                        | "last_value"
+                        | "lead"
+                        | "nth_value"
+                        | "ntile"
+                        | "percent_rank"
+                        | "rank"
+                        | "row_number"
+                ) =>
+                {
+                    "window"
+                }
+                "w" | "a" => "aggregate",
+                "s" => {
+                    result.kinds.entry(name).or_insert("scalar");
+                    continue;
+                }
+                _ => continue,
+            };
+            result.kinds.insert(name, kind);
+        }
+        Ok(())
+    })?;
     Ok(result)
 }
 
 /// Validate all declared relations over stubs. The second prepare under the
 /// run authorizer checks the same dependencies after the real views return.
-pub(super) async fn validate(conn: &mut Connection, selected: &QuerySurface) -> Result<Access> {
+pub(super) async fn validate(conn: &Connection, selected: &QuerySurface) -> Result<Access> {
     if selected.tables.is_empty() {
         return validate_views(conn, selected).await;
     }
@@ -534,7 +575,7 @@ pub(super) async fn validate(conn: &mut Connection, selected: &QuerySurface) -> 
     access.selection.names.clone_from(&selected.allowed_views);
     let mut names = BTreeSet::new();
     let mut physical = BTreeSet::new();
-    for row in query("PRAGMA table_list").fetch_all(&*conn).await? {
+    for row in query("PRAGMA table_list").fetch_all(conn).await? {
         let name = row.get_value::<String>("name")?.to_ascii_lowercase();
         if row.get_value::<String>("schema")? == "main"
             && row.get_value::<String>("type")? == "table"
@@ -543,11 +584,11 @@ pub(super) async fn validate(conn: &mut Connection, selected: &QuerySurface) -> 
         }
         names.insert(name);
     }
-    for row in query("PRAGMA module_list").fetch_all(&*conn).await? {
+    for row in query("PRAGMA module_list").fetch_all(conn).await? {
         names.insert(row.get_value::<String>("name")?.to_ascii_lowercase());
     }
     if query("SELECT 1 FROM temp.sqlite_schema WHERE type='trigger'")
-        .fetch_optional(&*conn)
+        .fetch_optional(conn)
         .await?
         .is_some()
     {
@@ -596,7 +637,7 @@ pub(super) async fn validate(conn: &mut Connection, selected: &QuerySurface) -> 
             "PRAGMA main.table_info({})",
             crate::quote_identifier(sig.name)
         ))
-        .fetch_all(&*conn)
+        .fetch_all(conn)
         .await?;
     }
     access.selection.tables.sort();
@@ -610,9 +651,20 @@ fn identifier(name: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-/// Validate only the host view graph.
-async fn validate_views(conn: &mut Connection, surface: &QuerySurface) -> Result<Access> {
-    let mut registered = registry(conn).await?;
+/// Validate only the host view graph in one worker-thread batch.
+async fn validate_views(conn: &Connection, surface: &QuerySurface) -> Result<Access> {
+    let surface = surface.clone();
+    conn.worker
+        .batch(move |session| validate_views_sync(session, &surface))
+        .await
+}
+
+/// Synchronous body of [`validate_views`] running directly on the worker thread.
+pub(super) fn validate_views_sync(
+    session: &mut WorkerSession,
+    surface: &QuerySurface,
+) -> Result<Access> {
+    let mut registered = registry_sync(session)?;
     let mut public = allowed_function_names(surface);
     public.retain(|name| registered.counts.contains_key(name));
     registered
@@ -625,8 +677,7 @@ async fn validate_views(conn: &mut Connection, surface: &QuerySurface) -> Result
     }
     let standalone = Declaration::default();
     let (modules, catalog, views) = if surface.declarations.is_empty() {
-        let views = temp_view_texts(conn)
-            .await?
+        let views = temp_view_texts_sync(session)?
             .into_iter()
             .map(|(name, _)| (name.to_ascii_lowercase(), 0))
             .collect();
@@ -651,7 +702,7 @@ async fn validate_views(conn: &mut Connection, surface: &QuerySurface) -> Result
             .as_deref()
             .ok_or_else(|| rejected(SandboxRejection::Surface))?;
         check_owners(catalog, &modules)?;
-        let views = install(conn, &modules).await?;
+        let views = install_sync(session, &modules)?;
         (modules, Some(catalog), views)
     };
     let mut graph = Graph {
@@ -661,8 +712,8 @@ async fn validate_views(conn: &mut Connection, surface: &QuerySurface) -> Result
         public,
         reads: BTreeMap::new(),
     };
-    let before = temp_view_texts(conn).await?;
-    let shapes = view_shapes(conn, before).await?;
+    let before = temp_view_texts_sync(session)?;
+    let shapes = view_shapes_sync(session, before)?;
     if shapes.iter().any(|v| v.columns.is_none()) {
         return Err(rejected(SandboxRejection::Surface));
     }
@@ -671,32 +722,20 @@ async fn validate_views(conn: &mut Connection, surface: &QuerySurface) -> Result
     // schema and disconnects the modules.
     let mut unsupported = BTreeSet::new();
     if graph.catalog.is_none() && !shapes.is_empty() {
-        for row in query("PRAGMA main.table_list").fetch_all(&*conn).await? {
-            if matches!(
-                row.get_value::<String>("type")?.as_str(),
-                "virtual" | "shadow"
-            ) {
-                unsupported.insert(row.get_value::<String>("name")?.to_ascii_lowercase());
+        session.query_oneshot_sync("PRAGMA main.table_list", |stmt| {
+            let name_col = stmt.column_index("name")?;
+            let type_col = stmt.column_index("type")?;
+            while stmt.step()? {
+                if matches!(stmt.column_str(type_col)?, "virtual" | "shadow") {
+                    unsupported.insert(stmt.column_str(name_col)?.to_ascii_lowercase());
+                }
             }
-        }
+            Ok(())
+        })?;
     }
-    with_stubs(conn, &shapes, async |conn| {
-        for view in &shapes {
-            let name = view.name.to_ascii_lowercase();
-            let reads = record(conn, view).await?;
-            if reads
-                .tables
-                .iter()
-                .any(|(db, table, _)| db == "main" && unsupported.contains(table))
-            {
-                return Err(rejected(SandboxRejection::Surface));
-            }
-            graph.check(&name, &reads)?;
-            graph.reads.insert(name, reads);
-        }
-        Ok(())
-    })
-    .await?;
+    with_stubs_sync(session, &shapes, |session| {
+        record_all_sync(session, &shapes, &unsupported, &mut graph)
+    })?;
     let mut access = graph.reachable(&surface.allowed_views)?;
     access.selection.public = graph.public;
     access.selection.kinds = registered.kinds;

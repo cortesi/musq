@@ -3,12 +3,13 @@ use std::{
     os::raw::c_char,
     ptr::NonNull,
     result::Result as StdResult,
+    slice, str,
 };
 
 use libsqlite3_sys::{
-    SQLITE_ROW, SQLITE_STMTSTATUS_AUTOINDEX, SQLITE_STMTSTATUS_FULLSCAN_STEP,
-    SQLITE_STMTSTATUS_MEMUSED, SQLITE_STMTSTATUS_REPREPARE, SQLITE_STMTSTATUS_SORT,
-    SQLITE_STMTSTATUS_VM_STEP, sqlite3, sqlite3_stmt,
+    SQLITE_INTEGER, SQLITE_NULL, SQLITE_ROW, SQLITE_STMTSTATUS_AUTOINDEX,
+    SQLITE_STMTSTATUS_FULLSCAN_STEP, SQLITE_STMTSTATUS_MEMUSED, SQLITE_STMTSTATUS_REPREPARE,
+    SQLITE_STMTSTATUS_SORT, SQLITE_STMTSTATUS_VM_STEP, SQLITE_TEXT, sqlite3, sqlite3_stmt,
 };
 
 use crate::{
@@ -286,6 +287,114 @@ impl StatementHandle {
     pub(crate) fn step(&self) -> crate::Result<bool> {
         // SAFETY: this handle owns a live prepared statement.
         Ok(unsafe { ffi::step(self.ptr.as_ptr()) }.map_err(crate::Error::from)? == SQLITE_ROW)
+    }
+
+    /// Find the index of a named result column without allocating a column map.
+    pub(crate) fn column_index(&self, expected: &str) -> crate::Result<usize> {
+        let count = self.column_count();
+        for index in 0..count {
+            // SAFETY: this handle owns a live prepared statement and `index < count`.
+            let name = unsafe { ffi::column_name(self.ptr.as_ptr(), index as i32) };
+            if name.is_null() {
+                return Err(self.last_error().into());
+            }
+            // SAFETY: SQLite guarantees a NUL-terminated UTF-8 column name.
+            if unsafe { CStr::from_ptr(name) }.to_bytes() == expected.as_bytes() {
+                return Ok(index);
+            }
+        }
+        Err(crate::Error::ColumnNotFound(expected.to_owned()))
+    }
+
+    /// Read a non-null UTF-8 text column directly from the active row.
+    pub(crate) fn column_str(&self, index: usize) -> crate::Result<&str> {
+        if self.column_type(index) != SQLITE_TEXT {
+            return Err(crate::Error::Decode(
+                format!(
+                    "expected TEXT in column {index}, got type {}",
+                    self.column_type(index)
+                )
+                .into(),
+            ));
+        }
+        let len = usize::try_from(self.column_bytes(index)).map_err(|_| {
+            crate::Error::Decode(format!("negative byte length in column {index}").into())
+        })?;
+        if len == 0 {
+            return Ok("");
+        }
+        let ptr = self.column_text(index);
+        if ptr.is_null() {
+            return Err(crate::Error::Decode(
+                format!("null text pointer for non-empty column {index}").into(),
+            ));
+        }
+        // SAFETY: SQLite guarantees `ptr` points to `len` valid bytes until
+        // the next step/reset/finalize.
+        let bytes = unsafe { slice::from_raw_parts(ptr, len) };
+        str::from_utf8(bytes).map_err(|err| {
+            crate::Error::Decode(format!("invalid UTF-8 in column {index}: {err}").into())
+        })
+    }
+
+    /// Read a nullable UTF-8 text column directly from the active row.
+    pub(crate) fn column_opt_str(&self, index: usize) -> crate::Result<Option<&str>> {
+        if self.column_type(index) == SQLITE_NULL {
+            Ok(None)
+        } else {
+            self.column_str(index).map(Some)
+        }
+    }
+
+    /// Read a non-null integer column directly from the active row.
+    pub(crate) fn column_int(&self, index: usize) -> crate::Result<i64> {
+        if self.column_type(index) != SQLITE_INTEGER {
+            return Err(crate::Error::Decode(
+                format!(
+                    "expected INTEGER in column {index}, got type {}",
+                    self.column_type(index)
+                )
+                .into(),
+            ));
+        }
+        Ok(self.column_int64(index))
+    }
+
+    /// Read an integer boolean column directly from the active row.
+    pub(crate) fn column_bool(&self, index: usize) -> crate::Result<bool> {
+        Ok(self.column_int(index)? != 0)
+    }
+
+    /// Read a non-negative `usize` column directly from the active row.
+    pub(crate) fn column_usize(&self, index: usize) -> crate::Result<usize> {
+        let value = self.column_int(index)?;
+        usize::try_from(value).map_err(|_| {
+            crate::Error::Decode(format!("integer {value} out of range for usize").into())
+        })
+    }
+
+    /// Read a `u32` column directly from the active row.
+    pub(crate) fn column_u32(&self, index: usize) -> crate::Result<u32> {
+        let value = self.column_int(index)?;
+        u32::try_from(value).map_err(|_| {
+            crate::Error::Decode(format!("integer {value} out of range for u32").into())
+        })
+    }
+
+    /// Read a `u8` column directly from the active row.
+    pub(crate) fn column_u8(&self, index: usize) -> crate::Result<u8> {
+        let value = self.column_int(index)?;
+        u8::try_from(value).map_err(|_| {
+            crate::Error::Decode(format!("integer {value} out of range for u8").into())
+        })
+    }
+
+    /// Read an `i32` column directly from the active row.
+    pub(crate) fn column_i32(&self, index: usize) -> crate::Result<i32> {
+        let value = self.column_int(index)?;
+        i32::try_from(value).map_err(|_| {
+            crate::Error::Decode(format!("integer {value} out of range for i32").into())
+        })
     }
 }
 

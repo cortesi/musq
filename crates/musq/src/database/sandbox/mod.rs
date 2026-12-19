@@ -22,7 +22,7 @@ use crate::{
     bounded::{CappedRows, ReadMode},
     error::PrimaryErrCode,
     json_query_cost, limits, query, query_as, quote_identifier, sql_tokens,
-    sqlite::table,
+    sqlite::{connection::worker::WorkerSession, table},
     work::timeout_error,
 };
 
@@ -38,20 +38,32 @@ pub use session::ReadSession;
 
 /// Start a tracked read transaction and force SQLite to acquire its snapshot.
 async fn pin(conn: &Connection) -> Result<()> {
-    conn.worker.begin(TransactionBehavior::Deferred).await?;
-    query("SELECT 1 FROM main.sqlite_schema LIMIT 1")
-        .fetch_optional(conn)
-        .await?;
-    verify_snapshot(conn).await?;
-    // A hook can replace a read transaction with another read transaction.
-    // Keep a tracked savepoint across resolution and setup to detect this.
-    conn.worker.begin(TransactionBehavior::Deferred).await
+    conn.worker
+        .batch(|session| {
+            session.begin_sync(TransactionBehavior::Deferred)?;
+            session.query_oneshot_sync("SELECT 1 FROM main.sqlite_schema LIMIT 1", |stmt| {
+                let _ = stmt.step()?;
+                Ok(())
+            })?;
+            verify_snapshot_sync(session)?;
+            // A hook can replace a read transaction with another read transaction.
+            // Keep a tracked savepoint across resolution and setup to detect this.
+            session.begin_sync(TransactionBehavior::Deferred)
+        })
+        .await
 }
 
 /// TEMP writes can hide a lost main read in the aggregate lock state.
 async fn verify_snapshot(conn: &Connection) -> Result<()> {
-    if conn.is_autocommit().await?
-        || conn.worker.transaction_state(true).await? != crate::TxnState::Read
+    conn.worker
+        .batch(|session| verify_snapshot_sync(session))
+        .await
+}
+
+/// Synchronous version of [`verify_snapshot`] running on the worker thread.
+fn verify_snapshot_sync(session: &WorkerSession) -> Result<()> {
+    if session.is_autocommit_sync()
+        || session.transaction_state_sync(true)? != crate::TxnState::Read
     {
         return Err(rejected(SandboxRejection::Surface));
     }
@@ -1141,6 +1153,7 @@ enum Pass {
 
 /// Authorizer allowlists derived from a [`QuerySurface`] and the active query's
 /// `WITH` clauses.
+#[derive(Clone)]
 struct AuthorizerPolicy {
     /// Absent during the names pass.
     access: Option<Arc<declarations::Access>>,
@@ -1406,9 +1419,12 @@ async fn install_hooks(
         hook(conn, sql_hint, &work).await?;
         work.check()?;
     }
-    conn.clear_authorizer().await?;
-    query("PRAGMA query_only = OFF").execute(&*conn).await?;
-    Ok(())
+    conn.worker
+        .batch(|session| {
+            session.clear_authorizer_sync()?;
+            session.exec_sync("PRAGMA query_only = OFF")
+        })
+        .await
 }
 
 /// Install the surface on a pinned snapshot. Hooks must preserve the
@@ -1428,34 +1444,88 @@ async fn open_query_surface(
 /// Create the `TEMP` views of the surface. The connection still accepts a
 /// change of its `TEMP` schema.
 async fn create_temp_views(conn: &Connection, surface: &QuerySurface) -> Result<()> {
-    for ddl in &surface.temp_views {
-        if !ddl.trim().is_empty() {
-            query(ddl).execute(conn).await?;
-        }
+    let ddls: Vec<String> = surface
+        .temp_views
+        .iter()
+        .filter(|ddl| !ddl.trim().is_empty())
+        .cloned()
+        .collect();
+    if ddls.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    conn.worker
+        .batch(move |session| {
+            for ddl in &ddls {
+                session.exec_sync(ddl)?;
+            }
+            Ok(())
+        })
+        .await
 }
 
 /// Read the names of the tables of `main` and of the `TEMP` views. Reject
 /// colliding `main` objects.
 async fn read_surface_names(
-    conn: &mut Connection,
+    conn: &Connection,
     surface: &QuerySurface,
 ) -> Result<SandboxSchemaNames> {
+    if surface.tables.is_empty() {
+        let surface = surface.clone();
+        return conn
+            .worker
+            .batch(move |session| {
+                // Release the setup savepoint. If a hook ended the original transaction
+                // the savepoint is gone, even if main is back in read mode.
+                verify_snapshot_sync(session)?;
+                session.commit_sync()?;
+                verify_snapshot_sync(session)?;
+                let access = Arc::new(declarations::validate_views_sync(session, &surface)?);
+                let mut temp_views = Vec::new();
+                session.query_oneshot_sync(
+                    "SELECT name FROM temp.sqlite_schema WHERE type = 'view'",
+                    |stmt| {
+                        while stmt.step()? {
+                            temp_views.push(stmt.column_str(0)?.to_owned());
+                        }
+                        Ok(())
+                    },
+                )?;
+                let main_tables = reject_colliding_main_objects_sync(session, &temp_views)?;
+                Ok(SandboxSchemaNames {
+                    access,
+                    main_tables,
+                    temp_views,
+                })
+            })
+            .await;
+    }
     // Release the setup savepoint. If a hook ended the original transaction
     // the savepoint is gone, even if main is back in read mode.
-    verify_snapshot(conn).await?;
-    conn.worker.commit().await?;
-    verify_snapshot(conn).await?;
+    conn.worker
+        .batch(|session| {
+            verify_snapshot_sync(session)?;
+            session.commit_sync()?;
+            verify_snapshot_sync(session)
+        })
+        .await?;
     let access = Arc::new(declarations::validate(conn, surface).await?);
-    let temp_views: Vec<String> =
-        query_as::<(String,)>("SELECT name FROM temp.sqlite_schema WHERE type = 'view'")
-            .fetch_all(&*conn)
-            .await?
-            .into_iter()
-            .map(|(name,)| name)
-            .collect();
-    let main_tables = reject_colliding_main_objects(conn, &temp_views).await?;
+    let (temp_views, main_tables) = conn
+        .worker
+        .batch(|session| {
+            let mut temp_views = Vec::new();
+            session.query_oneshot_sync(
+                "SELECT name FROM temp.sqlite_schema WHERE type = 'view'",
+                |stmt| {
+                    while stmt.step()? {
+                        temp_views.push(stmt.column_str(0)?.to_owned());
+                    }
+                    Ok(())
+                },
+            )?;
+            let main_tables = reject_colliding_main_objects_sync(session, &temp_views)?;
+            Ok((temp_views, main_tables))
+        })
+        .await?;
     Ok(SandboxSchemaNames {
         access,
         main_tables,
@@ -1599,9 +1669,26 @@ struct ViewShape {
 /// Read the name and the text of each `TEMP` view of a trusted connection in
 /// name order.
 async fn temp_view_texts(conn: &Connection) -> Result<Vec<(String, String)>> {
-    query_as("SELECT name, sql FROM temp.sqlite_schema WHERE type = 'view' ORDER BY name")
-        .fetch_all(conn)
-        .await
+    conn.worker.batch(temp_view_texts_sync).await
+}
+
+/// Read the name and the text of each `TEMP` view on the worker thread in
+/// name order.
+fn temp_view_texts_sync(session: &mut WorkerSession) -> Result<Vec<(String, String)>> {
+    let mut views = Vec::new();
+    session.query_oneshot_sync(
+        "SELECT name, sql FROM temp.sqlite_schema WHERE type = 'view' ORDER BY name",
+        |stmt| {
+            while stmt.step()? {
+                views.push((
+                    stmt.column_str(0)?.to_owned(),
+                    stmt.column_str(1)?.to_owned(),
+                ));
+            }
+            Ok(())
+        },
+    )?;
+    Ok(views)
 }
 
 /// Split the `TEMP` views into the views whose names the text of the
@@ -1618,20 +1705,28 @@ fn split_named_views(sql: &str, views: Vec<(String, String)>) -> [Vec<(String, S
     [named, other]
 }
 
-/// Read the column names of the given `TEMP` views of a trusted connection.
-async fn view_shapes(conn: &Connection, views: Vec<(String, String)>) -> Result<Vec<ViewShape>> {
+/// Read the column names of the given `TEMP` views on the worker thread.
+fn view_shapes_sync(
+    session: &mut WorkerSession,
+    views: Vec<(String, String)>,
+) -> Result<Vec<ViewShape>> {
     let mut shapes = Vec::with_capacity(views.len());
     for (name, sql) in views {
         let pragma = format!("PRAGMA temp.table_info({})", quote_identifier(&name));
-        let rows = match query(&pragma).fetch_all(conn).await {
-            Ok(rows) => rows,
-            // SQLite cannot resolve the view. Each other failure is an error.
-            Err(Error::Sqlite(error)) if error.primary == PrimaryErrCode::Error => Vec::new(),
-            Err(error) => return Err(error),
-        };
         let mut columns = Vec::new();
-        for row in rows {
-            columns.push(row.get_value::<String>("name")?);
+        match session.query_oneshot_sync(&pragma, |stmt| {
+            let name_col = stmt.column_index("name")?;
+            while stmt.step()? {
+                columns.push(stmt.column_str(name_col)?.to_owned());
+            }
+            Ok(())
+        }) {
+            Ok(()) => {}
+            // SQLite cannot resolve the view. Each other failure is an error.
+            Err(Error::Sqlite(error)) if error.primary == PrimaryErrCode::Error => {
+                columns.clear();
+            }
+            Err(error) => return Err(error),
         }
         shapes.push(ViewShape {
             name,
@@ -1642,8 +1737,8 @@ async fn view_shapes(conn: &Connection, views: Vec<(String, String)>) -> Result<
     Ok(shapes)
 }
 
-/// Drop the given `TEMP` views of a trusted connection, or their stubs.
-async fn drop_views(conn: &Connection, views: &[ViewShape]) -> Result<()> {
+/// Drop the given `TEMP` views on the worker thread, or their stubs.
+fn drop_views_sync(session: &mut WorkerSession, views: &[ViewShape]) -> Result<()> {
     let ddl: String = views
         .iter()
         .map(|view| {
@@ -1654,7 +1749,7 @@ async fn drop_views(conn: &Connection, views: &[ViewShape]) -> Result<()> {
         })
         .collect();
     if !ddl.is_empty() {
-        query(&ddl).execute(conn).await?;
+        session.exec_sync(&ddl)?;
     }
     Ok(())
 }
@@ -1677,8 +1772,8 @@ fn stub_view_ddl(name: &str, columns: &[String]) -> String {
 
 /// Replace each of `views` by its stub, and check that the stubs have the
 /// names and the column names of the views.
-async fn replace_views_with_stubs(conn: &Connection, views: &[ViewShape]) -> Result<()> {
-    drop_views(conn, views).await?;
+fn replace_views_with_stubs_sync(session: &mut WorkerSession, views: &[ViewShape]) -> Result<()> {
+    drop_views_sync(session, views)?;
     let mut ddl = String::new();
     let mut stubs = Vec::new();
     for view in views {
@@ -1688,9 +1783,9 @@ async fn replace_views_with_stubs(conn: &Connection, views: &[ViewShape]) -> Res
         }
     }
     if !ddl.is_empty() {
-        query(&ddl).execute(conn).await?;
+        session.exec_sync(&ddl)?;
     }
-    let stubs = view_shapes(conn, stubs).await?;
+    let stubs = view_shapes_sync(session, stubs)?;
     check_stub_shapes(views, &stubs)
 }
 
@@ -1712,28 +1807,35 @@ fn check_stub_shapes(views: &[ViewShape], stubs: &[ViewShape]) -> Result<()> {
 
 /// Roll back all probe DDL on both approval and refusal. A failed cleanup
 /// invalidates the connection, even if the original probe succeeded.
-async fn with_stubs<T>(
-    conn: &mut Connection,
+fn with_stubs_sync<T>(
+    session: &mut WorkerSession,
     views: &[ViewShape],
-    probe: impl AsyncFnOnce(&Connection) -> Result<T>,
+    probe: impl FnOnce(&mut WorkerSession) -> Result<T>,
 ) -> Result<T> {
-    let before = temp_view_texts(conn).await?;
-    let tx = conn.begin().await?;
-    let outcome = async {
-        replace_views_with_stubs(&tx, views).await?;
-        probe(&tx).await
-    }
-    .await;
-    tx.clear_authorizer().await?;
-    tx.rollback().await?;
-    verify_snapshot(conn).await?;
-    check_views(conn, &before).await?;
+    let before = temp_view_texts_sync(session)?;
+    session.begin_sync(TransactionBehavior::Deferred)?;
+    let outcome = (|| {
+        replace_views_with_stubs_sync(session, views)?;
+        probe(session)
+    })();
+    session.clear_authorizer_sync()?;
+    session.rollback_sync()?;
+    verify_snapshot_sync(session)?;
+    check_views_sync(session, &before)?;
     outcome
 }
 
 /// Check definitions, including views that had no stub.
 async fn check_views(conn: &Connection, before: &[(String, String)]) -> Result<()> {
-    if temp_view_texts(conn).await? != before {
+    let before = before.to_vec();
+    conn.worker
+        .batch(move |session| check_views_sync(session, &before))
+        .await
+}
+
+/// Check definitions, including views that had no stub.
+fn check_views_sync(session: &mut WorkerSession, before: &[(String, String)]) -> Result<()> {
+    if temp_view_texts_sync(session)? != before {
         return Err(rejected(SandboxRejection::Surface));
     }
     Ok(())
@@ -1768,16 +1870,33 @@ impl StatementLimits {
 
     /// Each file can have its own instruction ceiling. Never raise it for
     /// caller SQL, even when the request asks for a greater allowance.
-    async fn tighten(mut self, conn: &Connection) -> Result<Self> {
-        if let Some(cap) = &mut self.vdbe_ops {
-            *cap = (*cap).min(conn.limit(SqliteLimit::VdbeOp).await?);
-        }
-        self.set(conn).await
+    async fn tighten(self, conn: &Connection) -> Result<Self> {
+        conn.worker
+            .batch(move |session| self.tighten_sync(session))
+            .await
     }
 
-    /// Swap in the statement caps for either pass. A failed swap invalidates
-    /// the connection, so no query can run with a partial policy.
-    async fn set(mut self, conn: &Connection) -> Result<Self> {
+    /// Swap in the statement caps for either pass.
+    #[cfg(test)]
+    async fn set(self, conn: &Connection) -> Result<Self> {
+        conn.worker
+            .batch(move |session| self.set_sync(session))
+            .await
+    }
+
+    /// Each file can have its own instruction ceiling. Never raise it for
+    /// caller SQL, even when the request asks for a greater allowance.
+    fn tighten_sync(mut self, session: &WorkerSession) -> Result<Self> {
+        if let Some(cap) = &mut self.vdbe_ops {
+            *cap = (*cap).min(session.get_limit_sync(SqliteLimit::VdbeOp)?);
+        }
+        self.set_sync(session)
+    }
+
+    /// Swap in the statement caps for either pass on the worker thread.
+    /// A failed swap invalidates the connection, so no query can run with a
+    /// partial policy.
+    fn set_sync(mut self, session: &WorkerSession) -> Result<Self> {
         for (kind, cap) in [
             (SqliteLimit::Length, &mut self.length),
             (SqliteLimit::SqlLength, &mut self.sql_length),
@@ -1792,8 +1911,8 @@ impl StatementLimits {
                     "sandbox limit {kind:?} must be positive"
                 )));
             }
-            let previous = conn.set_limit(kind, *cap).await?;
-            let actual = conn.limit(kind).await?;
+            let previous = session.set_limit_sync(kind, *cap)?;
+            let actual = session.get_limit_sync(kind)?;
             if actual != *cap {
                 return Err(Error::Configuration(format!(
                     "sandbox limit {kind:?} requested {cap}, SQLite applied {actual}"
@@ -1812,20 +1931,21 @@ impl StatementLimits {
 /// names, or the refusal as SQLite gave it. SQLite counts the statements, and
 /// a text with more or fewer than one statement is a refusal. A compile that
 /// would start at or after the deadline is a timeout.
-async fn compile_one_statement(
-    conn: &Connection,
+fn compile_one_statement_sync(
+    session: &mut WorkerSession,
     policy: AuthorizerPolicy,
     sql: &str,
     last_denial: &Arc<Mutex<Option<ActionCode>>>,
     deadline: QueryDeadline,
 ) -> Result<Result<Vec<String>>> {
     deadline.check()?;
-    conn.set_authorizer(move |action, arg1, arg2, db_name, trigger_or_view| {
-        policy.authorize(action, arg1, arg2, db_name, trigger_or_view)
-    })
-    .await?;
+    session.set_authorizer_sync(Box::new(
+        move |action, arg1, arg2, db_name, trigger_or_view| {
+            policy.authorize(action, arg1, arg2, db_name, trigger_or_view)
+        },
+    ))?;
     clear_denial(last_denial);
-    Ok(match conn.prepare_described(sql).await {
+    Ok(match session.prepare_sync(sql) {
         Ok(prepared) if prepared.statements == 1 => Ok(prepared.columns),
         Ok(prepared) if prepared.statements == 0 => Err(rejected(SandboxRejection::Empty)),
         Ok(_) => Err(rejected(SandboxRejection::Multiple)),
@@ -1834,7 +1954,7 @@ async fn compile_one_statement(
 }
 
 /// Give a stub to each of `views`, and compile the statement under the policy
-/// of the names pass.
+/// of the names pass on the worker thread.
 ///
 /// The limits bound the statement, not the views of the surface, so they hold
 /// only while the statement compiles.
@@ -1843,23 +1963,22 @@ async fn compile_one_statement(
 /// statement, with the refusal as SQLite gave it. The outer error is a failure
 /// of a trusted step, such as a stub that the connection did not take. After
 /// it the connection is not usable.
-async fn try_names_pass(
-    conn: &mut Connection,
+fn try_names_pass_sync(
+    session: &mut WorkerSession,
     policy: AuthorizerPolicy,
     sql: &str,
     last_denial: &Arc<Mutex<Option<ActionCode>>>,
-    options: &SandboxQueryOptions,
+    limits: StatementLimits,
     deadline: QueryDeadline,
     views: &[ViewShape],
 ) -> Result<Result<()>> {
-    with_stubs(conn, views, async |conn| {
-        let setup = StatementLimits::of(options).tighten(conn).await?;
-        let compiled = compile_one_statement(conn, policy, sql, last_denial, deadline).await;
-        conn.clear_authorizer().await?;
-        setup.set(conn).await?;
+    with_stubs_sync(session, views, |session| {
+        let setup = limits.tighten_sync(session)?;
+        let compiled = compile_one_statement_sync(session, policy, sql, last_denial, deadline);
+        session.clear_authorizer_sync()?;
+        setup.set_sync(session)?;
         Ok(compiled?.map(|_columns| ()))
     })
-    .await
 }
 
 /// Return whether stubs for more views can turn `refusal`, the refusal of the
@@ -1885,8 +2004,104 @@ fn stubs_can_resolve(refusal: &Error) -> bool {
 /// stub, the second try gives a stub to each view, and its result is the
 /// result of the names pass. Each other refusal is the result of the first
 /// try. Both tries end by one deadline.
-async fn check_names(
+fn check_names_sync(
+    session: &mut WorkerSession,
+    policy: AuthorizerPolicy,
+    sql: &str,
+    last_denial: &Arc<Mutex<Option<ActionCode>>>,
+    limits: StatementLimits,
+    deadline: QueryDeadline,
+) -> Result<Result<()>> {
+    let [named, other] = split_named_views(sql, temp_view_texts_sync(session)?);
+    let mut stubbed = view_shapes_sync(session, named)?;
+    let mut names_pass = try_names_pass_sync(
+        session,
+        policy.clone(),
+        sql,
+        last_denial,
+        limits,
+        deadline,
+        &stubbed,
+    )?;
+    if names_pass.as_ref().is_err_and(stubs_can_resolve) && !other.is_empty() {
+        stubbed.extend(view_shapes_sync(session, other)?);
+        names_pass = try_names_pass_sync(
+            session,
+            policy,
+            sql,
+            last_denial,
+            limits,
+            deadline,
+            &stubbed,
+        )?;
+    }
+    Ok(names_pass.map_err(|err| {
+        map_sandbox_error(err, last_denial, deadline, SandboxStage::Prepare, Some(sql))
+    }))
+}
+
+#[cfg(test)]
+async fn view_shapes(conn: &Connection, views: Vec<(String, String)>) -> Result<Vec<ViewShape>> {
+    conn.worker
+        .batch(move |session| view_shapes_sync(session, views))
+        .await
+}
+
+#[cfg(test)]
+async fn with_stubs<T>(
     conn: &mut Connection,
+    views: &[ViewShape],
+    probe: impl AsyncFnOnce(&Connection) -> Result<T>,
+) -> Result<T> {
+    let before = temp_view_texts(conn).await?;
+    let tx = conn.begin().await?;
+    let views_owned = views.to_vec();
+    let outcome = async {
+        tx.worker
+            .batch(move |session| replace_views_with_stubs_sync(session, &views_owned))
+            .await?;
+        probe(&tx).await
+    }
+    .await;
+    tx.clear_authorizer().await?;
+    tx.rollback().await?;
+    verify_snapshot(conn).await?;
+    check_views(conn, &before).await?;
+    outcome
+}
+
+#[cfg(test)]
+async fn try_names_pass(
+    conn: &Connection,
+    policy: AuthorizerPolicy,
+    sql: &str,
+    last_denial: &Arc<Mutex<Option<ActionCode>>>,
+    options: &SandboxQueryOptions,
+    deadline: QueryDeadline,
+    views: &[ViewShape],
+) -> Result<Result<()>> {
+    let sql = sql.to_owned();
+    let last_denial = Arc::clone(last_denial);
+    let limits = StatementLimits::of(options);
+    let views = views.to_vec();
+    conn.worker
+        .batch(move |session| {
+            try_names_pass_sync(
+                session,
+                policy,
+                &sql,
+                &last_denial,
+                limits,
+                deadline,
+                &views,
+            )
+        })
+        .await
+}
+
+#[cfg(test)]
+async fn check_names(
+    conn: &Connection,
     policy: &impl Fn(Pass) -> AuthorizerPolicy,
     sql: &str,
     last_denial: &Arc<Mutex<Option<ActionCode>>>,
@@ -2073,7 +2288,7 @@ impl Ready {
     /// refusals after successful cleanup, safe for another statement.
     async fn execute(
         &self,
-        conn: &mut Connection,
+        conn: &Connection,
         sql: &str,
         params: &SandboxBindings,
         options: &SandboxQueryOptions,
@@ -2106,32 +2321,62 @@ impl Ready {
             )
         };
         let deadline = self.deadline;
-        let checked = check_names(conn, &policy, sql, &last_denial, options, deadline).await;
-        restore_query_only(conn).await?;
-        verify_snapshot(conn).await?;
-        if let Err(refusal) = checked? {
-            return Ok(Err(refusal));
-        }
-        let setup = StatementLimits::of(options).tighten(conn).await?;
+        let limits = StatementLimits::of(options);
+        let names_policy = policy(Pass::Names);
         let run = policy(Pass::Run(Arc::clone(&self.schema.access)));
-        let result = match compile_one_statement(conn, run, sql, &last_denial, deadline).await? {
-            Ok(_) => {
-                clear_denial(&last_denial);
-                conn.bounded(sql, params, rows).await.map_err(|err| {
-                    map_sandbox_error(err, &last_denial, deadline, SandboxStage::Execute, None)
-                })
-            }
-            Err(err) => Err(map_sandbox_error(
-                err,
-                &last_denial,
-                deadline,
-                SandboxStage::Prepare,
-                None,
-            )),
-        };
-        conn.clear_authorizer().await?;
-        setup.set(conn).await?;
-        verify_snapshot(conn).await?;
+        let sql_owned = sql.to_owned();
+        let params_owned = params.clone();
+        let denial_clone = Arc::clone(&last_denial);
+
+        let result = conn
+            .worker
+            .batch(move |session| {
+                let checked = check_names_sync(
+                    session,
+                    names_policy,
+                    &sql_owned,
+                    &denial_clone,
+                    limits,
+                    deadline,
+                );
+                session.clear_authorizer_sync()?;
+                session.exec_sync("PRAGMA query_only = ON")?;
+                verify_snapshot_sync(session)?;
+                if let Err(refusal) = checked? {
+                    return Ok(Err(refusal));
+                }
+                let setup = limits.tighten_sync(session)?;
+                let compile =
+                    compile_one_statement_sync(session, run, &sql_owned, &denial_clone, deadline)?;
+                let mut rows = rows;
+                let outcome = match compile {
+                    Ok(_) => {
+                        clear_denial(&denial_clone);
+                        match session.bounded(&sql_owned, &params_owned, &mut rows) {
+                            Ok(()) => Ok(rows),
+                            Err(err) => Err(map_sandbox_error(
+                                err,
+                                &denial_clone,
+                                deadline,
+                                SandboxStage::Execute,
+                                None,
+                            )),
+                        }
+                    }
+                    Err(err) => Err(map_sandbox_error(
+                        err,
+                        &denial_clone,
+                        deadline,
+                        SandboxStage::Prepare,
+                        None,
+                    )),
+                };
+                session.clear_authorizer_sync()?;
+                setup.set_sync(session)?;
+                verify_snapshot_sync(session)?;
+                Ok(outcome)
+            })
+            .await?;
         deadline.check()?;
         Ok(result)
     }
@@ -2206,25 +2451,29 @@ fn reject_colliding_cte_names(
 /// table-valued function such as `json_each` or `json_tree`.
 ///
 /// Returns the names of persistent tables in `main.sqlite_schema`.
-async fn reject_colliding_main_objects(
-    conn: &Connection,
+fn reject_colliding_main_objects_sync(
+    session: &mut WorkerSession,
     allowed_views: &[String],
 ) -> Result<Vec<String>> {
-    let main_objects: Vec<(String, String)> =
-        query_as("SELECT type, name FROM main.sqlite_schema WHERE type IN ('table', 'view')")
-            .fetch_all(conn)
-            .await?;
     let mut main_tables = Vec::new();
-    for (obj_type, obj_name) in main_objects {
-        if (obj_type == "view" && contains_ascii_ci(allowed_views, &obj_name))
-            || is_builtin_table_function(&obj_name)
-        {
-            return Err(rejected(SandboxRejection::Surface));
-        }
-        if obj_type == "table" {
-            main_tables.push(obj_name);
-        }
-    }
+    session.query_oneshot_sync(
+        "SELECT type, name FROM main.sqlite_schema WHERE type IN ('table', 'view')",
+        |stmt| {
+            while stmt.step()? {
+                let obj_type = stmt.column_str(0)?;
+                let obj_name = stmt.column_str(1)?;
+                if (obj_type == "view" && contains_ascii_ci(allowed_views, obj_name))
+                    || is_builtin_table_function(obj_name)
+                {
+                    return Err(rejected(SandboxRejection::Surface));
+                }
+                if obj_type == "table" {
+                    main_tables.push(obj_name.to_owned());
+                }
+            }
+            Ok(())
+        },
+    )?;
     Ok(main_tables)
 }
 
@@ -2799,16 +3048,8 @@ mod tests {
         );
         let options = SandboxQueryOptions::new();
         let deadline = QueryDeadline::start(options.timeout);
-        let verdict = try_names_pass(
-            &mut conn,
-            policy,
-            sql,
-            &last_denial,
-            &options,
-            deadline,
-            &views,
-        )
-        .await?;
+        let verdict =
+            try_names_pass(&conn, policy, sql, &last_denial, &options, deadline, &views).await?;
         conn.close().await?;
         Ok(verdict.is_ok())
     }
@@ -2817,7 +3058,7 @@ mod tests {
     /// compile. A failure of a trusted step ends the query.
     #[tokio::test]
     async fn a_failed_trusted_step_is_not_a_verdict_of_the_names_pass() -> anyhow::Result<()> {
-        let mut conn = Connection::connect_with(&sandbox_musq()).await?;
+        let conn = Connection::connect_with(&sandbox_musq()).await?;
         query(VERDICT_SCHEMA).execute(&conn).await?;
         pin(&conn).await?;
         let surface = QuerySurface::new().with_allowed_view("v_items");
@@ -2840,7 +3081,7 @@ mod tests {
         // A refused statement is a verdict.
         let sql = "SELECT payload FROM secrets";
         let refused = try_names_pass(
-            &mut conn,
+            &conn,
             policy(),
             sql,
             &last_denial,
@@ -2855,7 +3096,7 @@ mod tests {
         let twice = [views[0].clone(), views[0].clone()];
         let sql = "SELECT id FROM v_items";
         let failed = try_names_pass(
-            &mut conn,
+            &conn,
             policy(),
             sql,
             &last_denial,
@@ -3015,7 +3256,7 @@ mod tests {
         options: &SandboxQueryOptions,
         deadline: QueryDeadline,
     ) -> anyhow::Result<(crate::Result<()>, bool)> {
-        let mut conn = Connection::connect_with(musq).await?;
+        let conn = Connection::connect_with(musq).await?;
         query(VERDICT_SCHEMA).execute(&conn).await?;
         pin(&conn).await?;
         let surface = QuerySurface::new().with_allowed_views(["v_items", "v_top"]);
@@ -3035,7 +3276,7 @@ mod tests {
                 pass,
             )
         };
-        let names_pass = check_names(&mut conn, &policy, sql, &last_denial, options, deadline)
+        let names_pass = check_names(&conn, &policy, sql, &last_denial, options, deadline)
             .await
             .flatten();
         check_views(&conn, &before).await?;

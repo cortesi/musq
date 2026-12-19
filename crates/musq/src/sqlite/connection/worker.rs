@@ -33,6 +33,7 @@ use crate::{
         ffi,
         function::{RegisteredFunction, register_function},
         hooks as sqlite_hooks,
+        statement::{StatementHandle, prepare_oneshot},
         table::{AuthorizedRead, Module as TableModule},
     },
     transaction::{TransactionBehavior, TxnState, begin_sql, commit_sql, rollback_sql},
@@ -460,6 +461,11 @@ enum Command {
         /// Response channel.
         tx: oneshot::Sender<Result<()>>,
     },
+    /// Run a synchronous trusted closure directly on the worker thread.
+    Batch {
+        /// Closure receiving `&mut WorkerSession` and sending its result back.
+        task: Box<dyn FnOnce(&mut WorkerSession) + Send>,
+    },
     /// Shut down the worker thread.
     Shutdown {
         /// Response channel.
@@ -471,7 +477,7 @@ enum Command {
 ///
 /// Fields drop in declaration order. `_clear_db` must come first so the
 /// published interrupt pointer is cleared before `conn` closes the handle.
-struct WorkerSession {
+pub struct WorkerSession {
     /// Clears the published handle on every worker exit path.
     _clear_db: ClearDbOnDrop,
     /// SQLite connection owned by this worker.
@@ -674,6 +680,7 @@ impl WorkerSession {
                 tx.send(()).ok();
             }
             Command::RestrictModules { modules, tx } => self.retain_modules(&modules, tx),
+            Command::Batch { task } => task(self),
             Command::Shutdown { tx } => {
                 self.shutdown(tx);
                 return true;
@@ -800,7 +807,7 @@ impl WorkerSession {
     }
 
     /// Step the authorized statement and reset all bindings before replying.
-    fn bounded(
+    pub(crate) fn bounded(
         &mut self,
         query: &str,
         inputs: &SandboxBindings,
@@ -1112,6 +1119,230 @@ impl WorkerSession {
         let res = self.conn.handle.close();
         tx.send(res).ok();
     }
+
+    /// Execute one or more SQL statements synchronously without touching the
+    /// statement cache or constructing `Row` values.
+    pub(crate) fn exec_sync(&mut self, sql: &str) -> Result<()> {
+        let _timeout = arm_timeout(self.timeout.as_deref());
+        let quiet = self.conn.log_settings.is_none();
+        let res = (|| {
+            let mut tail = sql.as_bytes();
+            while let Some(mut handle) = prepare_oneshot(&self.conn.handle, &mut tail, quiet)? {
+                let step_res: Result<()> = (|| {
+                    while handle.step()? {}
+                    Ok(())
+                })();
+                self.conn.stats += handle.take_stats();
+                step_res?;
+            }
+            Ok(())
+        })();
+        reconcile_transaction_depth(&mut self.conn, &self.shared, &mut self.transaction_aborted);
+        res
+    }
+
+    /// Prepare and drive a single uncached statement synchronously on this
+    /// worker thread, passing the live [`StatementHandle`] to `drive`.
+    pub(crate) fn query_oneshot_sync<T>(
+        &mut self,
+        sql: &str,
+        drive: impl FnOnce(&mut StatementHandle) -> Result<T>,
+    ) -> Result<T> {
+        let _timeout = arm_timeout(self.timeout.as_deref());
+        let quiet = self.conn.log_settings.is_none();
+        let res = (|| {
+            let mut tail = sql.as_bytes();
+            let mut handle = prepare_oneshot(&self.conn.handle, &mut tail, quiet)?
+                .ok_or_else(|| Error::Protocol("empty internal statement".into()))?;
+            let out = drive(&mut handle);
+            self.conn.stats += handle.take_stats();
+            out
+        })();
+        reconcile_transaction_depth(&mut self.conn, &self.shared, &mut self.transaction_aborted);
+        res
+    }
+
+    /// Prepare each statement of `sql` synchronously on this worker thread and
+    /// describe the first statement.
+    pub(crate) fn prepare_sync(&mut self, sql: &str) -> Result<Prepared> {
+        let _timeout = arm_timeout(self.timeout.as_deref());
+        let res = prepare(&mut self.conn, sql);
+        reconcile_transaction_depth(&mut self.conn, &self.shared, &mut self.transaction_aborted);
+        res
+    }
+
+    /// Prepare each statement of `sql` without caching it or reading column
+    /// metadata, returning the number of compiled statements.
+    pub(crate) fn prepare_count_sync(&mut self, sql: &str) -> Result<usize> {
+        let _timeout = arm_timeout(self.timeout.as_deref());
+        let res = (|| {
+            let mut tail = sql.as_bytes();
+            let mut statements = 0usize;
+            while let Some(_handle) = prepare_oneshot(&self.conn.handle, &mut tail, true)? {
+                statements += 1;
+            }
+            Ok(statements)
+        })();
+        reconcile_transaction_depth(&mut self.conn, &self.shared, &mut self.transaction_aborted);
+        res
+    }
+
+    /// Install an authorizer callback synchronously and clear cached statements.
+    pub(crate) fn set_authorizer_sync(
+        &mut self,
+        callback: sqlite_hooks::AuthorizerFn,
+    ) -> Result<()> {
+        let db = self.conn.handle.as_ptr();
+        let state = sqlite_hooks::AuthorizerState::new(callback);
+        // SAFETY: the worker owns a live SQLite connection handle.
+        unsafe { sqlite_hooks::set_authorizer(db, state) }
+            .map(|ptr| {
+                if let Some(prev) = self.authorizer.replace(ptr) {
+                    // SAFETY: `prev` was replaced in SQLite and is no longer
+                    // referenced.
+                    unsafe { sqlite_hooks::drop_authorizer(prev) };
+                }
+                self.clear_statements();
+            })
+            .map_err(Error::from)
+    }
+
+    /// Clear the active authorizer callback synchronously and clear cached
+    /// statements.
+    pub(crate) fn clear_authorizer_sync(&mut self) -> Result<()> {
+        let db = self.conn.handle.as_ptr();
+        // SAFETY: the worker owns a live SQLite connection handle.
+        unsafe { sqlite_hooks::clear_authorizer(db) }
+            .map(|()| {
+                if let Some(prev) = self.authorizer.take() {
+                    // SAFETY: SQLite authorizer has been cleared so `prev` is
+                    // no longer referenced.
+                    unsafe { sqlite_hooks::drop_authorizer(prev) };
+                }
+                self.clear_statements();
+            })
+            .map_err(Error::from)
+    }
+
+    /// Begin a transaction or nested savepoint synchronously on this worker.
+    pub(crate) fn begin_sync(&mut self, behavior: TransactionBehavior) -> Result<()> {
+        self.transaction_aborted = false;
+        let _timeout = arm_timeout(self.timeout.as_deref());
+        let depth = self.conn.transaction_depth;
+        let sql = begin_sql(depth, behavior);
+        let res = {
+            let _logger = self
+                .conn
+                .log_settings
+                .filter(LogSettings::is_enabled)
+                .map(|settings| QueryLogger::new(&sql, settings));
+            self.conn.handle.exec(&sql)
+        }
+        .map(|_| {
+            set_transaction_depth(&mut self.conn, &self.shared, depth + 1);
+        });
+        reconcile_transaction_depth(&mut self.conn, &self.shared, &mut self.transaction_aborted);
+        res
+    }
+
+    /// Commit the current transaction or release the nested savepoint
+    /// synchronously on this worker.
+    pub(crate) fn commit_sync(&mut self) -> Result<()> {
+        if self.transaction_aborted {
+            return Err(Error::TransactionAborted);
+        }
+        debug_assert_depth_matches_autocommit(&self.conn);
+        let _timeout = arm_timeout(self.timeout.as_deref());
+        let depth = self.conn.transaction_depth;
+        let res = if depth > 0 {
+            let sql = commit_sql(depth);
+            let exec_res = {
+                let _logger = self
+                    .conn
+                    .log_settings
+                    .filter(LogSettings::is_enabled)
+                    .map(|settings| QueryLogger::new(&sql, settings));
+                self.conn.handle.exec(&sql)
+            };
+            exec_res.map(|_| {
+                set_transaction_depth(&mut self.conn, &self.shared, depth - 1);
+            })
+        } else {
+            Ok(())
+        };
+        if res.is_err() {
+            reconcile_transaction_depth(
+                &mut self.conn,
+                &self.shared,
+                &mut self.transaction_aborted,
+            );
+        } else {
+            debug_assert_depth_matches_autocommit(&self.conn);
+            if depth == 1 {
+                self.maybe_delta_wal_checkpoint();
+            }
+        }
+        res
+    }
+
+    /// Roll back the current transaction or nested savepoint synchronously.
+    pub(crate) fn rollback_sync(&mut self) -> Result<()> {
+        if self.transaction_aborted {
+            return Err(Error::TransactionAborted);
+        }
+        debug_assert_depth_matches_autocommit(&self.conn);
+        let _timeout = arm_timeout(self.timeout.as_deref());
+        let depth = self.conn.transaction_depth;
+        let res = if depth > 0 {
+            let sql = rollback_sql(depth);
+            let exec_res = {
+                let _logger = self
+                    .conn
+                    .log_settings
+                    .filter(LogSettings::is_enabled)
+                    .map(|settings| QueryLogger::new(&sql, settings));
+                self.conn.handle.exec(&sql)
+            };
+            exec_res.map(|_| {
+                set_transaction_depth(&mut self.conn, &self.shared, depth - 1);
+            })
+        } else {
+            Ok(())
+        };
+        if res.is_err() {
+            reconcile_transaction_depth(
+                &mut self.conn,
+                &self.shared,
+                &mut self.transaction_aborted,
+            );
+        } else {
+            debug_assert_depth_matches_autocommit(&self.conn);
+        }
+        res
+    }
+
+    /// Report whether SQLite is in autocommit mode.
+    pub(crate) fn is_autocommit_sync(&self) -> bool {
+        // SAFETY: the worker owns a live SQLite connection handle.
+        unsafe { ffi::get_autocommit(self.conn.handle.as_ptr()) }
+    }
+
+    /// Report the SQLite transaction lock state.
+    pub(crate) fn transaction_state_sync(&self, main: bool) -> Result<TxnState> {
+        txn_state(&self.conn, main)
+    }
+
+    /// Read one SQLite connection limit.
+    pub(crate) fn get_limit_sync(&self, kind: SqliteLimit) -> Result<u32> {
+        get_limit(&self.conn, kind)
+    }
+
+    /// Set one SQLite connection limit and return the previous value.
+    pub(crate) fn set_limit_sync(&self, kind: SqliteLimit, value: u32) -> Result<u32> {
+        let value = i32::try_from(value)
+            .map_err(|_| Error::Configuration(format!("limit must fit into i32, got {value}")))?;
+        set_limit(&self.conn, kind, value)
+    }
 }
 
 impl Drop for WorkerSession {
@@ -1173,6 +1404,23 @@ impl ConnectionWorker {
             shared,
             join_handle: Arc::new(TokioMutex::new(Some(join_handle))),
         })
+    }
+
+    /// Run a synchronous trusted closure directly on the SQLite worker thread.
+    pub(crate) async fn batch<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut WorkerSession) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let (tx, rx) = oneshot::channel();
+        self.command_tx
+            .send_async(Command::Batch {
+                task: Box::new(move |session| {
+                    tx.send(f(session)).ok();
+                }),
+            })
+            .await
+            .map_err(|_| Error::WorkerCrashed)?;
+        rx.await.map_err(|_| Error::WorkerCrashed)?
     }
 
     /// Prepare a SQL statement on the worker thread.

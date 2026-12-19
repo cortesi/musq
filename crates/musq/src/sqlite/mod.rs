@@ -18,7 +18,7 @@ pub type ColumnDecl = (Arc<str>, SqliteDataType);
 /// Argument parsing and binding.
 mod arguments;
 /// SQLite connection handling.
-mod connection;
+pub mod connection;
 /// SQLite error types and helpers.
 pub mod error;
 /// Raw FFI bindings.

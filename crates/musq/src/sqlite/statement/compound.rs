@@ -256,3 +256,51 @@ fn prepare_next_statement(
 
     Ok(None)
 }
+
+/// Prepare the next non-empty statement from `tail` without caching it or
+/// reading column metadata.
+pub fn prepare_oneshot(
+    conn: &ConnectionHandle,
+    tail: &mut &[u8],
+    quiet: bool,
+) -> Result<Option<StatementHandle>> {
+    if tail.len() > i32::MAX as usize {
+        return Err(Error::Query(format!(
+            "query string must be smaller than {} bytes",
+            i32::MAX
+        )));
+    }
+    let flags = if quiet { SQLITE_PREPARE_DONT_LOG } else { 0 };
+
+    while !tail.is_empty() {
+        let mut statement_handle: *mut sqlite3_stmt = null_mut();
+        let mut next_tail: *const c_char = null();
+        let query_ptr = tail.as_ptr() as *const c_char;
+        let query_len = tail.len() as i32;
+
+        // SAFETY: `conn` owns a live connection; `query_ptr` points to `query_len` valid bytes.
+        unsafe {
+            ffi::prepare_v3(
+                conn.as_ptr(),
+                query_ptr,
+                query_len,
+                flags,
+                &mut statement_handle,
+                &mut next_tail,
+            )
+        }
+        .map_err(Error::from)?;
+
+        let consumed = (next_tail as usize).saturating_sub(query_ptr as usize);
+        if consumed == 0 {
+            return Ok(None);
+        }
+        *tail = &tail[consumed..];
+
+        if let Some(handle) = NonNull::new(statement_handle) {
+            return Ok(Some(StatementHandle::new(handle)));
+        }
+    }
+
+    Ok(None)
+}

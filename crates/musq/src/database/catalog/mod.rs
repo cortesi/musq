@@ -10,7 +10,7 @@ use super::{
 };
 use crate::{
     Connection, Error, Musq, Result, SandboxError, SandboxLimits, SandboxRejection, Transaction,
-    TransactionBehavior, TxnState, query, query_as, query_scalar, sql_tokens,
+    TransactionBehavior, TxnState, query, sql_tokens, sqlite::connection::worker::WorkerSession,
 };
 
 /// SQLite metadata for tables, keys and indexes.
@@ -129,53 +129,10 @@ impl SchemaCatalog {
 
     /// Also support hosts which own the transaction on a dedicated connection.
     pub(super) async fn read_pinned(conn: &Connection, source: CatalogSource) -> Result<Self> {
-        // SQLite skips persistent triggers on a read-only open. Count their
-        // stored declarations against the same limit as loaded objects.
-        let limits = checked_limits(conn).await?;
-        let max_objects = usize::try_from(limits.schema_objects).map_err(|_| too_large())?;
-        let (count, total, largest): (usize, usize, usize) = query_as(
-            "SELECT count(*), coalesce(sum(bytes), 0), coalesce(max(bytes), 0)
-             FROM (SELECT coalesce(octet_length(type), 0) + coalesce(octet_length(name), 0)
-                        + coalesce(octet_length(tbl_name), 0) + coalesce(octet_length(sql), 0) AS bytes
-                   FROM main.sqlite_schema LIMIT ?)",
-        )
-        .bind(max_objects)
-        .fetch_one(conn)
-        .await?;
-        if conn.is_autocommit().await? || conn.transaction_state().await? != TxnState::Read {
-            return Err(reject());
-        }
-        if count >= max_objects || total > SCHEMA_BYTES || largest > DECLARATION_BYTES {
-            return Err(too_large());
-        }
-        let objects = declarations(conn).await?;
-        let tables = table::inventory(conn, &objects).await?;
-        // sqlite_schema and the primary key index of each WITHOUT ROWID
-        // table occupy schema slots without a separate stored declaration.
-        let implicit = tables.values().filter(|table| table.without_rowid).count();
-        if count + implicit + 1 > max_objects {
-            return Err(too_large());
-        }
-        let modules = match source {
-            CatalogSource::File => BTreeMap::new(),
-            CatalogSource::Modules => registry(conn, &objects).await?,
-        };
-        let catalog = Self {
-            limits,
-            tables,
-            objects,
-            modules,
-        };
-        for (name, table) in &catalog.tables {
-            if table.kind == table::Kind::View
-                && module::starts_with_ascii_ci(name, "v_")
-                && catalog.owner(name).is_some()
-                && catalog.owner(&name[2..]).is_some()
-            {
-                return Err(reject());
-            }
-        }
-        Ok(catalog)
+        let limits = conn.sandbox_limits.ok_or_else(reject)?;
+        conn.worker
+            .batch(move |session| read_pinned_sync(session, limits, source))
+            .await
     }
 
     /// Project the ordinary user tables in this snapshot. Include generated
@@ -319,60 +276,131 @@ impl DdlScope<'_> {
     }
 }
 
-/// An ordinary connection can have loaded the schema before the host set
-/// limits. Require the profile from establishment and verify mutable settings.
-async fn checked_limits(conn: &Connection) -> Result<SandboxLimits> {
-    let limits = conn.sandbox_limits.ok_or_else(reject)?;
-    for (kind, expected) in limits.settings()? {
-        if i64::from(conn.limit(kind).await?) != i64::from(expected) {
+/// Read the full pinned catalog synchronously on the worker thread.
+fn read_pinned_sync(
+    session: &mut WorkerSession,
+    limits: SandboxLimits,
+    source: CatalogSource,
+) -> Result<SchemaCatalog> {
+    // SQLite skips persistent triggers on a read-only open. Count their
+    // stored declarations against the same limit as loaded objects.
+    checked_limits_sync(session, limits)?;
+    let max_objects = usize::try_from(limits.schema_objects).map_err(|_| too_large())?;
+    let max_objects_i64 = i64::try_from(max_objects).map_err(|_| too_large())?;
+    let (count, total, largest) = session.query_oneshot_sync(
+        "SELECT count(*), coalesce(sum(bytes), 0), coalesce(max(bytes), 0)
+         FROM (SELECT coalesce(octet_length(type), 0) + coalesce(octet_length(name), 0)
+                    + coalesce(octet_length(tbl_name), 0) + coalesce(octet_length(sql), 0) AS bytes
+               FROM main.sqlite_schema LIMIT ?)",
+        |stmt| {
+            stmt.bind_int64(1, max_objects_i64)?;
+            if !stmt.step()? {
+                return Err(Error::RowNotFound);
+            }
+            Ok((
+                stmt.column_usize(0)?,
+                stmt.column_usize(1)?,
+                stmt.column_usize(2)?,
+            ))
+        },
+    )?;
+    if session.is_autocommit_sync() || session.transaction_state_sync(false)? != TxnState::Read {
+        return Err(reject());
+    }
+    if count >= max_objects || total > SCHEMA_BYTES || largest > DECLARATION_BYTES {
+        return Err(too_large());
+    }
+    let objects = declarations_sync(session)?;
+    let tables = table::inventory_sync(session, &objects)?;
+    // sqlite_schema and the primary key index of each WITHOUT ROWID
+    // table occupy schema slots without a separate stored declaration.
+    let implicit = tables.values().filter(|table| table.without_rowid).count();
+    if count + implicit + 1 > max_objects {
+        return Err(too_large());
+    }
+    let modules = match source {
+        CatalogSource::File => BTreeMap::new(),
+        CatalogSource::Modules => registry_sync(session, &objects)?,
+    };
+    let catalog = SchemaCatalog {
+        limits,
+        tables,
+        objects,
+        modules,
+    };
+    for (name, table) in &catalog.tables {
+        if table.kind == table::Kind::View
+            && module::starts_with_ascii_ci(name, "v_")
+            && catalog.owner(name).is_some()
+            && catalog.owner(&name[2..]).is_some()
+        {
             return Err(reject());
         }
     }
-    let trusted: bool = query_scalar("PRAGMA trusted_schema")
-        .fetch_one(conn)
-        .await?;
-    let writable: bool = query_scalar("PRAGMA writable_schema")
-        .fetch_one(conn)
-        .await?;
+    Ok(catalog)
+}
+
+/// An ordinary connection can have loaded the schema before the host set
+/// limits. Require the profile from establishment and verify mutable settings.
+fn checked_limits_sync(session: &mut WorkerSession, limits: SandboxLimits) -> Result<()> {
+    for (kind, expected) in limits.settings()? {
+        if i64::from(session.get_limit_sync(kind)?) != i64::from(expected) {
+            return Err(reject());
+        }
+    }
+    let trusted = session.query_oneshot_sync("PRAGMA trusted_schema", |stmt| {
+        if !stmt.step()? {
+            return Err(Error::RowNotFound);
+        }
+        stmt.column_bool(0)
+    })?;
+    let writable = session.query_oneshot_sync("PRAGMA writable_schema", |stmt| {
+        if !stmt.step()? {
+            return Err(Error::RowNotFound);
+        }
+        stmt.column_bool(0)
+    })?;
     if trusted || writable {
         return Err(reject());
     }
-    Ok(limits)
+    Ok(())
 }
 
 /// Read the declared objects in deterministic order before any pragma can
 /// connect a virtual table.
-async fn declarations(conn: &Connection) -> Result<Vec<SchemaObject>> {
-    let rows =
-        query("SELECT type, name, tbl_name, sql FROM main.sqlite_schema ORDER BY type, name")
-            .fetch_all(conn)
-            .await?;
-    let mut objects = Vec::with_capacity(rows.len());
-    for row in rows {
-        let obj = SchemaObject {
-            obj_type: row.get_value("type")?,
-            name: row.get_value("name")?,
-            tbl_name: row.get_value("tbl_name")?,
-            sql: row.get_value("sql")?,
-        };
-        if !matches!(
-            obj.obj_type.as_str(),
-            "table" | "view" | "index" | "trigger"
-        ) || obj.name.contains('\0')
-            || obj.tbl_name.contains('\0')
-            || obj.sql.as_deref().is_some_and(|sql| sql.contains('\0'))
-        {
-            return Err(reject());
-        }
-        objects.push(obj);
-    }
+fn declarations_sync(session: &mut WorkerSession) -> Result<Vec<SchemaObject>> {
+    let mut objects = Vec::new();
+    session.query_oneshot_sync(
+        "SELECT type, name, tbl_name, sql FROM main.sqlite_schema ORDER BY type, name",
+        |stmt| {
+            while stmt.step()? {
+                let obj = SchemaObject {
+                    obj_type: stmt.column_str(0)?.to_owned(),
+                    name: stmt.column_str(1)?.to_owned(),
+                    tbl_name: stmt.column_str(2)?.to_owned(),
+                    sql: stmt.column_opt_str(3)?.map(str::to_owned),
+                };
+                if !matches!(
+                    obj.obj_type.as_str(),
+                    "table" | "view" | "index" | "trigger"
+                ) || obj.name.contains('\0')
+                    || obj.tbl_name.contains('\0')
+                    || obj.sql.as_deref().is_some_and(|sql| sql.contains('\0'))
+                {
+                    return Err(reject());
+                }
+                objects.push(obj);
+            }
+            Ok(())
+        },
+    )?;
     Ok(objects)
 }
 
 /// Verify the registry declaration before reading its data. Never use the
 /// file's choice of a prefix in place of the host's namespace.
-async fn registry(
-    conn: &Connection,
+fn registry_sync(
+    session: &mut WorkerSession,
     objects: &[SchemaObject],
 ) -> Result<BTreeMap<String, RegisteredModule>> {
     let mut owners = BTreeMap::new();
@@ -387,38 +415,51 @@ async fn registry(
     if registry.obj_type != "table" || !equal_sql(registry.sql.as_deref(), Some(&ddl))? {
         return Err(reject());
     }
-    let (bytes, count, invalid): (usize, usize, usize) = query_as(
+    let max_owners_plus_one = i64::try_from(MAX_OWNERS + 1).map_err(|_| too_large())?;
+    let (bytes, count, invalid) = session.query_oneshot_sync(
         "SELECT coalesce(sum(octet_length(module_id) + octet_length(table_prefix)), 0), count(*),
              count(*) FILTER (WHERE typeof(module_id) != 'text' OR typeof(table_prefix) != 'text'
                 OR typeof(schema_version) != 'integer')
          FROM (SELECT module_id, table_prefix, schema_version FROM main._musq_modules NOT INDEXED LIMIT ?)",
-    )
-    .bind(MAX_OWNERS + 1)
-    .fetch_one(conn)
-    .await?;
+        |stmt| {
+            stmt.bind_int64(1, max_owners_plus_one)?;
+            if !stmt.step()? {
+                return Err(Error::RowNotFound);
+            }
+            Ok((
+                stmt.column_usize(0)?,
+                stmt.column_usize(1)?,
+                stmt.column_usize(2)?,
+            ))
+        },
+    )?;
     if invalid != 0 {
         return Err(reject());
     }
     if bytes > SCHEMA_BYTES || count > MAX_OWNERS {
         return Err(too_large());
     }
-    let rows: Vec<(String, String, u32)> = query_as(
-        "SELECT module_id, table_prefix, schema_version FROM main._musq_modules NOT INDEXED",
-    )
-    .fetch_all(conn)
-    .await?;
     let mut prefixes = Vec::new();
-    for (id, prefix, schema_version) in rows {
-        module::validate_module_identity(&id, &prefix).map_err(|_| reject())?;
-        prefixes.push(prefix.to_ascii_lowercase());
-        let record = RegisteredModule {
-            table_prefix: prefix,
-            schema_version,
-        };
-        if id.contains('\0') || owners.insert(id, record).is_some() {
-            return Err(reject());
-        }
-    }
+    session.query_oneshot_sync(
+        "SELECT module_id, table_prefix, schema_version FROM main._musq_modules NOT INDEXED",
+        |stmt| {
+            while stmt.step()? {
+                let id = stmt.column_str(0)?.to_owned();
+                let prefix = stmt.column_str(1)?.to_owned();
+                let schema_version = stmt.column_u32(2)?;
+                module::validate_module_identity(&id, &prefix).map_err(|_| reject())?;
+                prefixes.push(prefix.to_ascii_lowercase());
+                let record = RegisteredModule {
+                    table_prefix: prefix,
+                    schema_version,
+                };
+                if id.contains('\0') || owners.insert(id, record).is_some() {
+                    return Err(reject());
+                }
+            }
+            Ok(())
+        },
+    )?;
     prefixes.sort_unstable();
     if prefixes
         .windows(2)
