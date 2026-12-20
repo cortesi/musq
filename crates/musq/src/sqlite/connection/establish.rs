@@ -177,8 +177,11 @@ impl EstablishParams {
     pub(crate) fn establish(&self) -> Result<ConnectionState> {
         let mut handle = null_mut();
 
+        let writer = self.pinned_file.as_ref().filter(|_| {
+            self.sandbox_work.is_some() && self.open_flags & SQLITE_OPEN_READWRITE != 0
+        });
         let vfs = if let Some(work) = &self.sandbox_work {
-            quota::install(work.clone())
+            quota::install(work.clone(), writer.cloned())
                 .ok_or_else(|| {
                     Error::Configuration("private SQLite temporary storage is unavailable".into())
                 })?
@@ -282,7 +285,7 @@ impl EstablishParams {
         }
 
         if let Some(limits) = self.sandbox_limits {
-            configure_sandbox(&handle, limits)?;
+            configure_sandbox(&handle, limits, writer.is_some())?;
         } else {
             #[cfg(feature = "vec")]
             // SAFETY: this new connection belongs to the driver.
@@ -304,12 +307,14 @@ impl EstablishParams {
 
 /// SQLite can read the schema as early as the first connection pragma.
 /// A limit above the compiled maximum is silently clamped, so check each one.
-fn configure_sandbox(handle: &ConnectionHandle, limits: SandboxLimits) -> Result<()> {
+fn configure_sandbox(handle: &ConnectionHandle, limits: SandboxLimits, writer: bool) -> Result<()> {
     // SAFETY: the worker exclusively owns this open handle.
     unsafe { ffi::disable_extension_loading(handle.as_ptr()) }.map_err(Error::from)?;
     set_db_config_flag(handle, ffi::DbConfigIntOp::EnableLoadExtension, false)?;
-    set_db_config_flag(handle, ffi::DbConfigIntOp::EnableView, false)?;
-    set_db_config_flag(handle, ffi::DbConfigIntOp::EnableTrigger, false)?;
+    // Writers must preserve application constraints. Their authorizer
+    // checks actions in stored views and triggers as well as caller SQL.
+    set_db_config_flag(handle, ffi::DbConfigIntOp::EnableView, writer)?;
+    set_db_config_flag(handle, ffi::DbConfigIntOp::EnableTrigger, writer)?;
     for (kind, requested) in limits.settings()? {
         let code = kind.as_sqlite_code();
         // SAFETY: the worker owns the handle and code is a SQLite limit id.

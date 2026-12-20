@@ -32,7 +32,7 @@ pub use self::{
     sandbox::{
         ReadOnlySandbox, ReadSession, SandboxColumnInfo, SandboxQueryOptions, SandboxQueryResult,
         SandboxTableInfo, SandboxTableSchema, SearchCorpus, SearchFragments, SearchPage,
-        SearchSource, SearchTokenizer, Selection, fleet_query, fleet_query_pinned,
+        SearchSource, SearchTokenizer, Selection, WritableSandbox, fleet_query, fleet_query_pinned,
         validate_single_statement,
     },
     storage::{StorageReport, TreeKind, TreeStorage},

@@ -1,4 +1,4 @@
-//! Composable read-only SQL sandbox and multi-file `fleet_query`.
+//! Bounded SQL sandboxes and multi-file `fleet_query`.
 
 use std::{
     path::{Path, PathBuf},
@@ -32,9 +32,11 @@ mod declarations;
 mod facts;
 mod search;
 mod session;
+mod writable;
 pub use declarations::Selection;
 pub use search::{SearchCorpus, SearchFragments, SearchPage, SearchSource, SearchTokenizer};
 pub use session::ReadSession;
+pub use writable::WritableSandbox;
 
 /// Start a tracked read transaction and force SQLite to acquire its snapshot.
 async fn pin(conn: &Connection) -> Result<()> {
@@ -213,6 +215,25 @@ impl Default for SandboxQueryOptions {
 }
 
 impl SandboxQueryOptions {
+    /// A statement can tighten the limits chosen for its session.
+    fn capped_by(&self, cap: &Self) -> Self {
+        Self {
+            max_rows: self.max_rows.min(cap.max_rows),
+            max_bytes: self.max_bytes.min(cap.max_bytes),
+            timeout: self.timeout.min(cap.timeout),
+            limit_length: self.limit_length.min(cap.limit_length),
+            limit_sql_length: self.limit_sql_length.min(cap.limit_sql_length),
+            limit_expr_depth: self.limit_expr_depth.min(cap.limit_expr_depth),
+            limit_compound_select: self.limit_compound_select.min(cap.limit_compound_select),
+            limit_vdbe_ops: self
+                .limit_vdbe_ops
+                .into_iter()
+                .chain(cap.limit_vdbe_ops)
+                .min(),
+            ..self.clone()
+        }
+    }
+
     /// Construct default [`SandboxQueryOptions`].
     #[must_use]
     pub const fn new() -> Self {
@@ -1606,12 +1627,7 @@ async fn introspect_view_schema(
         let raw_type: Option<String> = row.get_value("type")?;
         // Keep ordinary type names. Stored comments and expressions are
         // private implementation text, even inside a declared type.
-        let data_type = raw_type.filter(|ty| {
-            !ty.trim().is_empty()
-                && ty.bytes().all(|c| {
-                    c.is_ascii_alphanumeric() || matches!(c, b' ' | b'_' | b'(' | b')' | b',')
-                })
-        });
+        let data_type = public_type(raw_type);
         let description = surface
             .column_description(&actual_name, &col_name)
             .map(ToOwned::to_owned);
@@ -1622,6 +1638,25 @@ async fn introspect_view_schema(
         });
     }
 
+    Ok(Some(public_schema(surface, actual_name, columns)))
+}
+
+/// Do not expose comments and expressions embedded in declared types.
+fn public_type(raw_type: Option<String>) -> Option<String> {
+    raw_type.filter(|ty| {
+        !ty.trim().is_empty()
+            && ty
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b' ' | b'_' | b'(' | b')' | b','))
+    })
+}
+
+/// Describe either a selected projection or an ordinary table.
+fn public_schema(
+    surface: &QuerySurface,
+    actual_name: String,
+    columns: Vec<SandboxColumnInfo>,
+) -> SandboxTableSchema {
     let definitions: Vec<_> = columns
         .iter()
         .map(|column| {
@@ -1651,7 +1686,7 @@ async fn introspect_view_schema(
         joins: Vec::new(),
     };
     facts::describe(surface, &mut schema);
-    Ok(Some(schema))
+    schema
 }
 
 /// One `TEMP` view of a sandbox connection.
@@ -1857,6 +1892,18 @@ struct StatementLimits {
 }
 
 impl StatementLimits {
+    /// Snapshot the whole policy before a reusable writer starts a partial
+    /// update. A failure halfway through the swap still has to restore it.
+    fn current(session: &WorkerSession) -> Result<Self> {
+        Ok(Self {
+            length: session.get_limit_sync(SqliteLimit::Length)?,
+            sql_length: session.get_limit_sync(SqliteLimit::SqlLength)?,
+            expr_depth: session.get_limit_sync(SqliteLimit::ExprDepth)?,
+            compound_select: session.get_limit_sync(SqliteLimit::CompoundSelect)?,
+            vdbe_ops: Some(session.get_limit_sync(SqliteLimit::VdbeOp)?),
+        })
+    }
+
     /// The caller can only reduce the sandbox ceilings.
     fn of(options: &SandboxQueryOptions) -> Self {
         Self {
@@ -2401,7 +2448,6 @@ struct QueryDeadline {
 
 impl QueryDeadline {
     /// Return the deadline of a query of `timeout` that starts now.
-    #[cfg(test)]
     fn start(timeout: Duration) -> Self {
         Self {
             at: Instant::now().checked_add(timeout),

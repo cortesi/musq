@@ -69,6 +69,27 @@ impl Bound {
 }
 
 impl Selection {
+    /// Discover ordinary tables and only the built-ins available to a writer.
+    pub(super) fn writer(session: &mut WorkerSession, surface: &QuerySurface) -> Result<Self> {
+        let mut registered = registry_sync(session)?;
+        let mut public = allowed_function_names(surface);
+        public.retain(|name| registered.counts.contains_key(name));
+        registered
+            .kinds
+            .retain(|name, _| public.binary_search(name).is_ok());
+        for &name in super::BUILTIN_ALLOWED_TABLE_FUNCTIONS {
+            registered.kinds.insert(name.to_owned(), "table_function");
+        }
+        Ok(Self {
+            tables: surface.allowed_views.clone(),
+            names: surface.allowed_views.clone(),
+            functions: public.iter().cloned().collect(),
+            public,
+            kinds: registered.kinds,
+            ..Self::default()
+        })
+    }
+
     /// Keep only the modules registered for this selection.
     pub(super) fn table_modules(&self) -> Result<Vec<CString>> {
         self.signatures

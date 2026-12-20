@@ -305,6 +305,22 @@ impl SandboxWork {
         self.0.stop.get_or_init(|| Stop::Exhausted(resource));
     }
 
+    /// An abandoned writer call must stop even when no caller remains to
+    /// poll the operation future.
+    pub(crate) fn interrupt(&self) {
+        self.0.stop.get_or_init(|| Stop::Cancelled);
+        if let Some(handle) = self
+            .0
+            .interrupt
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            handle.interrupt();
+        }
+        self.clear_cache();
+    }
+
     /// Charge backing storage before an xWrite or xTruncate. The VFS
     /// cannot construct an error or wake user code in the SQLite callback.
     pub(crate) fn acquire_temp(&self, bytes: u64) -> bool {
@@ -532,17 +548,7 @@ struct Waiter<'a>(Option<&'a SandboxWork>);
 impl Drop for Waiter<'_> {
     fn drop(&mut self) {
         if let Some(work) = self.0 {
-            work.0.stop.get_or_init(|| Stop::Cancelled);
-            if let Some(handle) = work
-                .0
-                .interrupt
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .as_ref()
-            {
-                handle.interrupt();
-            }
-            work.clear_cache();
+            work.interrupt();
         }
     }
 }

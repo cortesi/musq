@@ -275,23 +275,7 @@ impl ReadSession {
         requested: &SandboxQueryOptions,
     ) -> Result<SandboxQueryResult> {
         let cap = &self.options;
-        let options = &SandboxQueryOptions {
-            max_rows: requested.max_rows.min(cap.max_rows),
-            max_bytes: requested.max_bytes.min(cap.max_bytes),
-            timeout: requested.timeout.min(cap.timeout),
-            limit_length: requested.limit_length.min(cap.limit_length),
-            limit_sql_length: requested.limit_sql_length.min(cap.limit_sql_length),
-            limit_expr_depth: requested.limit_expr_depth.min(cap.limit_expr_depth),
-            limit_compound_select: requested
-                .limit_compound_select
-                .min(cap.limit_compound_select),
-            limit_vdbe_ops: requested
-                .limit_vdbe_ops
-                .into_iter()
-                .chain(cap.limit_vdbe_ops)
-                .min(),
-            ..requested.clone()
-        };
+        let options = &requested.capped_by(cap);
         let operation = self.run(async |reader| {
             if let Err(err) = validate_input(sql, options) {
                 return Ok(Err(err));

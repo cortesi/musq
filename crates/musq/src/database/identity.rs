@@ -79,7 +79,7 @@ impl FileIdentity {
     }
 }
 
-/// Canonical path and on-disk identity pinned for a read-only sandbox target.
+/// Canonical path and on-disk identity pinned for a sandbox target.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PinnedFile {
     /// Canonical filesystem path with no symbolic links in any component.
@@ -146,6 +146,23 @@ impl PinnedFile {
         self.identity
     }
 
+    /// Require a stable identity and refuse aliases of the database or its
+    /// SQLite sidecars. Never open another descriptor to check these files:
+    /// closing it could release this process's POSIX locks.
+    pub(crate) fn verify_writer(&self) -> Result<()> {
+        self.verify()?;
+        for suffix in ["", "-journal", "-wal", "-shm"] {
+            let mut path = self.canonical_path.as_os_str().to_owned();
+            path.push(suffix);
+            match fs::symlink_metadata(path) {
+                Ok(metadata) if single_file(&metadata) => {}
+                Err(err) if !suffix.is_empty() && err.kind() == io::ErrorKind::NotFound => {}
+                _ => return Err(SandboxError::TargetChanged.into()),
+            }
+        }
+        Ok(())
+    }
+
     /// Verify that the pinned canonical path still resolves to itself without
     /// traversing any symbolic link and still names the same regular file.
     pub fn verify(&self) -> Result<()> {
@@ -164,4 +181,17 @@ impl PinnedFile {
         }
         Ok(())
     }
+}
+
+/// Only Unix file identities stay stable across writes on supported hosts.
+#[cfg(unix)]
+fn single_file(metadata: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    metadata.is_file() && metadata.nlink() == 1
+}
+
+/// Never authorize writes by length and timestamp alone.
+#[cfg(not(unix))]
+fn single_file(_metadata: &fs::Metadata) -> bool {
+    false
 }

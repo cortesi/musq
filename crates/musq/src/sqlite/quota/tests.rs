@@ -56,7 +56,7 @@ fn with_connection(quota: &SandboxWork, run: impl FnOnce(*mut sqlite3)) {
     let source = tempfile::NamedTempFile::new().unwrap();
     let path = CString::new(source.path().to_str().unwrap()).unwrap();
     let mut db = ptr::null_mut();
-    let name = install(quota.clone()).unwrap();
+    let name = install(quota.clone(), None).unwrap();
     // SAFETY: both C strings stay live through the call.
     assert_eq!(
         unsafe { sqlite3_open_v2(path.as_ptr(), &mut db, SQLITE_OPEN_READONLY, name.as_ptr()) },
@@ -191,8 +191,8 @@ fn anonymous_files_cover_all_classes_and_zero_fill_holes() {
         };
         assert_eq!(rc, SQLITE_CANTOPEN);
         let quota = work(8192);
-        install(quota.clone()).unwrap();
-        assert!(install(work(1)).is_none());
+        install(quota.clone(), None).unwrap();
+        assert!(install(work(1), None).is_none());
         // SAFETY: the driver remains registered for the process lifetime.
         let vfs = unsafe { sqlite3_vfs_find(NAME.as_ptr()) };
         assert!(!vfs.is_null());

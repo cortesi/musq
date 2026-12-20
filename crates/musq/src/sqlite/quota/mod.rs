@@ -32,24 +32,36 @@ use libsqlite3_sys::{
     sqlite3_vfs, sqlite3_vfs_find, sqlite3_vfs_register,
 };
 
-use crate::SandboxWork;
+use crate::{SandboxWork, database::PinnedFile};
+
+/// This connection can create only anonymous temporary files unless it
+/// also owns a specific writable main database and its journal names.
+struct Owner {
+    /// Budget for anonymous temporary files.
+    work: SandboxWork,
+    /// The only writable database on this thread.
+    writer: Option<PinnedFile>,
+}
 
 /// Only explicitly selected connections use this driver.
 const NAME: &CStr = c"musq-private";
 
 thread_local! {
     /// A worker opens one connection and exits after it closes.
-    static OWNER: OnceCell<SandboxWork> = const { OnceCell::new() };
+    static OWNER: OnceCell<Owner> = const { OnceCell::new() };
 }
 
 /// Install once on the dedicated thread. Do not share an owner across
 /// connections.
-pub(super) fn install(quota: SandboxWork) -> Option<&'static CStr> {
+pub(super) fn install(work: SandboxWork, writer: Option<PinnedFile>) -> Option<&'static CStr> {
     static REGISTERED: OnceLock<bool> = OnceLock::new();
     if !REGISTERED.get_or_init(register) {
         return None;
     }
-    OWNER.try_with(|cell| cell.set(quota).ok()).ok().flatten()?;
+    OWNER
+        .try_with(|cell| cell.set(Owner { work, writer }).ok())
+        .ok()
+        .flatten()?;
     Some(NAME)
 }
 
@@ -118,7 +130,7 @@ unsafe extern "C" fn open(
         | SQLITE_OPEN_DELETEONCLOSE;
     // SAFETY: xOpen must leave pMethods null on failure.
     unsafe { (*file).pMethods = ptr::null() };
-    let Ok(Some(owner)) = OWNER.try_with(|cell| cell.get().cloned()) else {
+    let Ok(Some(owner)) = OWNER.try_with(|cell| cell.get().map(|owner| owner.work.clone())) else {
         return SQLITE_CANTOPEN;
     };
     if flags & TEMP != 0 {
@@ -139,6 +151,10 @@ unsafe extern "C" fn open(
     {
         return SQLITE_CANTOPEN;
     }
+    // SAFETY: a non-null SQLite filename is a terminated string during xOpen.
+    if !permits(unsafe { CStr::from_ptr(name) }, Named::Open(flags)) {
+        return SQLITE_CANTOPEN;
+    }
     // SAFETY: the native file fits szOsFile. Forward the original arguments.
     unsafe {
         let parent = (*vfs).pAppData.cast::<sqlite3_vfs>();
@@ -149,10 +165,59 @@ unsafe extern "C" fn open(
     }
 }
 
-/// SQLite drops anonymous files through xClose. Never delete a named file.
-/// Refuse even a request to remove a leftover WAL beside a zero-page database.
-unsafe extern "C" fn delete(_: *mut sqlite3_vfs, _: *const c_char, _: c_int) -> c_int {
-    SQLITE_IOERR_DELETE
+/// Operations SQLite can request on a named entry.
+#[derive(Clone, Copy)]
+enum Named {
+    /// Open with the SQLite file role in the flags.
+    Open(c_int),
+    /// Check whether the entry exists.
+    Access,
+    /// Remove a journal when a writer finishes.
+    Delete,
+}
+
+/// An untrusted rollback journal can refer to a different super-journal.
+/// Restrict probes, opens and removals to the exact names of this writer.
+fn permits(name: &CStr, operation: Named) -> bool {
+    OWNER
+        .try_with(|cell| {
+            let Some(owner) = cell.get() else {
+                return false;
+            };
+            let Some(writer) = &owner.writer else {
+                return !matches!(operation, Named::Delete);
+            };
+            let main = writer.canonical_path().as_os_str().as_encoded_bytes();
+            let role = match name.to_bytes().strip_prefix(main) {
+                Some(b"") => SQLITE_OPEN_MAIN_DB,
+                Some(b"-journal") => SQLITE_OPEN_MAIN_JOURNAL,
+                Some(b"-wal") => SQLITE_OPEN_WAL,
+                _ => return false,
+            };
+            let allowed = match operation {
+                Named::Open(flags) => flags & role != 0,
+                Named::Access => true,
+                Named::Delete => role != SQLITE_OPEN_MAIN_DB,
+            };
+            allowed && writer.verify_writer().is_ok()
+        })
+        .unwrap_or(false)
+}
+
+/// Readers never remove named entries. A writer can retire its own journal.
+unsafe extern "C" fn delete(vfs: *mut sqlite3_vfs, name: *const c_char, sync: c_int) -> c_int {
+    // SAFETY: a non-null SQLite filename is terminated during xDelete.
+    if name.is_null() || !permits(unsafe { CStr::from_ptr(name) }, Named::Delete) {
+        return SQLITE_IOERR_DELETE;
+    }
+    // SAFETY: registration retains the platform VFS. Forward unchanged
+    // arguments.
+    unsafe {
+        let parent = (*vfs).pAppData.cast::<sqlite3_vfs>();
+        (*parent)
+            .xDelete
+            .map_or(SQLITE_IOERR_DELETE, |f| f(parent, name, sync))
+    }
 }
 
 /// Delegate named file access checks.
@@ -162,6 +227,10 @@ unsafe extern "C" fn access(
     flags: c_int,
     out: *mut c_int,
 ) -> c_int {
+    // SAFETY: a non-null SQLite filename is terminated during xAccess.
+    if name.is_null() || !permits(unsafe { CStr::from_ptr(name) }, Named::Access) {
+        return SQLITE_IOERR_ACCESS;
+    }
     // SAFETY: registration retains the native driver. Forward unchanged
     // arguments.
     unsafe {

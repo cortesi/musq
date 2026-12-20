@@ -21,6 +21,8 @@ mod tests;
 /// Only a module surface can interpret the host's registry.
 #[derive(Clone, Copy)]
 pub(super) enum CatalogSource {
+    /// Inspect ordinary tables including uncommitted changes by the writer.
+    Writer,
     /// Inventory an ordinary file. A reserved name gives no authority.
     File,
     /// Verify the registry and resolve ownership on a host database.
@@ -277,7 +279,7 @@ impl DdlScope<'_> {
 }
 
 /// Read the full pinned catalog synchronously on the worker thread.
-fn read_pinned_sync(
+pub(super) fn read_pinned_sync(
     session: &mut WorkerSession,
     limits: SandboxLimits,
     source: CatalogSource,
@@ -304,7 +306,9 @@ fn read_pinned_sync(
             ))
         },
     )?;
-    if session.is_autocommit_sync() || session.transaction_state_sync(false)? != TxnState::Read {
+    let state = session.transaction_state_sync(false)?;
+    let writing = matches!(source, CatalogSource::Writer) && state == TxnState::Write;
+    if session.is_autocommit_sync() || !(state == TxnState::Read || writing) {
         return Err(reject());
     }
     if count >= max_objects || total > SCHEMA_BYTES || largest > DECLARATION_BYTES {
@@ -319,7 +323,7 @@ fn read_pinned_sync(
         return Err(too_large());
     }
     let modules = match source {
-        CatalogSource::File => BTreeMap::new(),
+        CatalogSource::File | CatalogSource::Writer => BTreeMap::new(),
         CatalogSource::Modules => registry_sync(session, &objects)?,
     };
     let catalog = SchemaCatalog {

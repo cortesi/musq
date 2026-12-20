@@ -3567,6 +3567,9 @@ impl SandboxDenial {
 #[derive(Debug, Display, std::error::Error)]
 #[non_exhaustive]
 pub enum SandboxError {
+    /// The host no longer authorizes the operation.
+    #[error("sandbox authorization was revoked")]
+    Revoked,
     /// Query was rejected before SQLite execution (for example by
     /// single-statement validation, CTE collision checks, or view allowlist
     /// lookup).
@@ -3856,6 +3859,12 @@ pub struct SandboxQueryResult {
 #[derive(Clone, Copy, Debug, Display, Eq, PartialEq, std::error::Error)]
 #[non_exhaustive]
 pub enum SandboxRejection {
+    /// The operation is invalid in the current transaction state.
+    #[error("invalid sandbox transaction state")]
+    Transaction,
+    /// A write must not return rows and a read must not write.
+    #[error("wrong statement kind for this sandbox operation")]
+    StatementKind,
     /// Only whitespace, comments or an empty statement.
     #[error("empty SQL statement")]
     Empty,
@@ -4913,6 +4922,104 @@ pub enum WorkResource {
     CacheBytes,
     /// Private SQLite temporary storage.
     TempBytes,
+}
+
+/// A dedicated SQLite connection for bounded reads and writes on one
+/// independently authorized ordinary database. The host checks permission
+/// before each call and supplies a synchronous gate around each commit.
+///
+/// The session mutex comes before the host gate. Do not enter the session
+/// or wait for it while holding that gate. Cancellation, expiry, dropping
+/// the writer or dropping an active call signals the shutdown task. It
+/// takes the connection after any active command and closes it, rolling
+/// back an unfinished transaction. Call [Self::close] to wait for shutdown.
+pub struct WritableSandbox {/* private fields */}
+
+impl WritableSandbox {
+    /// Start one explicit transaction. Any subsequent operation that returns
+    /// an error rolls back the entire transaction, including a nested begin
+    /// or a failed read. Acknowledge the failure with [Self::rollback] before
+    /// reusing the writer. Cancellation and timeout close it instead.
+    pub async fn begin(&self, options: &SandboxQueryOptions) -> crate::Result<()>;
+
+    /// Release the connection, including any incomplete transaction.
+    pub async fn close(self) -> crate::Result<()>;
+
+    /// Commit the explicit transaction under the host gate.
+    pub async fn commit(&self, options: &SandboxQueryOptions) -> crate::Result<()>;
+
+    /// Execute one bound modification or schema statement without a result
+    /// set. Schema authority includes creating and dropping triggers. As
+    /// long as a trigger exists, SQLite executes its actions under the same
+    /// restrictions as caller statements. Return the directly affected row
+    /// count, or zero for DDL.
+    pub async fn execute(
+        &self,
+        sql: &str,
+        params: &SandboxBindings,
+        options: &SandboxQueryOptions,
+    ) -> crate::Result<u64>;
+
+    /// Explain one read with the same restrictions and redacted plan as
+    /// the read-only sandbox.
+    pub async fn explain(
+        &self,
+        sql: &str,
+        params: &SandboxBindings,
+        options: &SandboxQueryOptions,
+    ) -> crate::Result<SandboxQueryResult>;
+
+    /// Read ordinary table metadata and available functions on one snapshot.
+    /// Include this transaction's uncommitted changes.
+    pub async fn inventory(
+        &self,
+        options: &SandboxQueryOptions,
+    ) -> crate::Result<(Selection, Vec<SandboxTableSchema>)>;
+
+    /// Open an existing, exclusively named regular file. To create a database,
+    /// the host first creates an empty file exclusively and captures its
+    /// identity. The parent directories must be under trusted control. Unix
+    /// file identities remain stable across writes. Other targets fail closed.
+    ///
+    /// The host must check the grant before opening and before each call.
+    /// On the worker thread, `authorize` must call its argument exactly once
+    /// under the host's grant lock and return its result, or refuse with
+    /// [SandboxError::Revoked] without calling it. This applies to each
+    /// individual write and to [Self::commit]. Signal revocation through the
+    /// opening cancellation token to close an idle writer too.
+    ///
+    /// The opening timeout and work budget span the session, including idle
+    /// time. Per-call options can tighten the time, result and statement
+    /// limits. Cancellation or timeout ends the session.
+    pub async fn open(
+        path: impl Into<PathBuf>,
+        identity: FileIdentity,
+        options: &SandboxQueryOptions,
+        authorize: impl 'static
+        + Fn(&mut dyn FnMut() -> crate::Result<()>) -> crate::Result<()>
+        + Send
+        + Sync,
+    ) -> crate::Result<Self>;
+
+    /// Read one bounded result, including changes in this transaction.
+    pub async fn query(
+        &self,
+        sql: &str,
+        params: &SandboxBindings,
+        options: &SandboxQueryOptions,
+    ) -> crate::Result<SandboxQueryResult>;
+
+    /// Read at most one row. Reject a second row.
+    pub async fn query_one(
+        &self,
+        sql: &str,
+        params: &SandboxBindings,
+        options: &SandboxQueryOptions,
+    ) -> crate::Result<Option<SandboxRow>>;
+
+    /// Roll back an explicit transaction, or clear an aborted transaction
+    /// after its failing statement already rolled back the changes.
+    pub async fn rollback(&self) -> crate::Result<()>;
 }
 
 /// Refuse an immutable open when `path` has a live `-wal` or `-shm` sidecar.

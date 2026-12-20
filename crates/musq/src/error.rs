@@ -236,6 +236,12 @@ pub struct SandboxFailure {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum SandboxRejection {
+    /// The operation is invalid in the current transaction state.
+    #[error("invalid sandbox transaction state")]
+    Transaction,
+    /// A write must not return rows and a read must not write.
+    #[error("wrong statement kind for this sandbox operation")]
+    StatementKind,
     /// Only whitespace, comments or an empty statement.
     #[error("empty SQL statement")]
     Empty,
@@ -337,6 +343,9 @@ pub enum BindingError {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum SandboxError {
+    /// The host no longer authorizes the operation.
+    #[error("sandbox authorization was revoked")]
+    Revoked,
     /// Query was rejected before SQLite execution (for example by
     /// single-statement validation, CTE collision checks, or view allowlist
     /// lookup).
