@@ -6,12 +6,13 @@ use std::{
     sync::Arc,
 };
 
-use bytes::{Buf, Bytes};
+use bytes::Bytes;
 use libsqlite3_sys::{SQLITE_PREPARE_DONT_LOG, SQLITE_PREPARE_PERSISTENT, sqlite3_stmt};
 
 use crate::{
     Row, SqliteDataType,
     error::{Error, Result},
+    sql_tokens,
     sqlite::{ColumnDecl, connection::ConnectionHandle, ffi, statement::StatementHandle},
 };
 
@@ -26,18 +27,15 @@ pub struct CompoundStatement {
     ///
     /// If `None`, no statement is executing and `prepare_next()` must be
     /// called.
-    /// If `Some(self.handles.len())` and `self.tail.is_empty()`, there are no
-    /// more statements to execute and `reset()` must be called.
+    /// If `Some(self.statements.len())` and `self.tail.is_empty()`, there are
+    /// no more statements to execute and `reset()` must be called.
     index: Option<usize>,
 
     /// Tail of the most recently prepared SQL statement within this container.
     tail: Bytes,
 
-    /// Underlying SQLite handles for each inner statement.
-    handles: Vec<StatementHandle>,
-
-    /// Result columns of each statement, in index order.
-    columns: Vec<Columns>,
+    /// Each prepared handle and its metadata, in execution order.
+    statements: Vec<PreparedStatement>,
 }
 
 /// The result columns of a statement, as SQLite last prepared it.
@@ -90,32 +88,46 @@ impl Columns {
     }
 }
 
-/// Prepared statement metadata for the current statement.
-pub struct PreparedStatement<'a> {
+/// One prepared statement and its metadata.
+#[derive(Debug)]
+pub struct PreparedStatement {
     /// Statement handle.
-    pub(crate) handle: &'a mut StatementHandle,
+    pub(crate) handle: StatementHandle,
     /// Result columns of the statement. Each read goes through `refresh`.
-    columns: &'a mut Columns,
+    columns: Columns,
+    /// Whether this statement updates SQLite's count of direct row changes.
+    counts_changes: bool,
 }
 
-impl PreparedStatement<'_> {
+impl PreparedStatement {
+    /// SQLite retains the previous write count across schema changes and
+    /// other commands. Only a data change statement sets a new count.
+    pub(crate) fn rows_affected(&self) -> u64 {
+        if self.counts_changes {
+            self.handle.changes()
+        } else {
+            0
+        }
+    }
+
     /// Mode changes can replace columns without a new reprepare count.
     pub(crate) fn explain(&mut self) -> Result<()> {
         self.handle.explain()?;
-        *self.columns = Columns::read(self.handle)?;
+        self.counts_changes = false;
+        self.columns = Columns::read(&self.handle)?;
         Ok(())
     }
 
     /// Return the result columns, as SQLite last prepared the statement.
     pub(crate) fn columns(&mut self) -> Result<&Columns> {
-        self.columns.refresh(self.handle)?;
-        Ok(self.columns)
+        self.columns.refresh(&self.handle)?;
+        Ok(&self.columns)
     }
 
     /// Build the row at the current step.
     pub(crate) fn row(&mut self) -> Result<Row> {
-        self.columns.refresh(self.handle)?;
-        Row::current(self.handle, &self.columns.decls, &self.columns.names)
+        self.columns.refresh(&self.handle)?;
+        Row::current(&self.handle, &self.columns.decls, &self.columns.names)
     }
 }
 
@@ -133,9 +145,8 @@ impl CompoundStatement {
 
         Ok(Self {
             tail: Bytes::from(String::from(query)),
-            handles: Vec::new(),
+            statements: Vec::new(),
             index: None,
-            columns: Vec::new(),
         })
     }
 
@@ -144,23 +155,20 @@ impl CompoundStatement {
         &mut self,
         conn: &ConnectionHandle,
         quiet: bool,
-    ) -> Result<Option<PreparedStatement<'_>>> {
-        // increment `self.index` up to `self.handles.len()`
+    ) -> Result<Option<&mut PreparedStatement>> {
+        // increment `self.index` up to `self.statements.len()`
         self.index = self
             .index
-            .map(|idx| cmp::min(idx + 1, self.handles.len()))
+            .map(|idx| cmp::min(idx + 1, self.statements.len()))
             .or(Some(0));
 
-        while self.handles.len() <= self.index.unwrap_or(0) {
+        while self.statements.len() <= self.index.unwrap_or(0) {
             if self.tail.is_empty() {
                 return Ok(None);
             }
 
             match prepare_next_statement(conn, &mut self.tail, quiet)? {
-                Some(statement) => {
-                    self.columns.push(Columns::read(&statement)?);
-                    self.handles.push(statement);
-                }
+                Some(statement) => self.statements.push(statement),
                 None => {
                     // nothing more to prepare
                     return Ok(None);
@@ -172,13 +180,8 @@ impl CompoundStatement {
     }
 
     /// Return the currently prepared statement, if any.
-    pub fn current(&mut self) -> Option<PreparedStatement<'_>> {
-        self.index
-            .filter(|&idx| idx < self.handles.len())
-            .map(move |idx| PreparedStatement {
-                handle: &mut self.handles[idx],
-                columns: &mut self.columns[idx],
-            })
+    pub fn current(&mut self) -> Option<&mut PreparedStatement> {
+        self.statements.get_mut(self.index?)
     }
 
     /// Reset all prepared statements so they can be re-executed.
@@ -187,13 +190,13 @@ impl CompoundStatement {
 
         let mut first_err: Option<Error> = None;
 
-        for handle in self.handles.iter_mut() {
-            if let Err(e) = handle.reset()
+        for statement in &mut self.statements {
+            if let Err(e) = statement.handle.reset()
                 && first_err.is_none()
             {
                 first_err = Some(e.into());
             }
-            handle.clear_bindings();
+            statement.handle.clear_bindings();
         }
 
         match first_err {
@@ -203,12 +206,29 @@ impl CompoundStatement {
     }
 }
 
+/// SQLite can write without reporting a row count. A WITH clause can
+/// precede either a read or a write, so check the compiled mode first.
+fn counts_changes(handle: &StatementHandle, sql: &[u8]) -> bool {
+    if handle.is_readonly() {
+        return false;
+    }
+    let sql = str::from_utf8(sql).expect("SQLite consumes whole UTF-8 tokens");
+    sql_tokens(sql)
+        .map_while(Result::ok)
+        .find(|token| token.text != ";")
+        .is_some_and(|token| {
+            ["INSERT", "UPDATE", "DELETE", "REPLACE", "WITH"]
+                .iter()
+                .any(|keyword| token.text.eq_ignore_ascii_case(keyword))
+        })
+}
+
 /// Prepare the next non-empty statement from the remaining SQL bytes.
 fn prepare_next_statement(
     conn: &ConnectionHandle,
     query: &mut Bytes,
     quiet: bool,
-) -> Result<Option<StatementHandle>> {
+) -> Result<Option<PreparedStatement>> {
     // DONT_LOG suppresses compiler errors. SQLite can still report runtime
     // errors and automatic index warnings to a global log callback.
     let flags = SQLITE_PREPARE_PERSISTENT | if quiet { SQLITE_PREPARE_DONT_LOG } else { 0 };
@@ -247,10 +267,16 @@ fn prepare_next_statement(
             return Ok(None);
         }
 
-        query.advance(n);
-
-        if let Some(handle) = NonNull::new(statement_handle) {
-            return Ok(Some(StatementHandle::new(handle)));
+        let sql = query.split_to(n);
+        if let Some(ptr) = NonNull::new(statement_handle) {
+            let handle = StatementHandle::new(ptr);
+            let counts_changes = counts_changes(&handle, &sql);
+            let columns = Columns::read(&handle)?;
+            return Ok(Some(PreparedStatement {
+                handle,
+                columns,
+                counts_changes,
+            }));
         }
     }
 

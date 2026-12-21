@@ -500,7 +500,7 @@ impl CappedRows {
     /// an exact fit from an omitted row. A failed step invalidates the result.
     pub(crate) fn read(
         &mut self,
-        stmt: &mut PreparedStatement<'_>,
+        stmt: &mut PreparedStatement,
         inputs: &SandboxBindings,
     ) -> Result<()> {
         stmt.handle.reset()?;
@@ -508,7 +508,7 @@ impl CappedRows {
         if stmt.handle.is_explain() {
             return Err(SandboxError::Rejected(crate::SandboxRejection::Explain).into());
         }
-        inputs.bind(stmt.handle)?;
+        inputs.bind(&stmt.handle)?;
         if self.mode == ReadMode::Explain {
             stmt.explain()?;
         }
@@ -529,7 +529,7 @@ impl CappedRows {
                 return Ok(());
             }
             let decls = columns.as_ref().expect("columns checked after step");
-            if !self.push(stmt.handle, decls)? {
+            if !self.push(&mut stmt.handle, decls)? {
                 return Ok(());
             }
         }

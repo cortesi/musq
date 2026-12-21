@@ -63,7 +63,7 @@ impl Iterator for ExecuteIter<'_> {
     type Item = Result<Either<QueryResult, Row>>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let mut statement = if self.goto_next {
+        let statement = if self.goto_next {
             let statement = match self.statement.prepare_next(self.handle, self.quiet) {
                 Ok(Some(statement)) => statement,
                 Ok(None) => return None,
@@ -80,7 +80,7 @@ impl Iterator for ExecuteIter<'_> {
             statement.handle.clear_bindings();
 
             if let Some(arguments) = &self.args {
-                match arguments.bind(statement.handle, self.args_used) {
+                match arguments.bind(&statement.handle, self.args_used) {
                     Ok(args_used) => self.args_used += args_used,
                     Err(e) => return Some(Err(e)),
                 }
@@ -102,11 +102,7 @@ impl Iterator for ExecuteIter<'_> {
             Ok(false) => {
                 let last_insert_rowid = self.handle.last_insert_rowid();
 
-                let changes = if statement.handle.is_readonly() {
-                    0
-                } else {
-                    statement.handle.changes()
-                };
+                let changes = statement.rows_affected();
                 if let Some(logger) = &mut self.logger {
                     logger.inc_rows_affected(changes);
                 }

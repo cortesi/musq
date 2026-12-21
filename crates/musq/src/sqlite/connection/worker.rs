@@ -824,12 +824,12 @@ impl WorkerSession {
         let result = statement
             .prepare_next(&self.conn.handle, true)
             .and_then(|current| {
-                let mut current =
+                let current =
                     current.ok_or_else(|| Error::Protocol("empty authorized statement".into()))?;
                 // The sandbox installs its run policy before this command.
                 // Private FTS queries also use bounded reads without a policy.
                 let _access = self.authorizer.is_some().then(AuthorizedRead::enter);
-                let result = rows.read(&mut current, inputs);
+                let result = rows.read(current, inputs);
                 let stats = current.handle.take_stats();
                 self.conn.stats += stats;
                 if let Some(logger) = &mut logger {
@@ -1749,7 +1749,7 @@ fn prepare(conn: &mut ConnectionState, query: &str) -> Result<Prepared> {
     let mut columns: Option<Vec<String>> = None;
     let mut statements = 0;
 
-    while let Some(mut prepared) = statement.prepare_next(&conn.handle, true)? {
+    while let Some(prepared) = statement.prepare_next(&conn.handle, true)? {
         statements += 1;
         if columns.is_none() {
             columns = Some(

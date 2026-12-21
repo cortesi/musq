@@ -418,6 +418,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rows_affected_ignores_schema_changes_after_a_write() -> anyhow::Result<()> {
+        let conn = connection().await?;
+        query("CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1), (2), (3)")
+            .execute(&conn)
+            .await?;
+
+        for sql in [
+            "CREATE INDEX idx ON t(id)",
+            "DROP INDEX idx",
+            "CREATE TABLE copy AS SELECT * FROM t",
+            "ALTER TABLE copy RENAME TO saved",
+            "DROP TABLE saved",
+            "EXPLAIN DELETE FROM t",
+            "WITH ids AS (SELECT id FROM t) SELECT * FROM ids",
+            "PRAGMA user_version = 1",
+        ] {
+            let done = query(sql).execute(&conn).await?;
+            assert_eq!(done.rows_affected(), 0, "{sql}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rows_affected_excludes_cascading_deletes() -> anyhow::Result<()> {
+        let conn = connection().await?;
+        query(
+            "CREATE TABLE parent (id INTEGER PRIMARY KEY);
+             CREATE TABLE child (id INTEGER REFERENCES parent(id) ON DELETE CASCADE);
+             INSERT INTO parent VALUES (1), (2);
+             INSERT INTO child VALUES (1), (1), (2), (2);",
+        )
+        .execute(&conn)
+        .await?;
+
+        let deleted = query("DELETE FROM parent WHERE id = 1")
+            .execute(&conn)
+            .await?;
+        assert_eq!(deleted.rows_affected(), 1);
+        let dropped = query("DROP TABLE parent").execute(&conn).await?;
+        assert_eq!(dropped.rows_affected(), 0);
+        let remaining: i64 = query_scalar("SELECT count(*) FROM child")
+            .fetch_one(&conn)
+            .await?;
+        assert_eq!(remaining, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rows_affected_counts_only_direct_writes_in_a_batch() -> anyhow::Result<()> {
+        let conn = connection().await?;
+        query(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, val INTEGER);
+             CREATE TABLE log (id INTEGER);
+             CREATE TRIGGER record AFTER INSERT ON t BEGIN
+                 INSERT INTO log VALUES (new.id);
+             END;",
+        )
+        .execute(&conn)
+        .await?;
+
+        let done = query(
+            ";; /* initial values */ WITH ids(id) AS (VALUES (1), (2), (3))
+                 INSERT INTO t SELECT id, 0 FROM ids RETURNING id;
+             CREATE INDEX idx ON t(val);
+             -- Change two rows.
+             UPDATE t SET val = 1 WHERE id < 3;
+             SELECT * FROM t;
+             DROP INDEX idx;
+             replace INTO t VALUES (3, 2);
+             DELETE FROM t WHERE id = 2;",
+        )
+        .execute(&conn)
+        .await?;
+        assert_eq!(done.rows_affected(), 7);
+        let logged: i64 = query_scalar("SELECT count(*) FROM log")
+            .fetch_one(&conn)
+            .await?;
+        assert_eq!(logged, 4);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn it_can_execute_multiple_statements() -> anyhow::Result<()> {
         let conn = connection().await?;
 
