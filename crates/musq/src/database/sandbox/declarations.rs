@@ -90,6 +90,14 @@ impl Selection {
         })
     }
 
+    /// Count the output columns that SQLite reported during view validation.
+    pub(super) fn view_column_count(&self, name: &str) -> Result<usize> {
+        self.views
+            .get(&name.to_ascii_lowercase())
+            .map(|(_, columns)| columns.len())
+            .ok_or_else(|| rejected(SandboxRejection::Surface))
+    }
+
     /// Keep only the modules registered for this selection.
     pub(super) fn table_modules(&self) -> Result<Vec<CString>> {
         self.signatures

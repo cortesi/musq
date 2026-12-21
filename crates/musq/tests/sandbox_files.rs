@@ -58,6 +58,10 @@ mod tests {
                 ]
             )]
         );
+        let session = file.read_session(&opts).await?;
+        assert_eq!(session.tables().await?, file.tables(&opts).await?);
+        assert_eq!(session.schema("CHILD").await?, schema);
+        session.close().await?;
         let selection = file.selection(&opts).await?;
         assert_eq!(selection.function_kind("COUNT"), "aggregate");
         assert_eq!(selection.function_kind("row_number"), "window");

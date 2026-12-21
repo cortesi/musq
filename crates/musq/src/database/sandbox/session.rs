@@ -183,9 +183,10 @@ impl ReadSession {
     /// List the installed public relations on the pinned source.
     pub async fn tables(&self) -> Result<Vec<SandboxTableInfo>> {
         self.run(async |reader| {
-            Ok(Ok(
-                installed_tables(&reader.conn, &reader.ready.surface).await?
-            ))
+            Ok(Ok(installed_tables(
+                &reader.ready.schema,
+                &reader.ready.surface,
+            )?))
         })
         .await
     }
@@ -201,9 +202,11 @@ impl ReadSession {
             else {
                 return Ok(Err(rejected(SandboxRejection::UnknownRelation)));
             };
-            Ok(introspect_view_schema(&reader.conn, surface, name)
-                .await?
-                .ok_or_else(|| rejected(SandboxRejection::UnknownRelation)))
+            Ok(
+                introspect_view_schema(&reader.conn, surface, &reader.ready.schema, name)
+                    .await?
+                    .ok_or_else(|| rejected(SandboxRejection::UnknownRelation)),
+            )
         })
         .await
     }
@@ -352,7 +355,7 @@ mod tests {
 
     use crate::{
         Error, JournalMode, Musq, QuerySurface, ReadOnlySandbox, SandboxCancellation, SandboxError,
-        SandboxQueryOptions, WalCheckpointMode, query,
+        SandboxQueryOptions, SandboxRejection, WalCheckpointMode, query,
     };
 
     #[tokio::test]
@@ -402,6 +405,55 @@ mod tests {
             ));
         }
         writer.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn discovery_reuses_verified_view_shapes_and_spelling() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("discovery.db");
+        let pool = Musq::new().create_if_missing(true).open(&path).await?;
+        query("CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT)")
+            .execute(&pool)
+            .await?;
+        let surface = QuerySurface::new()
+            .with_temp_view(
+                r#"CREATE TEMP VIEW helper AS SELECT id, name FROM main.items;
+                CREATE TEMP VIEW [Ålias "One"] AS SELECT id, name AS label FROM helper;
+                CREATE TEMP VIEW [ålias "One"] AS SELECT label FROM [Ålias "One"]"#,
+            )
+            .with_allowed_views(["åLIAS \"one\"", "ÅLIAS \"one\""])
+            .describe_view("ålias \"One\"", "Labels.")
+            .describe_column("Ålias \"One\"", "Label", "Item name.");
+        let sandbox = ReadOnlySandbox::from_surface(&path, false, surface);
+        let session = sandbox.read_session(&SandboxQueryOptions::new()).await?;
+        let stats = || session.run(async |reader| Ok(reader.conn.statement_stats().await));
+        let before = stats().await?;
+        let tables = session.tables().await?;
+        let listed = stats().await?;
+        assert_eq!(tables.len(), 2);
+        assert_eq!(tables[0].name, "ålias \"One\"");
+        assert_eq!(tables[0].column_count, 1);
+        assert_eq!(tables[0].description.as_deref(), Some("Labels."));
+        assert_eq!(tables[1].name, "Ålias \"One\"");
+        assert_eq!(tables[1].column_count, 2);
+        assert_eq!(tables[1].description, None);
+        let schema = session.schema("ÅLIAS \"One\"").await?;
+        assert_eq!(schema.name, tables[1].name);
+        assert_eq!(schema.columns[1].name, "label");
+        assert_eq!(schema.columns[1].data_type.as_deref(), Some("TEXT"));
+        assert_eq!(schema.columns[1].description.as_deref(), Some("Item name."));
+        assert!(matches!(
+            session.schema("helper").await,
+            Err(Error::Sandbox(SandboxError::Rejected(
+                SandboxRejection::UnknownRelation
+            )))
+        ));
+        let described = stats().await?;
+        assert_eq!(listed.vm_steps, before.vm_steps);
+        assert_eq!(described.fullscan_steps, before.fullscan_steps);
+        session.close().await?;
+        pool.close().await;
         Ok(())
     }
 }

@@ -1401,15 +1401,28 @@ struct SandboxSchemaNames {
     temp_views: Vec<String>,
 }
 
+impl SandboxSchemaNames {
+    /// Preserve the spelling from SQLite when the allowlist uses different
+    /// case.
+    fn temp_view_name(&self, name: &str) -> Option<&str> {
+        self.temp_views
+            .iter()
+            .find(|view| view.eq_ignore_ascii_case(name))
+            .map(String::as_str)
+    }
+}
+
 /// Run pre-authorizer hooks, create `TEMP` views, reject colliding `main`
 /// objects, and enable `PRAGMA query_only = ON`.
-async fn install_surface_views(conn: &mut Connection, surface: &QuerySurface) -> Result<()> {
+async fn install_surface_views(
+    conn: &mut Connection,
+    surface: &QuerySurface,
+) -> Result<SandboxSchemaNames> {
     install_hooks(conn, surface, "", None, false).await?;
     create_temp_views(conn, surface).await?;
-    // The read refuses colliding `main` objects. Introspection needs no names.
-    read_surface_names(conn, surface).await?;
+    let names = read_surface_names(conn, surface).await?;
     query("PRAGMA query_only = ON").execute(&*conn).await?;
-    Ok(())
+    Ok(names)
 }
 
 /// Run the pre-authorizer hooks of the surface.
@@ -1559,24 +1572,29 @@ async fn introspect_allowed_tables(
     conn: &mut Connection,
     surface: &QuerySurface,
 ) -> Result<Vec<SandboxTableInfo>> {
-    install_surface_views(conn, surface).await?;
-    installed_tables(conn, surface).await
+    let names = install_surface_views(conn, surface).await?;
+    installed_tables(&names, surface)
 }
 
-/// Read the installed views without running setup hooks again.
-async fn installed_tables(
-    conn: &Connection,
+/// Keep allowlist order. The verified selection also contains private helpers.
+fn installed_tables(
+    names: &SandboxSchemaNames,
     surface: &QuerySurface,
 ) -> Result<Vec<SandboxTableInfo>> {
     let mut tables = Vec::with_capacity(surface.allowed_views.len());
     for view_name in &surface.allowed_views {
-        if let Some(schema) = introspect_view_schema(conn, surface, view_name).await? {
-            tables.push(SandboxTableInfo {
-                name: schema.name,
-                description: schema.description,
-                column_count: schema.columns.len(),
-            });
-        }
+        let (name, column_count) = if let Some(sig) = surface.table_signature(view_name) {
+            (sig.name, sig.columns.len())
+        } else if let Some(name) = names.temp_view_name(view_name) {
+            (name, names.access.selection.view_column_count(name)?)
+        } else {
+            continue;
+        };
+        tables.push(SandboxTableInfo {
+            name: name.to_owned(),
+            description: surface.view_description(name).map(ToOwned::to_owned),
+            column_count,
+        });
     }
     Ok(tables)
 }
@@ -1587,30 +1605,22 @@ async fn introspect_allowed_schema(
     surface: &QuerySurface,
     allowed_name: &str,
 ) -> Result<SandboxTableSchema> {
-    install_surface_views(conn, surface).await?;
-    introspect_view_schema(conn, surface, allowed_name)
+    let names = install_surface_views(conn, surface).await?;
+    introspect_view_schema(conn, surface, &names, allowed_name)
         .await?
         .ok_or_else(|| rejected(SandboxRejection::UnknownRelation))
 }
 
-/// Read `temp.sqlite_schema` and `PRAGMA temp.table_info(...)` for one
-/// allowlisted view on a trusted connection.
+/// Read column types for one allowlisted relation on the pinned connection.
 async fn introspect_view_schema(
     conn: &Connection,
     surface: &QuerySurface,
+    names: &SandboxSchemaNames,
     view_name: &str,
 ) -> Result<Option<SandboxTableSchema>> {
-    let entry: Option<(String,)> = query_as(
-        "SELECT name FROM temp.sqlite_schema
-         WHERE type = 'view' AND lower(name) = lower(?1)",
-    )
-    .bind(view_name)
-    .fetch_optional(conn)
-    .await?;
-
     let (schema, actual_name) = if let Some(sig) = surface.table_signature(view_name) {
-        ("main", sig.name.to_owned())
-    } else if let Some((name,)) = entry {
+        ("main", sig.name)
+    } else if let Some(name) = names.temp_view_name(view_name) {
         ("temp", name)
     } else {
         return Ok(None);
@@ -1618,7 +1628,7 @@ async fn introspect_view_schema(
 
     let pragma_sql = format!(
         "PRAGMA {schema}.table_info({})",
-        quote_identifier(&actual_name)
+        quote_identifier(actual_name)
     );
     let col_rows = query(&pragma_sql).fetch_all(conn).await?;
     let mut columns = Vec::with_capacity(col_rows.len());
@@ -1629,7 +1639,7 @@ async fn introspect_view_schema(
         // private implementation text, even inside a declared type.
         let data_type = public_type(raw_type);
         let description = surface
-            .column_description(&actual_name, &col_name)
+            .column_description(actual_name, &col_name)
             .map(ToOwned::to_owned);
         columns.push(SandboxColumnInfo {
             name: col_name,
@@ -1638,7 +1648,11 @@ async fn introspect_view_schema(
         });
     }
 
-    Ok(Some(public_schema(surface, actual_name, columns)))
+    Ok(Some(public_schema(
+        surface,
+        actual_name.to_owned(),
+        columns,
+    )))
 }
 
 /// Do not expose comments and expressions embedded in declared types.

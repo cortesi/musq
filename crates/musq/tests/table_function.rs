@@ -349,8 +349,16 @@ mod tests {
         let db = ReadOnlySandbox::from_surface(&path, false, combined.clone());
         let opts = SandboxQueryOptions::new();
         let none = SandboxBindings::None;
-        assert_eq!(db.tables(&opts).await?.len(), 2);
-        assert_eq!(db.schema("sample_bytes", &opts).await?.columns.len(), 4);
+        let tables = db.tables(&opts).await?;
+        assert_eq!(tables.len(), 2);
+        assert_eq!(tables[1].name, "sample_bytes");
+        assert_eq!(tables[1].column_count, 4);
+        let session = db.read_session(&opts).await?;
+        assert_eq!(session.tables().await?, tables);
+        let schema = db.schema("sample_bytes", &opts).await?;
+        assert_eq!(schema.columns.len(), 4);
+        assert_eq!(session.schema("SAMPLE_BYTES").await?, schema);
+        session.close().await?;
         db.explain(CALL, &none, &opts).await?;
         assert_eq!(sample.opens.load(Ordering::Relaxed), 0);
         let result = db.query(CALL, &none, &opts).await?;

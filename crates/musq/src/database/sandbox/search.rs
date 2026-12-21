@@ -124,7 +124,7 @@ pub(super) async fn search(
             if !contains_ascii_ci(&surface.allowed_views, corpus.relation) {
                 return Err(invalid());
             }
-            let view = introspect_view_schema(&conn, &surface, corpus.relation)
+            let view = introspect_view_schema(&conn, &surface, &schema, corpus.relation)
                 .await?
                 .ok_or_else(invalid)?;
             let field = source
