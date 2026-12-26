@@ -13,7 +13,7 @@ publish = false
 clap = { version = "4.6.9", features = ["derive"] }
 futures = "0.3.34"
 
-musq.workspace = true
+musq = { workspace = true, default-features = true }
 rand = "0.10.4"
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "sync"] }

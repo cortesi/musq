@@ -22,10 +22,20 @@ An async SQLite driver focused on performance, correctness, and flexibility.
 - Publish: crates.io
 - Declared features: bstr, default, json, time, vec
 - Workspace dependencies: musq-macros
-- Workspace dependents: stresstest
+- Workspace dependents: musq-discovery, stresstest
 - Unnameable: crate::executor::sealed::Sealed, crate::query::Bindable, crate::query::as_connection::AsConnection, crate::query::as_connection::Sealed, crate::query::query_executor_sealed::Sealed
 - Items: 549
 - Exposes: bstr, bytes, futures-core, log, serde, serde_json, time
+
+## musq-discovery
+
+Paginated JSON discovery for a public Musq query surface.
+
+- Publish: crates.io
+- Workspace dependencies: musq
+- Workspace dependents: none
+- Items: 13
+- Exposes: musq, serde_core, serde_json
 
 ## Binary-only packages
 
