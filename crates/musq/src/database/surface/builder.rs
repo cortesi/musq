@@ -7,7 +7,7 @@ use std::{
 
 use futures_core::future::BoxFuture;
 
-use super::{PrivateRows, PrivateTable, QuerySurface, SandboxPrepareHook};
+use super::{Definition, PrivateRows, PrivateTable, QuerySurface, SandboxPrepareHook};
 use crate::{
     ActionCode, AuthResult, Connection, Error, FunctionFlags, Result, SandboxError,
     SandboxRejection, SandboxWork, Value, quote_identifier, sql_tokens,
@@ -52,7 +52,7 @@ pub(in crate::database) struct Declaration {
     pub public_views: Vec<String>,
     /// Session tables installed by this declaration.
     pub private_tables: Vec<PrivateTable>,
-    /// Names of views, projections and private tables.
+    /// Names of all relations for the local collision check.
     pub view_names: Vec<String>,
     /// Public names before narrowing.
     pub exports: Vec<String>,
@@ -60,6 +60,9 @@ pub(in crate::database) struct Declaration {
     pub provides: Vec<String>,
     /// Permitted external view dependencies.
     pub uses: Vec<String>,
+    /// Table functions visible to callers or to this declaration's private
+    /// views.
+    pub table_functions: Vec<Definition>,
     /// Scalar functions installed for this declaration.
     pub functions: Vec<Function>,
 }
@@ -385,6 +388,32 @@ impl QuerySurfaceBuilder {
             public: true,
             install: Arc::new(hook),
             scope: None,
+        });
+        self
+    }
+
+    /// Expose a table function directly to callers by its relation name.
+    pub fn public_table_function(self, host: impl crate::TableFunction) -> Self {
+        self.table_function(host, true)
+    }
+
+    /// Allow only this declaration's private views to invoke the table
+    /// function.
+    pub fn private_table_function(self, host: impl crate::TableFunction) -> Self {
+        self.table_function(host, false)
+    }
+
+    /// Capture the host signature once and use it for every reader.
+    fn table_function(mut self, host: impl crate::TableFunction, public: bool) -> Self {
+        let signature = host.signature();
+        self.declaration.view_names.push(signature.name.to_owned());
+        if public {
+            self.declaration.exports.push(signature.name.to_owned());
+        }
+        self.declaration.table_functions.push(Definition {
+            signature,
+            host: Arc::new(host),
+            public,
         });
         self
     }

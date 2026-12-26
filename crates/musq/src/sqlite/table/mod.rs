@@ -147,6 +147,8 @@ pub trait TableCursor {
 /// Frozen declaration and implementation.
 #[derive(Clone)]
 pub struct Definition {
+    /// Exposed to caller SQL rather than only through a private view.
+    pub public: bool,
     /// Trusted signature.
     pub signature: TableSignature,
     /// Worker factory.
@@ -359,12 +361,20 @@ mod tests {
     // Isolate DIRECTONLY from the independent authorizer and read-only file.
     #[tokio::test]
     async fn persistent_objects_cannot_invoke_a_direct_table() -> anyhow::Result<()> {
+        for public in [true, false] {
+            assert_direct_only(public).await?;
+        }
+        Ok(())
+    }
+
+    async fn assert_direct_only(public: bool) -> anyhow::Result<()> {
         let pool = Musq::new().open_in_memory().await?;
         let conn = pool.acquire().await?;
         conn.worker
             .register_table(Module {
                 definition: Definition {
                     signature: Empty.signature(),
+                    public,
                     host: Arc::new(Empty),
                 },
                 work: SandboxWork::new(&SandboxQueryOptions::new()),

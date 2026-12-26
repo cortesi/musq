@@ -88,8 +88,6 @@ pub struct ViewMetadata {
 /// [`crate::ReadOnlySandbox`].
 #[derive(Clone, Default)]
 pub struct QuerySurface {
-    /// Host-owned direct table functions.
-    pub(super) tables: Vec<Definition>,
     /// Immutable groups of trusted declarations.
     pub(super) declarations: Vec<Arc<Declaration>>,
     /// Inventory of the active snapshot, absent on an unresolved declaration.
@@ -243,22 +241,23 @@ impl QuerySurface {
             && self.function_metadata.is_empty()
     }
 
-    /// Expose a trusted table function. Select it by its public relation
-    /// name. Each sandbox connection registers only the selected functions.
-    #[must_use]
-    pub fn with_table_function(mut self, host: impl crate::TableFunction) -> Self {
-        let signature = host.signature();
-        self.tables.push(Definition {
-            signature,
-            host: Arc::new(host),
-        });
-        self.with_allowed_view(signature.name)
+    /// Only directly callable functions have a public signature.
+    pub(super) fn public_tables(&self) -> impl Iterator<Item = &Definition> {
+        self.declarations
+            .iter()
+            .flat_map(|d| &d.table_functions)
+            .filter(|d| {
+                d.public
+                    && self
+                        .allowed_views
+                        .iter()
+                        .any(|n| n.eq_ignore_ascii_case(d.signature.name))
+            })
     }
 
     /// Match only selected table functions.
     pub(super) fn table_signature(&self, name: &str) -> Option<crate::TableSignature> {
-        self.tables
-            .iter()
+        self.public_tables()
             .find(|d| d.signature.name.eq_ignore_ascii_case(name))
             .map(|d| d.signature)
     }
@@ -300,11 +299,6 @@ impl QuerySurface {
     pub fn retain_views(&mut self, mut predicate: impl FnMut(&str) -> bool) {
         self.allowed_views.retain(|name| predicate(name));
         let allowed = &self.allowed_views;
-        self.tables.retain(|d| {
-            allowed
-                .iter()
-                .any(|n| n.eq_ignore_ascii_case(d.signature.name))
-        });
         self.view_metadata.retain(|view_key, _| {
             allowed
                 .iter()
@@ -488,7 +482,6 @@ impl QuerySurface {
     /// view metadata.
     pub fn merge(&mut self, other: &Self) -> Result<()> {
         self.merge_metadata(other)?;
-        self.tables.extend(other.tables.iter().cloned());
         self.declarations.extend(other.declarations.iter().cloned());
         self.resolvers.extend(other.resolvers.iter().cloned());
         self.temp_views.extend(other.temp_views.iter().cloned());

@@ -178,7 +178,10 @@ mod tests {
     }
 
     fn surface(sample: &Sample) -> QuerySurface {
-        QuerySurface::new().with_table_function(sample.clone())
+        QuerySurface::builder()
+            .public_table_function(sample.clone())
+            .build()
+            .unwrap()
     }
 
     #[tokio::test]
@@ -187,10 +190,10 @@ mod tests {
         let path = dir.path().join("test.db");
         let _pool = fixture(&path).await?;
         let sample = Sample::default();
-        let view = QuerySurface::new()
-            .with_temp_view("CREATE TEMP VIEW owners AS SELECT 'a' AS id, 'k' AS k, 0 AS lo, 6 AS hi, 8 AS missing")
-            .with_allowed_view("owners");
-        let combined = QuerySurface::union([&view, &surface(&sample)]).unwrap();
+        let view = QuerySurface::builder()
+            .public_views("CREATE TEMP VIEW owners AS SELECT 'a' AS id, 'k' AS k, 0 AS lo, 6 AS hi, 8 AS missing")
+            .build()?;
+        let combined = QuerySurface::union([&view, &surface(&sample)])?;
         let db = ReadOnlySandbox::from_surface(&path, false, combined);
         let opts = SandboxQueryOptions::new();
         let corpus = SearchCorpus {
@@ -280,10 +283,10 @@ mod tests {
     }
 
     async fn search_pieces(path: &Path, pieces: Pieces) -> Result<musq::SearchPage> {
-        let view = QuerySurface::new()
-            .with_temp_view("CREATE TEMP VIEW docs AS SELECT 1 AS id, 5 AS size")
-            .with_allowed_view("docs")
-            .with_table_function(pieces);
+        let view = QuerySurface::builder()
+            .public_views("CREATE TEMP VIEW docs AS SELECT 1 AS id, 5 AS size")
+            .public_table_function(pieces)
+            .build()?;
         let db = ReadOnlySandbox::from_surface(path, false, view);
         let corpus = SearchCorpus {
             relation: "docs",
@@ -349,10 +352,10 @@ mod tests {
         let path = dir.path().join("test.db");
         let _pool = fixture(&path).await?;
         let sample = Sample::default();
-        let view = QuerySurface::new()
-            .with_temp_view("CREATE TEMP VIEW owners AS SELECT 'a' AS id UNION ALL SELECT 'b'")
-            .with_allowed_view("owners");
-        let combined = QuerySurface::union([&view, &surface(&sample)]).unwrap();
+        let view = QuerySurface::builder()
+            .public_views("CREATE TEMP VIEW owners AS SELECT 'a' AS id UNION ALL SELECT 'b'")
+            .build()?;
+        let combined = QuerySurface::union([&view, &surface(&sample)])?;
         let db = ReadOnlySandbox::from_surface(&path, false, combined.clone());
         let opts = SandboxQueryOptions::new();
         let none = SandboxBindings::None;
@@ -366,6 +369,12 @@ mod tests {
         assert_eq!(schema.columns.len(), 4);
         assert_eq!(schema.nullable, [Some(false); 4]);
         assert_eq!(session.schema("SAMPLE_BYTES").await?, schema);
+        let inventory = session.inventory().await?;
+        assert!(inventory.relations.contains(&schema));
+        assert_eq!(
+            inventory.selection.function_kind("sample_bytes"),
+            "table_function"
+        );
         session.close().await?;
         db.explain(CALL, &none, &opts).await?;
         assert_eq!(sample.opens.load(Ordering::Relaxed), 0);
@@ -437,16 +446,22 @@ mod tests {
         let sample = Sample::default();
         let probes = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&probes);
-        let surface = surface(&sample).with_prepare_hook(move |conn, hint, _| {
-            let counter = Arc::clone(&counter);
-            Box::pin(async move {
-                if !hint.is_empty() {
-                    assert!(query(CALL).fetch_all(&*conn).await.is_err());
-                    counter.fetch_add(1, Ordering::Relaxed);
-                }
-                Ok(())
+        let surface = QuerySurface::builder()
+            .public_table_function(sample.clone())
+            .public_function_hook("probe", move |conn, hint, _| {
+                let counter = Arc::clone(&counter);
+                Box::pin(async move {
+                    if !hint.is_empty() {
+                        assert!(query(CALL).fetch_all(&*conn).await.is_err());
+                        counter.fetch_add(1, Ordering::Relaxed);
+                    }
+                    conn.register_function("probe", 0, musq::FunctionFlags::default(), |_| {
+                        Ok(Value::Null { type_info: None })
+                    })
+                    .await
+                })
             })
-        });
+            .build()?;
         let db = ReadOnlySandbox::from_surface(&path, false, surface);
         let session = db.read_session(&SandboxQueryOptions::new()).await?;
         for _ in 0..2 {
@@ -487,12 +502,18 @@ mod tests {
         for ddl in [
             "CREATE TEMP VIEW bad AS SELECT * FROM sample_bytes('a','k',0,1)",
             "CREATE TEMP VIEW helper AS SELECT * FROM sample_bytes('a','k',0,1); CREATE TEMP VIEW bad AS SELECT * FROM helper",
-            "CREATE TEMP TRIGGER bad AFTER INSERT ON chunks BEGIN SELECT * FROM sample_bytes('a','k',0,1); END;",
         ] {
-            let invalid =
-                ReadOnlySandbox::from_surface(&path, false, surface(&sample).with_temp_view(ddl));
+            let surface = QuerySurface::builder()
+                .public_table_function(sample.clone())
+                .private_views(ddl)
+                .build()?;
+            let invalid = ReadOnlySandbox::from_surface(&path, false, surface);
             assert!(invalid.tables(&opts).await.is_err(), "{ddl}");
         }
+        assert!(QuerySurface::builder()
+            .public_table_function(sample.clone())
+            .private_views("CREATE TEMP TRIGGER bad AFTER INSERT ON chunks BEGIN SELECT * FROM sample_bytes('a','k',0,1); END;")
+            .build().is_err());
         for bad in [2, 3] {
             let invalid = ReadOnlySandbox::from_surface(
                 &path,
@@ -622,7 +643,9 @@ mod tests {
         let db = ReadOnlySandbox::from_surface(
             &path,
             false,
-            QuerySurface::new().with_table_function(Echo),
+            QuerySurface::builder()
+                .public_table_function(Echo)
+                .build()?,
         );
         let opts = SandboxQueryOptions::new();
         let schema = db.schema("echo_real", &opts).await?;
@@ -638,6 +661,253 @@ mod tests {
                 db.query(&sql, &SandboxBindings::None, &opts).await.is_err(),
                 "{sql}"
             );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn private_correlated_join_preserves_null_and_repeated_inputs() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("private.db");
+        let _pool = fixture(&path).await?;
+        let surface = QuerySurface::builder()
+            .private_table(
+                "CREATE TEMP TABLE source (idx INTEGER PRIMARY KEY, x REAL) STRICT",
+                |_, _, rows| {
+                    Box::pin(async move {
+                        let value = Value::Double {
+                            value: 1.25,
+                            type_info: None,
+                        };
+                        for (idx, x) in [
+                            (1_i64, value.clone()),
+                            (2, Value::Null { type_info: None }),
+                            (3, value),
+                        ] {
+                            rows.push(vec![idx.encode().map_err(|_| denied())?, x])?;
+                        }
+                        Ok(())
+                    })
+                },
+            )
+            .private_table_function(Echo)
+            .private_views(
+                "CREATE TEMP VIEW helper AS
+                SELECT idx, answer FROM source CROSS JOIN echo_real(x)",
+            )
+            .public_views("CREATE TEMP VIEW visible AS SELECT * FROM helper")
+            .build()?;
+        let db = ReadOnlySandbox::from_surface(&path, false, surface);
+        let opts = SandboxQueryOptions::new();
+        assert!(!db.allowed_table_functions().contains(&"echo_real"));
+        let selection = db.selection(&opts).await?;
+        assert_eq!(selection.function_kind("echo_real"), "unknown");
+        assert!(selection.base_tables().is_empty());
+        let session = db.read_session(&opts).await?;
+        let tables = session.tables().await?;
+        assert_eq!(tables.len(), 1);
+        assert_eq!(tables[0].name, "visible");
+        let inventory = session.inventory().await?;
+        assert_eq!(inventory.relations.len(), 1);
+        assert_eq!(inventory.relations[0].name, "visible");
+        assert!(inventory.functions.iter().all(|f| f.name != "echo_real"));
+        assert!(!inventory.schema_sql().contains("echo_real"));
+        let none = SandboxBindings::None;
+        for _ in 0..2 {
+            let rows = session
+                .query("SELECT * FROM visible ORDER BY idx", &none)
+                .await?
+                .rows;
+            assert_eq!(rows.len(), 3);
+            assert_eq!(rows[0][1].double()?, 1.25);
+            assert!(rows[1][1].is_null());
+            assert_eq!(rows[2][1].double()?, 1.25);
+        }
+        session.close().await?;
+        for sql in [
+            "SELECT * FROM echo_real(1.25)",
+            "SELECT count(*) FROM echo_real(NULL)",
+            "SELECT * FROM source",
+            "SELECT * FROM helper",
+        ] {
+            assert!(db.query(sql, &none, &opts).await.is_err(), "{sql}");
+        }
+        Ok(())
+    }
+
+    fn private_samples(sample: Sample, source: &str) -> Result<QuerySurface> {
+        QuerySurface::builder()
+            .private_table_function(sample)
+            .private_views(format!(
+                "CREATE TEMP VIEW helper AS
+                WITH source(id, lo) AS (VALUES {source})
+                SELECT id, start_byte, bytes FROM source
+                LEFT JOIN sample_bytes(id, 'k', lo, 9) ON true"
+            ))
+            .public_views("CREATE TEMP VIEW visible AS SELECT * FROM helper")
+            .build()
+    }
+
+    #[tokio::test]
+    async fn private_scans_stop_at_limit_and_fail_on_bad_inputs() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("left.db");
+        let _pool = fixture(&path).await?;
+        let sample = Sample::default();
+        let surface = private_samples(sample.clone(), "('a',0),('b',6),('a',0)")?;
+        let db = ReadOnlySandbox::from_surface(&path, false, surface);
+        let opts = SandboxQueryOptions::new();
+        let none = SandboxBindings::None;
+        assert_eq!(db.selection(&opts).await?.base_tables(), ["chunks"]);
+        assert_eq!(sample.opens.load(Ordering::Relaxed), 0);
+        let rows = db
+            .query("SELECT * FROM visible LIMIT 1", &none, &opts)
+            .await?
+            .rows;
+        assert_eq!(rows[0][2].blob()?, b"abc");
+        assert_eq!(sample.reads.load(Ordering::Relaxed), 1);
+        let rows = db.query("SELECT * FROM visible", &none, &opts).await?.rows;
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[2][0].text()?, "b");
+        assert!(rows[2][1].is_null() && rows[2][2].is_null());
+        assert_eq!(rows[4][2].blob()?, b"def");
+        assert_eq!(
+            db.query("SELECT count(*) FROM visible", &none, &opts)
+                .await?
+                .rows[0][0]
+                .int64()?,
+            5
+        );
+        for second in ["NULL", "'0'", "1.25", "-1"] {
+            let surface = private_samples(sample.clone(), &format!("('a',0),('b',{second})"))?;
+            let db = ReadOnlySandbox::from_surface(&path, false, surface);
+            // A failed rescan invalidates the statement, including prior rows.
+            assert!(
+                db.query("SELECT * FROM visible", &none, &opts)
+                    .await
+                    .is_err(),
+                "{second}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn private_scans_observe_cancellation_and_cumulative_budget() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("budget.db");
+        let _pool = fixture(&path).await?;
+        let token = SandboxCancellation::new();
+        let source = "('a',0),('b',0)";
+        let surface = private_samples(
+            Sample {
+                cancel: Some(token.clone()),
+                ..Sample::default()
+            },
+            source,
+        )?;
+        let db = ReadOnlySandbox::from_surface(&path, false, surface);
+        let opts = SandboxQueryOptions::new();
+        let sql = "SELECT * FROM visible";
+        let none = SandboxBindings::None;
+        assert!(matches!(
+            db.query(sql, &none, &opts.clone().cancellation(token))
+                .await,
+            Err(Error::Sandbox(SandboxError::Cancelled))
+        ));
+        let surface = private_samples(Sample::default(), source)?;
+        let db = ReadOnlySandbox::from_surface(&path, false, surface);
+        let limited = opts.work_limits(SandboxWorkLimits {
+            input_bytes: 1,
+            ..SandboxWorkLimits::default()
+        });
+        let result = db.query(sql, &none, &limited).await;
+        assert!(
+            matches!(
+                result,
+                Err(Error::Sandbox(SandboxError::Work(WorkResource::InputBytes)))
+            ),
+            "{result:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_own_private_views_can_use_a_private_table_function() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("declarations.db");
+        let _pool = fixture(&path).await?;
+        assert!(
+            QuerySurface::builder()
+                .private_table_function(Echo)
+                .private_views("CREATE TEMP VIEW ECHO_REAL AS SELECT 1 AS x")
+                .build()
+                .is_err()
+        );
+        let public = QuerySurface::builder()
+            .private_table_function(Echo)
+            .public_views("CREATE TEMP VIEW bad AS SELECT * FROM echo_real(1.25)")
+            .build()?;
+        let owner = QuerySurface::builder()
+            .private_table_function(Echo)
+            .public_views("CREATE TEMP VIEW visible AS SELECT 1 AS x")
+            .build()?;
+        let other = QuerySurface::builder()
+            .private_views("CREATE TEMP VIEW helper AS SELECT * FROM echo_real(1.25)")
+            .public_views("CREATE TEMP VIEW bad AS SELECT * FROM helper")
+            .build()?;
+        let opts = SandboxQueryOptions::new();
+        for invalid in [public, QuerySurface::union([&owner, &other])?] {
+            let db = ReadOnlySandbox::from_surface(&path, false, invalid);
+            assert!(db.tables(&opts).await.is_err());
+        }
+        let valid = QuerySurface::builder()
+            .private_table_function(Sample::default())
+            .private_views("CREATE TEMP VIEW helper AS SELECT * FROM sample_bytes('a','k',0,1)")
+            .public_views(
+                "CREATE TEMP VIEW other AS SELECT * FROM helper;
+                           CREATE TEMP VIEW visible AS SELECT 1 AS x",
+            )
+            .build()?;
+        assert!(valid.select(&["sample_bytes"]).is_err());
+        let narrow = valid.select(&["visible"])?;
+        let db = ReadOnlySandbox::from_surface(&path, false, narrow);
+        assert!(db.selection(&opts).await?.base_tables().is_empty());
+        let rows = db
+            .query("SELECT x FROM visible", &SandboxBindings::None, &opts)
+            .await?
+            .rows;
+        assert_eq!(rows[0][0].int64()?, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn private_lookups_stay_within_module_ownership() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("owners.db");
+        let registry = musq::Database::open(&path, musq::DatabaseOptions::new()).await?;
+        registry.close().await?;
+        let pool = fixture(&path).await?;
+        query(
+            "INSERT INTO _musq_modules(module_id,table_prefix,schema_version,installed_at)
+               VALUES('one','ch',1,'now'),('two','other_',1,'now')",
+        )
+        .execute(&pool)
+        .await?;
+        let opts = SandboxQueryOptions::new();
+        for (id, prefix) in [("one", "ch"), ("two", "other_")] {
+            let surface = QuerySurface::builder()
+                .module(id, prefix, 1)
+                .private_table_function(Sample::default())
+                .private_views("CREATE TEMP VIEW helper AS SELECT * FROM sample_bytes('a','k',0,1)")
+                .public_views("CREATE TEMP VIEW visible AS SELECT * FROM helper")
+                .build()?;
+            let db = ReadOnlySandbox::from_surface(&path, false, surface);
+            if id == "one" {
+                assert_eq!(db.selection(&opts).await?.base_tables(), ["chunks"]);
+            } else {
+                assert!(db.selection(&opts).await.is_err());
+            }
         }
         Ok(())
     }

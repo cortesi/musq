@@ -730,7 +730,7 @@ impl ReadOnlySandbox {
         BUILTIN_ALLOWED_TABLE_FUNCTIONS
             .iter()
             .copied()
-            .chain(self.surface.tables.iter().map(|d| d.signature.name))
+            .chain(self.surface.public_tables().map(|d| d.signature.name))
             .collect()
     }
 
@@ -1230,7 +1230,7 @@ impl AuthorizerPolicy {
                 Pass::Names => None,
                 Pass::Run(access) => Some(access),
             },
-            signatures: surface.tables.iter().map(|d| d.signature).collect(),
+            signatures: surface.public_tables().map(|d| d.signature).collect(),
             allowed_views,
             allowed_functions,
             cte_names,
@@ -1507,7 +1507,11 @@ async fn read_surface_names(
     surface: &QuerySurface,
 ) -> Result<SandboxSchemaNames> {
     let private = private::load(conn, surface).await?;
-    if surface.tables.is_empty() {
+    if surface
+        .declarations
+        .iter()
+        .all(|d| d.table_functions.is_empty())
+    {
         let surface = surface.clone();
         return conn
             .worker

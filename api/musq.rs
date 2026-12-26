@@ -3154,11 +3154,6 @@ impl QuerySurface {
     where
         F: 'static + Fn(&[Value], &SandboxWork) -> crate::Result<Value> + Send + Sync;
 
-    /// Expose a trusted table function. Select it by its public relation
-    /// name. Each sandbox connection registers only the selected functions.
-    #[must_use]
-    pub fn with_table_function(self, host: impl TableFunction) -> Self;
-
     /// Add a `CREATE TEMP VIEW ...` DDL script.
     #[must_use]
     pub fn with_temp_view(self, ddl: impl Into<String>) -> Self;
@@ -3204,6 +3199,10 @@ impl QuerySurfaceBuilder {
                 &'a mut PrivateRows,
             ) -> BoxFuture<'a, crate::Result<()>>;
 
+    /// Allow only this declaration's private views to invoke the table
+    /// function.
+    pub fn private_table_function(self, host: impl TableFunction) -> Self;
+
     /// Install private TEMP views that may access this owner's storage.
     pub fn private_views(self, ddl: impl Into<String>) -> Self;
 
@@ -3231,6 +3230,9 @@ impl QuerySurfaceBuilder {
                 &'a str,
                 &'a SandboxWork,
             ) -> BoxFuture<'a, crate::Result<()>>;
+
+    /// Expose a table function directly to callers by its relation name.
+    pub fn public_table_function(self, host: impl TableFunction) -> Self;
 
     /// Publish all TEMP views in this block. Use private helpers for storage
     /// reads.

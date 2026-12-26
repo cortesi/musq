@@ -19,7 +19,10 @@ use crate::{
         catalog::table::Kind,
         surface::{Declaration, metadata},
     },
-    sqlite::{connection::worker::WorkerSession, table::Module as TableModule},
+    sqlite::{
+        connection::worker::WorkerSession,
+        table::{Definition, Module as TableModule},
+    },
 };
 
 /// Host-only identity of a resolved selection. Compare privately across opens.
@@ -96,6 +99,14 @@ impl Selection {
         })
     }
 
+    /// Record the schema version for a reachable function or view.
+    fn add_owner(&mut self, d: &Declaration) {
+        if let Some(owner) = &d.owner {
+            self.modules
+                .insert((owner.id.clone(), owner.prefix.clone(), owner.version));
+        }
+    }
+
     /// Count the output columns that SQLite reported during view validation.
     pub(super) fn view_column_count(&self, name: &str) -> Result<usize> {
         self.views
@@ -165,6 +176,18 @@ impl Access {
         column: Option<&str>,
         context: Option<&str>,
     ) -> bool {
+        // SQLite omits the schema and accessor for count(*) on a flattened
+        // table function. The names pass has already checked caller SQL.
+        if db.is_none()
+            && column == Some("")
+            && self
+                .selection
+                .signatures
+                .iter()
+                .any(|s| s.name.eq_ignore_ascii_case(table))
+        {
+            return true;
+        }
         let key = (db.unwrap_or("temp").to_owned(), table.to_ascii_lowercase());
         let Some(contexts) = self.reads.get(&key) else {
             return false;
@@ -244,7 +267,13 @@ fn install_sync(
         .unwrap_or_else(PoisonError::into_inner)
         .clone();
     for (index, d) in declarations.iter().enumerate() {
-        for name in d.exports.iter().chain(&d.provides) {
+        for func in &d.table_functions {
+            if map.contains_key(&func.signature.name.to_ascii_lowercase()) {
+                return Err(rejected(SandboxRejection::Surface));
+            }
+        }
+        let projections = d.projections.iter().map(|(name, _)| name);
+        for name in d.public_views.iter().chain(projections).chain(&d.provides) {
             if map.get(&name.to_ascii_lowercase()) != Some(&index) {
                 return Err(rejected(SandboxRejection::Surface));
             }
@@ -398,6 +427,16 @@ struct Graph<'a> {
 }
 
 impl Graph<'_> {
+    /// Find the single declaration that registered this relation.
+    fn table_function(&self, name: &str) -> Option<(usize, &Definition)> {
+        self.modules.iter().enumerate().find_map(|(owner, d)| {
+            d.table_functions
+                .iter()
+                .find(|f| f.signature.name.eq_ignore_ascii_case(name))
+                .map(|f| (owner, f))
+        })
+    }
+
     /// Validate each edge independently, including edges outside the roots.
     fn check(&self, name: &str, reads: &Reads) -> Result<()> {
         let Some(index) = self.views.get(name) else {
@@ -411,6 +450,12 @@ impl Graph<'_> {
             .find(|(n, _)| n.eq_ignore_ascii_case(name));
         for (db, table, _) in &reads.tables {
             if is_builtin_table_function(table) {
+                continue;
+            }
+            if let Some((owner, function)) = self.table_function(table) {
+                if owner != *index || function.public || public || projection.is_some() {
+                    return Err(rejected(SandboxRejection::Surface));
+                }
                 continue;
             }
             if db == "main" {
@@ -469,6 +514,14 @@ impl Graph<'_> {
         selection.names = names.to_vec();
         selection.functions.extend(self.public.iter().cloned());
         while let Some(name) = pending.pop() {
+            if let Some((owner, f)) = self.table_function(&name) {
+                if !f.public {
+                    return Err(rejected(SandboxRejection::Surface));
+                }
+                selection.signatures.push(f.signature);
+                selection.add_owner(self.modules[owner]);
+                continue;
+            }
             if !seen.insert(name.clone()) {
                 continue;
             }
@@ -477,16 +530,17 @@ impl Graph<'_> {
                 .get(&name)
                 .ok_or_else(|| rejected(SandboxRejection::Surface))?;
             let d = self.modules[self.views[&name]];
-            if let Some(owner) = &d.owner {
-                selection
-                    .modules
-                    .insert((owner.id.clone(), owner.prefix.clone(), owner.version));
-            }
+            selection.add_owner(d);
             for (db, table, ctx) in &reads.tables {
                 if is_builtin_table_function(table) {
                     continue;
                 }
-                let schema = if db == "main" {
+                let schema = if let Some((_, f)) = self.table_function(table) {
+                    if !selection.signatures.contains(&f.signature) {
+                        selection.signatures.push(f.signature);
+                    }
+                    "main"
+                } else if db == "main" {
                     tables.insert(table.clone());
                     "main"
                 } else if self.views.contains_key(table) {
@@ -521,6 +575,11 @@ impl Graph<'_> {
                         selection.values.insert(func.clone(), Bound::new(value)?);
                     }
                 }
+            }
+        }
+        for signature in &selection.signatures {
+            for lookup in signature.lookups {
+                tables.extend(lookup.tables.iter().map(|t| t.to_ascii_lowercase()));
             }
         }
         selection.tables = tables.into_iter().collect();
@@ -621,17 +680,12 @@ fn registry_sync(session: &mut WorkerSession) -> Result<Registry> {
 /// Validate all declared relations over stubs. The second prepare under the
 /// run authorizer checks the same dependencies after the real views return.
 pub(super) async fn validate(conn: &Connection, selected: &QuerySurface) -> Result<Access> {
-    if selected.tables.is_empty() {
-        return validate_views(conn, selected).await;
-    }
-    // Resolve every trusted view before the modules even exist. This also
-    // rejects indirect dependencies through another host view.
-    let mut views = selected.clone();
-    views
-        .allowed_views
-        .retain(|n| selected.table_signature(n).is_none());
-    let mut access = validate_views(conn, &views).await?;
-    access.selection.names.clone_from(&selected.allowed_views);
+    // Register first so SQLite can resolve and record correlated calls in
+    // private view bodies. Only reachable signatures survive validation.
+    let catalog = selected
+        .catalog
+        .as_deref()
+        .ok_or_else(|| rejected(SandboxRejection::Surface))?;
     let mut names = BTreeSet::new();
     let mut physical = BTreeSet::new();
     for row in query("PRAGMA table_list").fetch_all(conn).await? {
@@ -653,54 +707,59 @@ pub(super) async fn validate(conn: &Connection, selected: &QuerySurface) -> Resu
     {
         return Err(rejected(SandboxRejection::Surface));
     }
-    for d in &selected.tables {
-        let sig = d.signature;
-        let mut columns = BTreeSet::new();
-        if !contains_ascii_ci(&selected.allowed_views, sig.name)
-            || !identifier(sig.name)
-            || is_forbidden_catalog_table(sig.name)
-            || !names.insert(sig.name.to_ascii_lowercase())
-            || !(1..=16).contains(&sig.inputs.len())
-            || !(1..=31).contains(&sig.columns.len())
-            || sig
-                .columns
-                .iter()
-                .chain(sig.inputs)
-                .any(|c| !identifier(c.name) || !columns.insert(c.name.to_ascii_lowercase()))
-        {
-            return Err(rejected(SandboxRejection::Surface));
-        }
-        for lookup in sig.lookups {
-            for table in lookup.tables {
-                if is_forbidden_catalog_table(table)
-                    || !physical.contains(&table.to_ascii_lowercase())
-                {
-                    return Err(rejected(SandboxRejection::Surface));
-                }
-                access.selection.tables.push(table.to_ascii_lowercase());
+    for declaration in active(selected) {
+        for d in &declaration.table_functions {
+            let sig = d.signature;
+            let mut columns = BTreeSet::new();
+            if !identifier(sig.name)
+                || is_forbidden_catalog_table(sig.name)
+                || !names.insert(sig.name.to_ascii_lowercase())
+                || !(1..=16).contains(&sig.inputs.len())
+                || !(1..=31).contains(&sig.columns.len())
+                || sig
+                    .columns
+                    .iter()
+                    .chain(sig.inputs)
+                    .any(|c| !identifier(c.name) || !columns.insert(c.name.to_ascii_lowercase()))
+            {
+                return Err(rejected(SandboxRejection::Surface));
             }
-        }
-        access.selection.signatures.push(sig);
-        access
-            .selection
-            .kinds
-            .insert(sig.name.to_ascii_lowercase(), "table_function");
-        conn.worker
-            .register_table(TableModule {
-                definition: d.clone(),
-                work: conn.sandbox_work()?,
-            })
+            for lookup in sig.lookups {
+                for table in lookup.tables {
+                    if is_forbidden_catalog_table(table)
+                        || !physical.contains(&table.to_ascii_lowercase())
+                        || declaration
+                            .owner
+                            .as_ref()
+                            .is_some_and(|owner| catalog.owner(table) != Some(owner.id.as_str()))
+                    {
+                        return Err(rejected(SandboxRejection::Surface));
+                    }
+                }
+            }
+            conn.worker
+                .register_table(TableModule {
+                    definition: d.clone(),
+                    work: conn.sandbox_work()?,
+                })
+                .await?;
+            // Establish the declaration before SQLite installs the caller
+            // policy.
+            query(&format!(
+                "PRAGMA main.table_info({})",
+                crate::quote_identifier(sig.name)
+            ))
+            .fetch_all(conn)
             .await?;
-        // Establish the declaration before SQLite installs the caller policy.
-        query(&format!(
-            "PRAGMA main.table_info({})",
-            crate::quote_identifier(sig.name)
-        ))
-        .fetch_all(conn)
-        .await?;
+        }
     }
-    access.selection.tables.sort();
-    access.selection.tables.dedup();
+    let mut access = validate_views(conn, selected).await?;
+    for function in selected.public_tables() {
+        access.selection.kinds.insert(
+            function.signature.name.to_ascii_lowercase(),
+            "table_function",
+        );
+    }
     Ok(access)
 }
 
