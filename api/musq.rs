@@ -3091,6 +3091,10 @@ impl QuerySurface {
     /// unchanged. Omit this call to select every public relation.
     pub fn select(&self, names: &[&str]) -> crate::Result<Self>;
 
+    /// Check all declarations and the selected interface on fresh pinned
+    /// readers. Only trusted host code should inspect errors from this method.
+    pub async fn validate(&self, db: &Database) -> Result<(), SurfaceDiagnostic>;
+
     /// Return the host-supplied description for `view`, if present.
     #[must_use]
     pub fn view_description(&self, view: &str) -> Option<&str>;
@@ -3457,6 +3461,12 @@ impl ReadOnlySandbox {
         &self,
         options: &SandboxQueryOptions,
     ) -> crate::Result<Vec<SandboxTableInfo>>;
+
+    /// Check the full declaration, then its selected public interface when
+    /// narrowed. Run the same loader and SQLite checks as an ordinary reader.
+    /// Diagnostics can reveal private schema details. Never return them to
+    /// users of the sandbox.
+    pub async fn validate(&self, options: &SandboxQueryOptions) -> Result<(), SurfaceDiagnostic>;
 }
 
 /// Serialized reads on one pinned snapshot. The session owns the idle
@@ -4518,6 +4528,24 @@ impl StorageReport {
     /// pointer map pages that belong to neither a tree nor the freelist.
     pub async fn read(tx: &mut Transaction<&mut Connection>) -> crate::Result<Self>;
 }
+
+/// A declaration error for a trusted application. The cause can identify
+/// private tables or functions. Keep this separate from caller-facing results.
+#[derive(Clone, Debug, Display, Eq, PartialEq, std::error::Error)]
+pub struct SurfaceDiagnostic {
+    /// The offending relation or function, when known.
+    pub declaration: Option<String>,
+    /// One-based line within the original declaration block.
+    pub line: Option<usize>,
+    /// One-based character position on that line.
+    pub column: Option<usize>,
+    /// The dependency or documentation directive that failed.
+    pub dependency: Option<String>,
+    /// The underlying cause, including SQLite's original diagnostic.
+    pub message: String,
+}
+
+impl From<Error> for SurfaceDiagnostic {}
 
 /// The permitted schema and callable functions for one pinned selection.
 #[derive(Clone, Eq, Hash, PartialEq)]

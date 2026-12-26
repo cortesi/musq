@@ -33,7 +33,7 @@ pub use self::{
         JoinCardinality, ReadOnlySandbox, ReadSession, SandboxColumnInfo, SandboxFunctionInfo,
         SandboxJoin, SandboxQueryOptions, SandboxQueryResult, SandboxTableInfo, SandboxTableSchema,
         SearchCorpus, SearchFragments, SearchPage, SearchSource, SearchTokenizer, Selection,
-        SurfaceInventory, WritableSandbox, fleet_query, fleet_query_pinned,
+        SurfaceDiagnostic, SurfaceInventory, WritableSandbox, fleet_query, fleet_query_pinned,
         validate_single_statement,
     },
     storage::{StorageReport, TreeKind, TreeStorage},

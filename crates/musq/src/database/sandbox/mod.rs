@@ -2,7 +2,8 @@
 
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, PoisonError},
+    result::Result as StdResult,
+    sync::{Arc, Mutex, OnceLock, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -28,6 +29,8 @@ use crate::{
 
 /// Checked declaration installation and recording authorizer.
 mod declarations;
+mod diagnostics;
+pub use diagnostics::SurfaceDiagnostic;
 /// Public facts for selected projections.
 mod facts;
 mod private;
@@ -491,6 +494,33 @@ pub struct ReadOnlySandbox {
 }
 
 impl ReadOnlySandbox {
+    /// Check the full declaration, then its selected public interface when
+    /// narrowed. Run the same loader and SQLite checks as an ordinary reader.
+    /// Diagnostics can reveal private schema details. Never return them to
+    /// users of the sandbox.
+    pub async fn validate(
+        &self,
+        options: &SandboxQueryOptions,
+    ) -> StdResult<(), SurfaceDiagnostic> {
+        let diagnostic = Arc::new(OnceLock::new());
+        let error = |e| {
+            diagnostic
+                .get()
+                .cloned()
+                .unwrap_or_else(|| SurfaceDiagnostic::from(e))
+        };
+        let (_, narrowed) = self
+            .inspect_selection(options, Some(diagnostic.clone()), true)
+            .await
+            .map_err(error)?;
+        if narrowed {
+            self.inspect_selection(options, Some(diagnostic.clone()), false)
+                .await
+                .map_err(error)?;
+        }
+        Ok(())
+    }
+
     /// Build and search a fresh private index on a dedicated read-only
     /// snapshot. Bind `terms` as an FTS5 MATCH expression. The host quotes
     /// literal words. `offset` skips ranked hits. Result limits apply to the
@@ -527,9 +557,14 @@ impl ReadOnlySandbox {
 
     /// Select exactly the given registered modules of `db`.
     pub fn new(db: &Database, modules: &[&str]) -> Result<Self> {
+        Self::for_database(db, db.query_surface(modules)?)
+    }
+
+    /// Keep the host guard alive across validation and ordinary queries.
+    pub(super) fn for_database(db: &Database, surface: QuerySurface) -> Result<Self> {
         let pinned = PinnedFile::pin_path(db.path(), db.is_immutable())
             .map_err(|_| Error::Sandbox(SandboxError::TargetChanged))?;
-        let surface = db.query_surface(modules)?;
+
         Ok(Self {
             guard: db.0.guard.clone(),
             path: pinned.canonical_path().to_path_buf(),
@@ -675,6 +710,19 @@ impl ReadOnlySandbox {
     /// Resolve the selection with the same checks as a query. The descriptor
     /// identifies permissions, not the database instance or its content.
     pub async fn selection(&self, options: &SandboxQueryOptions) -> Result<Selection> {
+        self.inspect_selection(options, None, false)
+            .await
+            .map(|(s, _)| s)
+            .map_err(|err| redact_sqlite(err, SandboxStage::Setup, None))
+    }
+
+    /// Use the same pinned reader for host validation and caller setup.
+    async fn inspect_selection(
+        &self,
+        options: &SandboxQueryOptions,
+        diagnostic: Option<Arc<OnceLock<SurfaceDiagnostic>>>,
+        full: bool,
+    ) -> Result<(Selection, bool)> {
         let work = SandboxWork::new(options);
         work.run(async {
             let deadline = QueryDeadline {
@@ -683,16 +731,21 @@ impl ReadOnlySandbox {
             };
             let mut conn = self.open_pinned(options, &work).await?;
             let outcome = async {
-                let surface = self.surface.resolve(&conn).await?;
+                let mut surface = if diagnostic.is_some() {
+                    self.surface.resolve_for_host(&conn).await?
+                } else {
+                    self.surface.resolve(&conn).await?
+                };
+                surface.diagnostic = diagnostic;
+                let expanded = full && surface.expand_for_validation();
                 let schema = open_query_surface(&mut conn, &surface, "", deadline).await?;
-                Ok(schema.access.selection.clone())
+                Ok((schema.access.selection.clone(), expanded))
             }
             .await;
             conn.close().await?;
             outcome
         })
         .await
-        .map_err(|err| redact_sqlite(err, SandboxStage::Setup, None))
     }
 
     /// Return the target database path (canonicalized when pinned at

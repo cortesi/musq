@@ -98,9 +98,9 @@ pub use crate::{
         SandboxColumnInfo, SandboxFunctionInfo, SandboxJoin, SandboxPrepareHook,
         SandboxQueryOptions, SandboxQueryResult, SandboxTableInfo, SandboxTableSchema,
         SchemaCatalog, Scope, SearchCorpus, SearchFragments, SearchPage, SearchSource,
-        SearchTokenizer, Selection, StorageReport, SurfaceInventory, TableBuilder, TreeKind,
-        TreeStorage, ViewMetadata, WritableSandbox, ensure_no_live_wal, fleet_query,
-        fleet_query_pinned, validate_single_statement,
+        SearchTokenizer, Selection, StorageReport, SurfaceDiagnostic, SurfaceInventory,
+        TableBuilder, TreeKind, TreeStorage, ViewMetadata, WritableSandbox, ensure_no_live_wal,
+        fleet_query, fleet_query_pinned, validate_single_statement,
     },
     encode::Null,
     error::{

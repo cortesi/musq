@@ -13,7 +13,7 @@ pub(in crate::database) struct Location(usize, usize);
 
 impl Location {
     /// Count source characters, including quoted non-ASCII names.
-    fn at(sql: &str, start: usize) -> Self {
+    pub(super) fn at(sql: &str, start: usize) -> Self {
         let before = &sql[..start];
         Self(
             before.matches('\n').count() + 1,
@@ -26,6 +26,11 @@ impl Location {
                 + 1,
         )
     }
+    /// Programmatic declarations do not have a source position.
+    pub(super) fn coordinates(self) -> Option<(usize, usize)> {
+        (self.0 != 0).then_some((self.0, self.1))
+    }
+
     /// Trusted declaration failure.
     fn error(self, message: &str) -> Error {
         if self.0 == 0 {
@@ -138,25 +143,39 @@ pub(in crate::database) fn validate(
 ) -> Result<()> {
     for (name, meta) in &surface.view_metadata {
         let Some(columns) = shapes.get(name) else {
+            if surface.diagnostic.is_some()
+                && !surface
+                    .allowed_views
+                    .iter()
+                    .any(|v| v.eq_ignore_ascii_case(name))
+            {
+                return Err(surface.diagnose(name, None, None, "unknown documented view"));
+            }
             continue;
+        };
+        let issue = |location: Location, dependency: &str, reason: &str| {
+            let source = location.coordinates();
+            surface.diagnose(name, source, Some(dependency), reason)
         };
         for (i, (loc, _)) in &meta.positions {
             let column = columns
                 .get(*i)
-                .ok_or_else(|| loc.error("column comment out of range"))?;
+                .ok_or_else(|| issue(*loc, "column comment", "column comment out of range"))?;
             if meta.columns.contains_key(&column.to_ascii_lowercase()) {
-                return Err(loc.error("duplicate column description"));
+                return Err(issue(*loc, column, "duplicate column description"));
             }
         }
         let present = |name: &str| columns.iter().any(|c| c.eq_ignore_ascii_case(name));
-        if meta.columns.keys().any(|k| !present(k)) {
-            return Err(Error::Configuration(format!(
-                "unknown documented column on {name}"
-            )));
+        if let Some(column) = meta.columns.keys().find(|k| !present(k)) {
+            return Err(issue(
+                Location::default(),
+                column,
+                "unknown documented column",
+            ));
         }
         for (i, key) in meta.keys.iter().enumerate() {
-            if !key.iter().all(|k| present(k)) {
-                return Err(meta.key_locations[i].error("unknown key column"));
+            if let Some(column) = key.iter().find(|k| !present(k)) {
+                return Err(issue(meta.key_locations[i], column, "unknown @key column"));
             }
         }
         for (i, join) in meta.joins.iter().enumerate() {
@@ -169,15 +188,27 @@ pub(in crate::database) fn validate(
                     .declarations
                     .iter()
                     .any(|d| d.exports.iter().any(|r| r.eq_ignore_ascii_case(&target)));
-            if !known
-                || join.columns.iter().any(|(a, b)| {
-                    !present(a)
-                        || shapes
-                            .get(&target)
-                            .is_some_and(|cols| !cols.iter().any(|c| c.eq_ignore_ascii_case(b)))
-                })
-            {
-                return Err(meta.join_locations[i].error("unknown join endpoint"));
+            if !known {
+                return Err(issue(meta.join_locations[i], &target, "unknown @join view"));
+            }
+            for (a, b) in &join.columns {
+                if !present(a) {
+                    return Err(issue(
+                        meta.join_locations[i],
+                        a,
+                        "unknown @join source column",
+                    ));
+                }
+                if shapes
+                    .get(&target)
+                    .is_some_and(|cols| !cols.iter().any(|c| c.eq_ignore_ascii_case(b)))
+                {
+                    return Err(issue(
+                        meta.join_locations[i],
+                        &format!("{target}.{b}"),
+                        "unknown @join target column",
+                    ));
+                }
             }
         }
     }

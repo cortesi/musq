@@ -392,7 +392,11 @@ fn record_all_sync(
 }
 
 /// Validate module identities and versions against the pinned inventory.
-fn check_owners(catalog: &SchemaCatalog, declarations: &[&Declaration]) -> Result<()> {
+fn check_owners(
+    surface: &QuerySurface,
+    catalog: &SchemaCatalog,
+    declarations: &[&Declaration],
+) -> Result<()> {
     let mut seen = BTreeSet::new();
     for d in declarations {
         let Some(owner) = &d.owner else {
@@ -406,7 +410,7 @@ fn check_owners(catalog: &SchemaCatalog, declarations: &[&Declaration]) -> Resul
                 record.table_prefix == owner.prefix && record.schema_version == owner.version
             })
         {
-            return Err(rejected(SandboxRejection::Surface));
+            return Err(surface.diagnose(&owner.id,None,None,"module missing, repeated, or inconsistent with its registered prefix or schema version"));
         }
     }
     Ok(())
@@ -414,6 +418,8 @@ fn check_owners(catalog: &SchemaCatalog, declarations: &[&Declaration]) -> Resul
 
 /// Dependencies of each actual view. No edge comes from a search of SQL text.
 struct Graph<'a> {
+    /// The trusted host can ask for the first dependency failure.
+    surface: &'a QuerySurface,
     /// Module declarations in installation order.
     modules: &'a [&'a Declaration],
     /// SQLite TEMP view name to declaration index.
@@ -449,34 +455,35 @@ impl Graph<'_> {
             .iter()
             .find(|(n, _)| n.eq_ignore_ascii_case(name));
         for (db, table, _) in &reads.tables {
+            let deny = |reason| self.surface.diagnose(name, None, Some(table), reason);
             if is_builtin_table_function(table) {
                 continue;
             }
             if let Some((owner, function)) = self.table_function(table) {
                 if owner != *index || function.public || public || projection.is_some() {
-                    return Err(rejected(SandboxRejection::Surface));
+                    return Err(deny("view cannot call this table function"));
                 }
                 continue;
             }
             if db == "main" {
                 if public || projection.is_some_and(|(n, _)| !n.eq_ignore_ascii_case(table)) {
-                    return Err(rejected(SandboxRejection::Surface));
+                    return Err(deny("use a private helper to read storage"));
                 }
                 if let Some(catalog) = &self.catalog {
                     if !catalog.tables.iter().any(|(name, info)| {
                         name.eq_ignore_ascii_case(table) && info.kind == Kind::Table
                     }) {
-                        return Err(rejected(SandboxRejection::Surface));
+                        return Err(deny("missing storage table"));
                     }
                     if let Some(owner) = &d.owner
                         && catalog.owner(table) != Some(owner.id.as_str())
                     {
-                        return Err(rejected(SandboxRejection::Surface));
+                        return Err(deny("storage belongs to another module"));
                     }
                 }
             } else if let Some(target) = self.views.get(table) {
                 if projection.is_some() || (target != index && !contains_ascii_ci(&d.uses, table)) {
-                    return Err(rejected(SandboxRejection::Surface));
+                    return Err(deny("undeclared relation dependency"));
                 }
             } else if d
                 .private_tables
@@ -484,10 +491,10 @@ impl Graph<'_> {
                 .any(|t| t.name.eq_ignore_ascii_case(table))
             {
                 if public || projection.is_some() {
-                    return Err(rejected(SandboxRejection::Surface));
+                    return Err(deny("use a private helper to read a private table"));
                 }
             } else if !db.is_empty() {
-                return Err(rejected(SandboxRejection::Surface));
+                return Err(deny("unknown relation dependency"));
             }
         }
         for (function, _) in &reads.functions {
@@ -498,7 +505,12 @@ impl Graph<'_> {
                         .iter()
                         .any(|f| f.name.eq_ignore_ascii_case(function)))
             {
-                return Err(rejected(SandboxRejection::Surface));
+                return Err(self.surface.diagnose(
+                    name,
+                    None,
+                    Some(function),
+                    "view cannot call this function",
+                ));
             }
         }
         Ok(())
@@ -722,7 +734,12 @@ pub(super) async fn validate(conn: &Connection, selected: &QuerySurface) -> Resu
                     .chain(sig.inputs)
                     .any(|c| !identifier(c.name) || !columns.insert(c.name.to_ascii_lowercase()))
             {
-                return Err(rejected(SandboxRejection::Surface));
+                return Err(selected.diagnose(
+                    sig.name,
+                    None,
+                    None,
+                    "invalid or conflicting table function signature",
+                ));
             }
             for lookup in sig.lookups {
                 for table in lookup.tables {
@@ -733,7 +750,12 @@ pub(super) async fn validate(conn: &Connection, selected: &QuerySurface) -> Resu
                             .as_ref()
                             .is_some_and(|owner| catalog.owner(table) != Some(owner.id.as_str()))
                     {
-                        return Err(rejected(SandboxRejection::Surface));
+                        return Err(selected.diagnose(
+                            sig.name,
+                            None,
+                            Some(table),
+                            "missing or unowned lookup table",
+                        ));
                     }
                 }
             }
@@ -775,6 +797,47 @@ async fn validate_views(conn: &Connection, surface: &QuerySurface) -> Result<Acc
     conn.worker
         .batch(move |session| validate_views_sync(session, &surface))
         .await
+}
+
+/// Resolve the documented columns against SQLite's actual view layout.
+fn check_shapes(
+    session: &mut WorkerSession,
+    surface: &QuerySurface,
+    shapes: &[ViewShape],
+    public: &[String],
+) -> Result<()> {
+    if let Some(view) = shapes.iter().find(|v| v.columns.is_none()) {
+        if surface.diagnostic.is_some() {
+            let sql = format!(
+                "SELECT * FROM temp.{} LIMIT 0",
+                crate::quote_identifier(&view.name)
+            );
+            if let Err(error) = session.prepare_count_sync(&sql) {
+                return Err(surface.diagnose(&view.name, None, None, error));
+            }
+        }
+        return Err(rejected(SandboxRejection::Surface));
+    }
+    let columns = shapes
+        .iter()
+        .filter_map(|v| Some((v.name.to_ascii_lowercase(), v.columns.as_deref()?)))
+        .collect();
+    metadata::validate(surface, &columns)?;
+    if surface.diagnostic.is_some() {
+        for name in surface.function_metadata.keys() {
+            if !contains_ascii_ci(public, name)
+                && surface.table_signature(name).is_none()
+                && !surface
+                    .declarations
+                    .iter()
+                    .flat_map(|d| &d.functions)
+                    .any(|f| f.public && f.name.eq_ignore_ascii_case(name))
+            {
+                return Err(surface.diagnose(name, None, None, "unknown documented function"));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Synchronous body of [`validate_views`] running directly on the worker
@@ -820,11 +883,12 @@ pub(super) fn validate_views_sync(
             .catalog
             .as_deref()
             .ok_or_else(|| rejected(SandboxRejection::Surface))?;
-        check_owners(catalog, &modules)?;
+        check_owners(surface, catalog, &modules)?;
         let views = install_sync(session, &modules)?;
         (modules, Some(catalog), views)
     };
     let mut graph = Graph {
+        surface,
         modules: &modules,
         views,
         catalog,
@@ -833,14 +897,7 @@ pub(super) fn validate_views_sync(
     };
     let before = temp_view_texts_sync(session)?;
     let shapes = view_shapes_sync(session, before)?;
-    if shapes.iter().any(|v| v.columns.is_none()) {
-        return Err(rejected(SandboxRejection::Surface));
-    }
-    let columns = shapes
-        .iter()
-        .filter_map(|v| Some((v.name.to_ascii_lowercase(), v.columns.as_deref()?)))
-        .collect();
-    metadata::validate(surface, &columns).map_err(|_| rejected(SandboxRejection::Surface))?;
+    check_shapes(session, surface, &shapes, &graph.public)?;
     // A standalone host view has no module inventory. Reject unsupported
     // virtual tables and their storage before the names pass resets SQLite's
     // schema and disconnects the modules.

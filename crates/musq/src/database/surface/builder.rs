@@ -48,6 +48,8 @@ pub(in crate::database) struct Declaration {
     pub projections: Vec<(String, Option<Vec<String>>)>,
     /// Trusted SQL scripts.
     pub scripts: Vec<String>,
+    /// Original script number and byte offset of each CREATE TEMP VIEW.
+    pub sources: BTreeMap<String, (usize, usize)>,
     /// Names of public views, excluding direct projections and table functions.
     pub public_views: Vec<String>,
     /// Session tables installed by this declaration.
@@ -288,7 +290,14 @@ impl QuerySurfaceBuilder {
     /// Use SQLite's own identifier spelling and statement validation.
     fn add_views(mut self, script: String, public: bool) -> Self {
         match view_names(&script) {
-            Ok(names) => {
+            Ok((names, offsets)) => {
+                let script_id = self.declaration.scripts.len();
+                self.declaration.sources.extend(
+                    names
+                        .iter()
+                        .zip(offsets)
+                        .map(|(name, offset)| (name.to_ascii_lowercase(), (script_id, offset))),
+                );
                 if public {
                     if let Err(error) = super::metadata::parse(&script)
                         .and_then(|docs| super::metadata::merge(&mut self.view_metadata, docs))
@@ -490,7 +499,7 @@ fn scalar(
 
 /// Check the statement prefix as well as SQLite's authorizer events. EXPLAIN
 /// emits the same events as its body but creates no view.
-fn view_names(script: &str) -> Result<Vec<String>> {
+fn view_names(script: &str) -> Result<(Vec<String>, Vec<usize>)> {
     let mut session = WorkerSession::temporary()?;
     let names = Arc::new(Mutex::new(Vec::new()));
     let capture = Arc::clone(&names);
@@ -509,7 +518,7 @@ fn view_names(script: &str) -> Result<Vec<String>> {
         AuthResult::Ok
     }))?;
     let mut first = true;
-    let mut statements = 0;
+    let mut offsets = Vec::new();
     for token in sql_tokens(script) {
         let token = token?;
         if token.text == ";" {
@@ -518,14 +527,14 @@ fn view_names(script: &str) -> Result<Vec<String>> {
             if !token.text.eq_ignore_ascii_case("create") {
                 return Err(invalid());
             }
-            statements += 1;
+            offsets.push(token.start);
             first = false;
         }
     }
     session.exec_sync(script)?;
     let names = names.lock().unwrap_or_else(PoisonError::into_inner).clone();
-    if names.is_empty() || names.len() != statements || !unique(&names) {
+    if names.is_empty() || names.len() != offsets.len() || !unique(&names) {
         return Err(invalid());
     }
-    Ok(names)
+    Ok((names, offsets))
 }

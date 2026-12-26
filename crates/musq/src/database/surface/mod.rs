@@ -2,16 +2,19 @@
 
 use std::{
     collections::BTreeMap,
-    fmt::{self, Debug, Formatter},
-    sync::Arc,
+    fmt::{self, Debug, Display, Formatter},
+    result::Result as StdResult,
+    sync::{Arc, OnceLock},
 };
 
 use futures_core::future::BoxFuture;
 
-use super::catalog::CatalogSource;
+use super::{
+    Database, ReadOnlySandbox, SandboxQueryOptions, SurfaceDiagnostic, catalog::CatalogSource,
+};
 use crate::{
-    Connection, FunctionFlags, Result, SandboxError, SandboxRejection, SandboxWork, SchemaCatalog,
-    Value, sqlite::table::Definition,
+    Connection, Error, FunctionFlags, Result, SandboxError, SandboxRejection, SandboxWork,
+    SchemaCatalog, Value, sqlite::table::Definition,
 };
 
 /// Trusted definitions grouped by module.
@@ -88,6 +91,10 @@ pub struct ViewMetadata {
 /// [`crate::ReadOnlySandbox`].
 #[derive(Clone, Default)]
 pub struct QuerySurface {
+    /// Only the host's explicit validation pass supplies this sink.
+    pub(super) diagnostic: Option<Arc<OnceLock<SurfaceDiagnostic>>>,
+    /// Metadata retained solely to validate the original declarations.
+    pub(super) hidden_metadata: BTreeMap<String, ViewMetadata>,
     /// Immutable groups of trusted declarations.
     pub(super) declarations: Vec<Arc<Declaration>>,
     /// Inventory of the active snapshot, absent on an unresolved declaration.
@@ -125,6 +132,67 @@ impl Debug for QuerySurface {
 }
 
 impl QuerySurface {
+    /// Check all declarations and the selected interface on fresh pinned
+    /// readers. Only trusted host code should inspect errors from this method.
+    pub async fn validate(&self, db: &Database) -> StdResult<(), SurfaceDiagnostic> {
+        ReadOnlySandbox::for_database(db, self.clone())?
+            .validate(&SandboxQueryOptions::new())
+            .await
+    }
+
+    /// Save the first authoring failure only during explicit validation.
+    /// Every reader still gets the same opaque rejection.
+    pub(in crate::database) fn diagnose(
+        &self,
+        name: &str,
+        location: Option<(usize, usize)>,
+        dependency: Option<&str>,
+        message: impl Display,
+    ) -> Error {
+        if let Some(diagnostic) = &self.diagnostic {
+            diagnostic.get_or_init(|| {
+                let location = location.or_else(|| self.location(name));
+                SurfaceDiagnostic {
+                    declaration: Some(name.to_owned()),
+                    line: location.map(|v| v.0),
+                    column: location.map(|v| v.1),
+                    dependency: dependency.map(str::to_owned),
+                    message: message.to_string(),
+                }
+            });
+        }
+        invalid()
+    }
+
+    /// Locate the CREATE statement by the name SQLite reported at build time.
+    fn location(&self, name: &str) -> Option<(usize, usize)> {
+        let key = name.to_ascii_lowercase();
+        self.declarations.iter().find_map(|d| {
+            let &(script, offset) = d.sources.get(&key)?;
+            metadata::Location::at(&d.scripts[script], offset).coordinates()
+        })
+    }
+
+    /// Restore only declarations that this host narrowed. This temporary
+    /// copy never becomes the caller's selection.
+    pub(super) fn expand_for_validation(&mut self) -> bool {
+        let mut changed = false;
+        for d in &self.declarations {
+            for name in &d.exports {
+                if !self
+                    .allowed_views
+                    .iter()
+                    .any(|n| n.eq_ignore_ascii_case(name))
+                {
+                    self.allowed_views.push(name.clone());
+                    changed = true;
+                }
+            }
+        }
+        self.view_metadata.append(&mut self.hidden_metadata);
+        changed
+    }
+
     /// Construct an empty [`QuerySurface`].
     #[must_use]
     pub fn new() -> Self {
@@ -186,6 +254,12 @@ impl QuerySurface {
             return Err(invalid());
         }
         let mut result = self.clone();
+        result.hidden_metadata.extend(
+            self.view_metadata
+                .iter()
+                .filter(|(key, _)| !selected.iter().any(|name| name.eq_ignore_ascii_case(key)))
+                .map(|(k, v)| (k.clone(), v.clone())),
+        );
         result.retain_views(|name| selected.iter().any(|v| v == name));
         result.allowed_views = selected;
         Ok(result)
@@ -193,6 +267,14 @@ impl QuerySurface {
 
     /// Resolve membership before any hook runs. A resolver cannot delegate.
     pub(super) async fn resolve(&self, conn: &Connection) -> Result<Self> {
+        self.resolve_for_host(conn).await.map_err(|err| match err {
+            Error::Configuration(_) => invalid(),
+            other => other,
+        })
+    }
+
+    /// Preserve errors from resolver metadata merges for explicit validation.
+    pub(super) async fn resolve_for_host(&self, conn: &Connection) -> Result<Self> {
         if self.declarations.is_empty() && self.resolvers.is_empty() {
             return Ok(self.clone());
         }
@@ -510,6 +592,7 @@ impl QuerySurface {
             metadata::merge(&mut next, other.view_metadata.clone())?;
             self.view_metadata = next;
         }
+        self.hidden_metadata.extend(other.hidden_metadata.clone());
         self.function_metadata
             .extend(other.function_metadata.clone());
         Ok(())
