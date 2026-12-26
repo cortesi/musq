@@ -17,7 +17,7 @@ use std::{
 
 use either::Either;
 use libsqlite3_sys::{sqlite3, sqlite3_backup};
-use tokio::sync::{Mutex as TokioMutex, oneshot};
+use tokio::sync::oneshot;
 
 use crate::{
     Arguments, QueryResult, Row, SandboxBindings, StatementStats, UpdateEvent,
@@ -53,7 +53,7 @@ pub struct ConnectionWorker {
     /// Shared cancellation and depth state.
     pub(crate) shared: Arc<WorkerSharedState>,
     /// Join handle for the worker thread.
-    join_handle: Arc<TokioMutex<Option<JoinHandle<()>>>>,
+    join_handle: JoinHandle<()>,
 }
 
 /// Shared state between async tasks and the worker thread.
@@ -1415,7 +1415,7 @@ impl ConnectionWorker {
         Ok(Self {
             command_tx,
             shared,
-            join_handle: Arc::new(TokioMutex::new(Some(join_handle))),
+            join_handle,
         })
     }
 
@@ -1726,31 +1726,19 @@ impl ConnectionWorker {
     ///
     /// A `WorkerCrashed` error may be returned if the thread has already
     /// stopped.
-    pub(crate) async fn shutdown(&self) -> Result<()> {
-        let join_handle = self.join_handle.lock().await.take();
+    pub(crate) async fn shutdown(self) -> Result<()> {
         let (tx, rx) = oneshot::channel();
-
-        let send_res = self
-            .command_tx
-            .send(Command::Shutdown { tx })
-            .map_err(|_| Error::WorkerCrashed);
-
-        if let Err(e) = send_res {
-            if let Some(handle) = join_handle {
-                let _join_result = handle.join();
-            }
-            return Err(e);
-        }
-
-        // wait for the response
-        let res = rx.await.map_err(|_| Error::WorkerCrashed)?;
-        res?;
-
-        if let Some(handle) = join_handle {
-            handle.join().map_err(|_| Error::WorkerCrashed)?;
-        }
-
-        Ok(())
+        // A failed rollback can stop the worker after this send succeeds.
+        // The last sender would keep the queued reply channel alive forever.
+        let sent = self.command_tx.send(Command::Shutdown { tx }).is_ok();
+        drop(self.command_tx);
+        let result = if sent {
+            rx.await.unwrap_or(Err(Error::WorkerCrashed))
+        } else {
+            Err(Error::WorkerCrashed)
+        };
+        self.join_handle.join().map_err(|_| Error::WorkerCrashed)?;
+        result
     }
 }
 
@@ -2115,12 +2103,49 @@ mod rendezvous_oneshot {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex, PoisonError, atomic::AtomicUsize};
+    use std::{
+        sync::{Arc, Mutex, PoisonError, atomic::AtomicUsize},
+        thread,
+        time::Duration,
+    };
+
+    use tokio::{task::yield_now, time::timeout};
 
     use super::{
         ClearDbOnDrop, ConnectionWorker, EstablishParams, InterruptHandle, PublishedDb,
         WorkerSession, WorkerSharedState,
     };
+    use crate::Error;
+
+    /// The worker can exit after a cancelled BEGIN while shutdown is queued.
+    #[tokio::test]
+    async fn abandoned_shutdown_never_waits_for_its_own_sender() {
+        let (command_tx, command_rx) = flume::bounded(1);
+        let shared = Arc::new(WorkerSharedState {
+            cached_statements_size: Arc::new(AtomicUsize::new(0)),
+            transaction_depth: AtomicUsize::new(0),
+            db: Mutex::new(None),
+            dropped_hook_events: Arc::new(AtomicUsize::new(0)),
+        });
+        let join_handle = thread::spawn(|| {});
+        let worker = ConnectionWorker {
+            command_tx,
+            shared,
+            join_handle,
+        };
+        let mut close = Box::pin(worker.shutdown());
+        tokio::select! {
+            biased;
+            result=&mut close=>panic!("closed before worker exit: {result:?}"),
+            ()=yield_now()=>{}
+        }
+        assert_eq!(command_rx.len(), 1);
+        drop(command_rx);
+        let result = timeout(Duration::from_secs(2), close)
+            .await
+            .expect("shutdown must observe worker exit");
+        assert!(matches!(result, Err(Error::WorkerCrashed)));
+    }
 
     fn assert_send_sync<T: Send + Sync>() {}
 
