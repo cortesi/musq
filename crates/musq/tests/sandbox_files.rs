@@ -76,10 +76,7 @@ mod tests {
             .columns(["x", "y"])
             .table("parent")
             .columns(["a"])
-            .views(
-                "CREATE TEMP VIEW summary AS SELECT x FROM child;",
-                ["summary"],
-            )
+            .public_views("CREATE TEMP VIEW summary AS SELECT x FROM child;")
             .build()?;
         let sandbox = ReadOnlySandbox::from_surface(&path, false, surface);
         let child = sandbox.schema("child", &opts).await?;

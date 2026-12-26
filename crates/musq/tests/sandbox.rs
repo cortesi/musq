@@ -1033,13 +1033,12 @@ mod tests {
     fn owner_scope(id: i64) -> Result<QuerySurface> {
         QuerySurface::builder()
             .module(ModA::ID, ModA::TABLE_PREFIX, ModA::SCHEMA_VERSION)
-            .views(
+            .private_views(
                 "CREATE TEMP VIEW permitted AS
                        WITH sliced AS (SELECT id, name FROM main.a_items WHERE id = chosen_id())
-                       SELECT id, name FROM sliced;
-                    CREATE TEMP VIEW visible AS SELECT name FROM permitted;",
-                ["visible"],
+                       SELECT id, name FROM sliced;",
             )
+            .public_views("CREATE TEMP VIEW visible AS SELECT name FROM permitted;")
             .provides(["permitted"])
             .scope("chosen_id", integer(id))
             .build()
@@ -1049,7 +1048,8 @@ mod tests {
     fn consumer_scope(sql: &str) -> Result<QuerySurface> {
         QuerySurface::builder()
             .module(ModB::ID, ModB::TABLE_PREFIX, ModB::SCHEMA_VERSION)
-            .views(format!("CREATE TEMP VIEW joined AS {sql}"), ["joined"])
+            .private_views(format!("CREATE TEMP VIEW _joined AS {sql}"))
+            .public_views("CREATE TEMP VIEW joined AS SELECT * FROM _joined")
             .uses(["permitted"])
             .build()
     }
@@ -1218,10 +1218,10 @@ mod tests {
         let path = dir.path().join("constant.db");
         let db = seed_db(&path, "constant").await?;
         let scoped = QuerySurface::builder()
-            .views(
-                "CREATE TEMP VIEW v_ones AS SELECT 1 AS one FROM main.a_items;
-                    CREATE TEMP VIEW v_false AS SELECT 1 AS one FROM main.a_items WHERE 0;",
-                ["v_ones", "v_false"],
+            .private_views("CREATE TEMP VIEW _items AS SELECT 1 AS one FROM main.a_items")
+            .public_views(
+                "CREATE TEMP VIEW v_ones AS SELECT one FROM _items;
+                    CREATE TEMP VIEW v_false AS SELECT one FROM _items WHERE 0;",
             )
             .build()?;
         let sandbox = ReadOnlySandbox::from_surface(&path, false, scoped);
@@ -2922,21 +2922,24 @@ mod tests {
 
         fn query_surface(&self) -> QuerySurface {
             let mut ddl = String::new();
-            let mut exports = Vec::with_capacity(81);
+            let mut helpers = String::new();
             for idx in 0..80 {
                 let view_name = format!("v_ls_{idx}");
-                ddl.push_str(&format!(
-                    "CREATE TEMP VIEW {view_name} AS SELECT id, label, val FROM main.ls_t_{idx};\n"
+                helpers.push_str(&format!(
+                    "CREATE TEMP VIEW _{view_name} AS SELECT id, label, val FROM main.ls_t_{idx};\n"
                 ));
-                exports.push(view_name);
+                ddl.push_str(&format!(
+                    "CREATE TEMP VIEW {view_name} AS SELECT * FROM _{view_name};\n"
+                ));
             }
             ddl.push_str(
                 "CREATE TEMP VIEW v_ls_joined AS SELECT v_ls_0.id, v_ls_0.label, v_ls_1.val FROM v_ls_0 INNER JOIN v_ls_1 ON v_ls_0.id = v_ls_1.id;\n",
             );
-            exports.push("v_ls_joined".to_owned());
+
             QuerySurface::builder()
                 .module(Self::ID, Self::TABLE_PREFIX, Self::SCHEMA_VERSION)
-                .views(ddl, exports)
+                .private_views(helpers)
+                .public_views(ddl)
                 .build()
                 .expect("large surface declaration must build")
         }

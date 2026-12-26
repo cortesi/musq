@@ -1,13 +1,17 @@
 //! Host declarations for one module or one standalone selection.
 
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, Mutex, PoisonError},
+};
 
 use futures_core::future::BoxFuture;
 
 use super::{QuerySurface, SandboxPrepareHook};
 use crate::{
-    Connection, Error, FunctionFlags, Result, SandboxError, SandboxRejection, SandboxWork, Value,
-    quote_identifier,
+    ActionCode, AuthResult, Connection, Error, FunctionFlags, Result, SandboxError,
+    SandboxRejection, SandboxWork, Value, quote_identifier, sql_tokens,
+    sqlite::connection::worker::WorkerSession,
 };
 
 /// A trusted module identity. The pinned inventory checks the prefix and
@@ -44,6 +48,10 @@ pub(in crate::database) struct Declaration {
     pub projections: Vec<(String, Option<Vec<String>>)>,
     /// Trusted SQL scripts.
     pub scripts: Vec<String>,
+    /// Names of public views, excluding direct projections and table functions.
+    pub public_views: Vec<String>,
+    /// Names installed by every view script, including private helpers.
+    pub view_names: Vec<String>,
     /// Public names before narrowing.
     pub exports: Vec<String>,
     /// Additional helpers granted to dependent modules.
@@ -231,17 +239,32 @@ impl QuerySurfaceBuilder {
         self
     }
 
-    /// Add a trusted script of TEMP view definitions. Names outside `exports`
-    /// stay private. Additional scripts can reference these views.
-    pub fn views(
-        mut self,
-        ddl: impl Into<String>,
-        exports: impl IntoIterator<Item = impl Into<String>>,
-    ) -> Self {
-        self.declaration.scripts.push(ddl.into());
-        self.declaration
-            .exports
-            .extend(exports.into_iter().map(Into::into));
+    /// Install private TEMP views that may access this owner's storage.
+    pub fn private_views(self, ddl: impl Into<String>) -> Self {
+        self.add_views(ddl.into(), false)
+    }
+
+    /// Publish all TEMP views in this block. Use private helpers for storage
+    /// reads.
+    pub fn public_views(self, ddl: impl Into<String>) -> Self {
+        self.add_views(ddl.into(), true)
+    }
+
+    /// Use SQLite's own identifier spelling and statement validation.
+    fn add_views(mut self, script: String, public: bool) -> Self {
+        match view_names(&script) {
+            Ok(names) => {
+                if public {
+                    self.declaration.exports.extend(names.iter().cloned());
+                    self.declaration.public_views.extend(names.iter().cloned());
+                }
+                self.declaration.view_names.extend(names);
+                self.declaration.scripts.push(script);
+            }
+            Err(error) => {
+                self.error.get_or_insert(error);
+            }
+        }
         self
     }
 
@@ -351,6 +374,7 @@ impl QuerySurfaceBuilder {
                         .join(", ")
                 },
             );
+            d.view_names.push(table.name.clone());
             d.projections.push((table.name, table.columns));
             d.scripts.push(format!(
                 "CREATE TEMP VIEW {name} AS SELECT {columns} FROM main.{name} AS source{filter};"
@@ -358,7 +382,7 @@ impl QuerySurfaceBuilder {
         }
         let functions: Vec<_> = d.functions.iter().map(|f| f.name.clone()).collect();
         let shared: Vec<_> = d.exports.iter().chain(&d.provides).cloned().collect();
-        if !unique(&shared) || !unique(&d.uses) || !unique(&functions) {
+        if !unique(&d.view_names) || !unique(&shared) || !unique(&d.uses) || !unique(&functions) {
             return Err(invalid());
         }
         Ok(QuerySurface {
@@ -394,4 +418,46 @@ fn scalar(
         install,
         scope: None,
     }
+}
+
+/// Check the statement prefix as well as SQLite's authorizer events. EXPLAIN
+/// emits the same events as its body but creates no view.
+fn view_names(script: &str) -> Result<Vec<String>> {
+    let mut session = WorkerSession::temporary()?;
+    let names = Arc::new(Mutex::new(Vec::new()));
+    let capture = Arc::clone(&names);
+    session.set_authorizer_sync(Box::new(move |op, name, _, db, _| {
+        match op {
+            ActionCode::CreateTempView if name.is_some() => {
+                capture
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(name.unwrap_or_default().to_owned());
+            }
+            ActionCode::Insert | ActionCode::Update | ActionCode::Read
+                if db == Some("temp") && name == Some("sqlite_temp_master") => {}
+            _ => return AuthResult::Deny,
+        }
+        AuthResult::Ok
+    }))?;
+    let mut first = true;
+    let mut statements = 0;
+    for token in sql_tokens(script) {
+        let token = token?;
+        if token.text == ";" {
+            first = true;
+        } else if first {
+            if !token.text.eq_ignore_ascii_case("create") {
+                return Err(invalid());
+            }
+            statements += 1;
+            first = false;
+        }
+    }
+    session.exec_sync(script)?;
+    let names = names.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    if names.is_empty() || names.len() != statements || !unique(&names) {
+        return Err(invalid());
+    }
+    Ok(names)
 }

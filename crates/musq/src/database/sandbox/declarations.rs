@@ -398,11 +398,19 @@ impl Graph<'_> {
             return Err(rejected(SandboxRejection::Surface));
         };
         let d = self.modules[*index];
+        let public = contains_ascii_ci(&d.public_views, name);
+        let projection = d
+            .projections
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name));
         for (db, table, _) in &reads.tables {
             if is_builtin_table_function(table) {
                 continue;
             }
             if db == "main" {
+                if public || projection.is_some_and(|(n, _)| !n.eq_ignore_ascii_case(table)) {
+                    return Err(rejected(SandboxRejection::Surface));
+                }
                 if let Some(catalog) = &self.catalog {
                     if !catalog.tables.iter().any(|(name, info)| {
                         name.eq_ignore_ascii_case(table) && info.kind == Kind::Table
@@ -416,7 +424,7 @@ impl Graph<'_> {
                     }
                 }
             } else if let Some(target) = self.views.get(table) {
-                if target != index && !contains_ascii_ci(&d.uses, table) {
+                if projection.is_some() || (target != index && !contains_ascii_ci(&d.uses, table)) {
                     return Err(rejected(SandboxRejection::Surface));
                 }
             } else if !db.is_empty() {
@@ -425,10 +433,11 @@ impl Graph<'_> {
         }
         for (function, _) in &reads.functions {
             if !contains_ascii_ci(&self.public, function)
-                && !d
-                    .functions
-                    .iter()
-                    .any(|f| f.name.eq_ignore_ascii_case(function))
+                && (public
+                    || !d
+                        .functions
+                        .iter()
+                        .any(|f| f.name.eq_ignore_ascii_case(function)))
             {
                 return Err(rejected(SandboxRejection::Surface));
             }

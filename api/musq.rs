@@ -3134,6 +3134,9 @@ impl QuerySurfaceBuilder {
         function: impl 'static + Fn(&[Value], &SandboxWork) -> crate::Result<Value> + Send + Sync,
     ) -> Self;
 
+    /// Install private TEMP views that may access this owner's storage.
+    pub fn private_views(self, ddl: impl Into<String>) -> Self;
+
     /// Grant other modules access to these private helpers through
     /// [`Self::uses`].
     pub fn provides(self, names: impl IntoIterator<Item = impl Into<String>>) -> Self;
@@ -3159,6 +3162,10 @@ impl QuerySurfaceBuilder {
                 &'a SandboxWork,
             ) -> BoxFuture<'a, crate::Result<()>>;
 
+    /// Publish all TEMP views in this block. Use private helpers for storage
+    /// reads.
+    pub fn public_views(self, ddl: impl Into<String>) -> Self;
+
     /// Bind a non-NULL value as a private zero-argument function in trusted
     /// SQL.
     pub fn scope(self, name: impl Into<String>, value: Value) -> Self;
@@ -3176,14 +3183,6 @@ impl QuerySurfaceBuilder {
 
     /// Declare reads of another module's public views or granted helpers.
     pub fn uses(self, names: impl IntoIterator<Item = impl Into<String>>) -> Self;
-
-    /// Add a trusted script of TEMP view definitions. Names outside `exports`
-    /// stay private. Additional scripts can reference these views.
-    pub fn views(
-        self,
-        ddl: impl Into<String>,
-        exports: impl IntoIterator<Item = impl Into<String>>,
-    ) -> Self;
 }
 
 /// Hardened read-only SQL sandbox over a composed [`QuerySurface`].

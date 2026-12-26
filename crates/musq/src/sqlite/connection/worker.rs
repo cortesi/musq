@@ -505,7 +505,7 @@ impl WorkerSession {
         command_tx: flume::Sender<Command>,
         establish_tx: oneshot::Sender<Result<(flume::Sender<Command>, Arc<WorkerSharedState>)>>,
     ) -> Option<Self> {
-        let conn = match params.establish() {
+        let session = match Self::open(params) {
             Ok(conn) => conn,
             Err(e) => {
                 establish_tx.send(Err(e)).ok();
@@ -513,6 +513,22 @@ impl WorkerSession {
             }
         };
 
+        establish_tx
+            .send(Ok((command_tx, Arc::clone(&session.shared))))
+            .ok()?;
+        Some(session)
+    }
+
+    /// Synchronously probe trusted DDL in a private, empty database. No
+    /// connection, file, or worker thread survives the probe.
+    pub(crate) fn temporary() -> Result<Self> {
+        let options = crate::Musq::new().defensive(true).trusted_schema(false);
+        Self::open(&EstablishParams::from_options(&options)?)
+    }
+
+    /// Construct the session before publishing it to a client.
+    fn open(params: &EstablishParams) -> Result<Self> {
+        let conn = params.establish()?;
         let timeout = params
             .statement_timeout
             .or_else(|| params.sandbox_work.as_ref().map(|_| Duration::MAX))
@@ -558,7 +574,7 @@ impl WorkerSession {
 
         // Use the session's drop order even if the waiter disappeared.
         // SQLite must close before the progress callback storage is freed.
-        let session = Self {
+        Ok(Self {
             _clear_db: clear_db,
             conn,
             shared,
@@ -567,11 +583,7 @@ impl WorkerSession {
             ignore_next_start_rollback: false,
             transaction_aborted: false,
             authorizer: None,
-        };
-        establish_tx
-            .send(Ok((command_tx, Arc::clone(&session.shared))))
-            .ok()?;
-        Some(session)
+        })
     }
 
     /// Register one module after releasing statements that may refer to it.
