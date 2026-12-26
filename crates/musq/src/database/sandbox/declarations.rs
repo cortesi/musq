@@ -14,7 +14,11 @@ use super::{
     view_shapes_sync, with_stubs_sync,
 };
 use crate::{
-    database::{SchemaCatalog, catalog::table::Kind, surface::Declaration},
+    database::{
+        SchemaCatalog,
+        catalog::table::Kind,
+        surface::{Declaration, metadata},
+    },
     sqlite::{connection::worker::WorkerSession, table::Module as TableModule},
 };
 
@@ -773,6 +777,11 @@ pub(super) fn validate_views_sync(
     if shapes.iter().any(|v| v.columns.is_none()) {
         return Err(rejected(SandboxRejection::Surface));
     }
+    let columns = shapes
+        .iter()
+        .filter_map(|v| Some((v.name.to_ascii_lowercase(), v.columns.as_deref()?)))
+        .collect();
+    metadata::validate(surface, &columns).map_err(|_| rejected(SandboxRejection::Surface))?;
     // A standalone host view has no module inventory. Reject unsupported
     // virtual tables and their storage before the names pass resets SQLite's
     // schema and disconnects the modules.

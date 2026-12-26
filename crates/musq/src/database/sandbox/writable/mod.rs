@@ -13,9 +13,8 @@ use tokio::{
 use super::{
     Connection, Error, FileIdentity, Musq, PinnedFile, QueryDeadline, ReadMode, Result,
     SandboxBindings, SandboxCancellation, SandboxError, SandboxLimits, SandboxQueryOptions,
-    SandboxQueryResult, SandboxRejection, SandboxRow, SandboxStage, SandboxTableSchema,
-    SandboxWork, Selection, TransactionBehavior, WorkerSession, redact_sqlite, rejected,
-    timeout_error,
+    SandboxQueryResult, SandboxRejection, SandboxRow, SandboxStage, SandboxWork, SurfaceInventory,
+    TransactionBehavior, WorkerSession, redact_sqlite, rejected, timeout_error,
 };
 
 /// Run one synchronous commit under the host's revocation lock.
@@ -218,10 +217,7 @@ impl WritableSandbox {
 
     /// Read ordinary table metadata and available functions on one snapshot.
     /// Include this transaction's uncommitted changes.
-    pub async fn inventory(
-        &self,
-        options: &SandboxQueryOptions,
-    ) -> Result<(Selection, Vec<SandboxTableSchema>)> {
+    pub async fn inventory(&self, options: &SandboxQueryOptions) -> Result<SurfaceInventory> {
         self.run(options, |call, session, phase| {
             call.statement(session, *phase, false, |session| {
                 statement::inventory(session, &call.options)

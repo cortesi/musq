@@ -876,10 +876,11 @@ mod tests {
         let wf_surface = QuerySurface::new()
             .with_temp_view("CREATE TEMP VIEW v_wf_runs AS SELECT id, name FROM main.a_items;")
             .with_allowed_view("v_wf_runs")
-            .describe_view("v_wf_runs", "Internal workflow runs");
+            .describe_view("v_wf_runs", "Internal workflow runs")
+            .unwrap();
         let mut surface =
-            QuerySurface::union([&db.query_surface(&[ModA::ID, ModB::ID])?, &wf_surface]);
-        surface = surface.describe_view("v_a_items", "Public items");
+            QuerySurface::union([&db.query_surface(&[ModA::ID, ModB::ID])?, &wf_surface]).unwrap();
+        surface = surface.describe_view("v_a_items", "Public items").unwrap();
 
         surface.retain_views(|name| !name.starts_with("v_wf_"));
 
@@ -1122,7 +1123,9 @@ mod tests {
         let consumer = consumer_scope(
             "SELECT p.id, p.name, t.tag FROM permitted AS p JOIN main.b_tags t ON p.id = t.item_id",
         )?;
-        let surface = QuerySurface::union([&owner, &consumer]).select(&["joined"])?;
+        let surface = QuerySurface::union([&owner, &consumer])
+            .unwrap()
+            .select(&["joined"])?;
         assert!(surface.select(&["permitted"]).is_err());
         let sandbox = ReadOnlySandbox::from_surface(&path, false, surface);
         assert!(!sandbox.allowed_functions().iter().any(|n| n == "chosen_id"));
@@ -1195,7 +1198,7 @@ mod tests {
             "SELECT * FROM missing",
         ] {
             let consumer = consumer_scope(sql)?;
-            let surface = QuerySurface::union([&owner, &consumer]);
+            let surface = QuerySurface::union([&owner, &consumer]).unwrap();
             let sandbox = ReadOnlySandbox::from_surface(&path, false, surface);
             let result = sandbox
                 .query(
@@ -1317,7 +1320,9 @@ mod tests {
             .all_columns()
             .public_function_hook("other", |_, _, _| panic!("excluded hook ran"))
             .build()?;
-        let surface = QuerySurface::union([&core, &other]).select(&["a_items"])?;
+        let surface = QuerySurface::union([&core, &other])
+            .unwrap()
+            .select(&["a_items"])?;
         let sandbox = ReadOnlySandbox::from_surface(&path, false, surface);
         let selection = sandbox.selection(&SandboxQueryOptions::new()).await?;
         assert!(
@@ -1585,12 +1590,16 @@ mod tests {
             )
             .with_allowed_view("v_computed")
             .describe_view("v_a_items", "Public items catalog.")
+            .unwrap()
             .describe_columns(
                 "v_a_items",
                 [("id", "Item ID."), ("name", "Display label.")],
             )
+            .unwrap()
             .describe_view("v_computed", "Derived item labels.")
-            .describe_column("v_computed", "shouted", "Uppercased label with bang.");
+            .unwrap()
+            .describe_column("v_computed", "shouted", "Uppercased label with bang.")
+            .unwrap();
 
         let sandbox = ReadOnlySandbox::from_surface(db.path(), false, surface);
 
@@ -1745,7 +1754,7 @@ mod tests {
                  JOIN v_b_tags b ON b.item_id = i.id;",
             )
             .with_allowed_views(["v_b_tags", "v_outer"]);
-        let surface = QuerySurface::union([&inner_surface, &outer_surface]);
+        let surface = QuerySurface::union([&inner_surface, &outer_surface]).unwrap();
         ReadOnlySandbox::from_surface(path, false, surface)
     }
 
@@ -1964,7 +1973,7 @@ mod tests {
             .with_temp_view("CREATE TEMP VIEW v_wf_runs AS SELECT id, name FROM main.a_items;")
             .with_allowed_view("v_wf_runs");
         let mut surface =
-            QuerySurface::union([&db.query_surface(&[ModA::ID, ModB::ID])?, &wf_surface]);
+            QuerySurface::union([&db.query_surface(&[ModA::ID, ModB::ID])?, &wf_surface]).unwrap();
         surface.retain_views(|name| !name.starts_with("v_wf_"));
         let sandbox = ReadOnlySandbox::from_surface(db.path(), false, surface);
         let empty = SandboxBindings::None;
@@ -2279,7 +2288,8 @@ mod tests {
         let dir = tempdir()?;
         let db = seed_db(&dir.path().join("same.db"), "same").await?;
         let part = comparison_views();
-        let surface = QuerySurface::union([&db.query_surface(&[ModA::ID, ModB::ID])?, &part]);
+        let surface =
+            QuerySurface::union([&db.query_surface(&[ModA::ID, ModB::ID])?, &part]).unwrap();
         let sandbox = ReadOnlySandbox::from_surface(db.path(), false, surface.clone());
 
         // The same views on a connection with no authorizer.

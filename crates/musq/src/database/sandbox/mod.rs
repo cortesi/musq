@@ -404,7 +404,7 @@ pub struct SandboxTableInfo {
 
 /// Metadata for one projected column of an allowlisted [`ReadOnlySandbox`]
 /// view.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SandboxColumnInfo {
     /// Projected column name.
     pub name: String,
@@ -415,12 +415,12 @@ pub struct SandboxColumnInfo {
     pub description: Option<String>,
 }
 
-/// Selected parent relation and ordered child and parent column pairs.
-pub type SandboxJoin = (String, Vec<(String, String)>);
+mod inventory;
+pub use inventory::{JoinCardinality, SandboxFunctionInfo, SandboxJoin, SurfaceInventory};
 
 /// Detailed schema metadata for one allowlisted view exposed by a
 /// [`ReadOnlySandbox`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SandboxTableSchema {
     /// Allowlisted view name.
     pub name: String,
@@ -436,7 +436,7 @@ pub struct SandboxTableSchema {
     pub primary_key: Vec<String>,
     /// Complete unconditional unique keys other than the primary key.
     pub unique_keys: Vec<Vec<String>>,
-    /// Foreign keys whose columns are visible on both selected tables.
+    /// Complete physical and documented relationships in both directions.
     pub joins: Vec<SandboxJoin>,
     /// Public table shape. The implementation and its dependencies stay
     /// private.
@@ -1393,6 +1393,7 @@ fn contains_ascii_ci(haystack: &[String], needle: &str) -> bool {
 
 /// Schema names inspected on a sandbox connection before attaching the
 /// authorizer.
+#[derive(Clone)]
 struct SandboxSchemaNames {
     /// Permissions from verified direct and indirect reads.
     access: Arc<declarations::Access>,
@@ -1626,41 +1627,11 @@ async fn introspect_view_schema(
     names: &SandboxSchemaNames,
     view_name: &str,
 ) -> Result<Option<SandboxTableSchema>> {
-    let (schema, actual_name) = if let Some(sig) = surface.table_signature(view_name) {
-        ("main", sig.name)
-    } else if let Some(name) = names.temp_view_name(view_name) {
-        ("temp", name)
-    } else {
-        return Ok(None);
-    };
-
-    let pragma_sql = format!(
-        "PRAGMA {schema}.table_info({})",
-        quote_identifier(actual_name)
-    );
-    let col_rows = query(&pragma_sql).fetch_all(conn).await?;
-    let mut columns = Vec::with_capacity(col_rows.len());
-    for row in col_rows {
-        let col_name: String = row.get_value("name")?;
-        let raw_type: Option<String> = row.get_value("type")?;
-        // Keep ordinary type names. Stored comments and expressions are
-        // private implementation text, even inside a declared type.
-        let data_type = public_type(raw_type);
-        let description = surface
-            .column_description(actual_name, &col_name)
-            .map(ToOwned::to_owned);
-        columns.push(SandboxColumnInfo {
-            name: col_name,
-            data_type,
-            description,
-        });
-    }
-
-    Ok(Some(public_schema(
-        surface,
-        actual_name.to_owned(),
-        columns,
-    )))
+    Ok(inventory::inspect(conn, surface, names)
+        .await?
+        .relations
+        .into_iter()
+        .find(|schema| schema.name.eq_ignore_ascii_case(view_name)))
 }
 
 /// Do not expose comments and expressions embedded in declared types.

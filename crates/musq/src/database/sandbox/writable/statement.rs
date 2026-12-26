@@ -10,11 +10,10 @@ use std::{
 
 use super::{
     Call, ReadMode, Result, SandboxBindings, SandboxError, SandboxLimits, SandboxQueryOptions,
-    SandboxQueryResult, SandboxRejection, SandboxStage, SandboxTableSchema, Selection,
-    WorkerSession, rejected,
+    SandboxQueryResult, SandboxRejection, SandboxStage, SurfaceInventory, WorkerSession, rejected,
 };
 use crate::{
-    ActionCode, AuthResult, Error, SandboxColumnInfo,
+    ActionCode, AuthResult, Error, SandboxColumnInfo, Selection,
     bounded::CappedRows,
     database::{
         catalog::{self, CatalogSource},
@@ -288,7 +287,7 @@ pub(super) fn read(
 pub(super) fn inventory(
     session: &mut WorkerSession,
     options: &SandboxQueryOptions,
-) -> Result<(Selection, Vec<SandboxTableSchema>)> {
+) -> Result<SurfaceInventory> {
     let catalog = Arc::new(catalog::read_pinned_sync(
         session,
         SandboxLimits::ordinary_file(),
@@ -325,7 +324,10 @@ pub(super) fn inventory(
                 description: None,
             })
             .collect();
-        let schema = public_schema(&surface, name.clone(), columns);
+        schemas.push(public_schema(&surface, name.clone(), columns));
+    }
+    let result = super::super::inventory::collect(&surface, selection, schemas);
+    for schema in &result.relations {
         charge(&schema.name)?;
         charge(&schema.sql)?;
         charge(&schema.kind)?;
@@ -340,14 +342,13 @@ pub(super) fn inventory(
         {
             charge(key)?;
         }
-        for (parent, columns) in &schema.joins {
-            charge(parent)?;
-            for (child, target) in columns {
+        for join in &schema.joins {
+            charge(&join.relation)?;
+            for (child, target) in &join.columns {
                 charge(child)?;
                 charge(target)?;
             }
         }
-        schemas.push(schema);
     }
-    Ok((selection, schemas))
+    Ok(result)
 }

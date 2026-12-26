@@ -65,41 +65,39 @@ pub fn unquote(text: &str) -> Option<Cow<'_, str>> {
 /// quote, comment or variable suffix ends the iterator with a rejection.
 /// This does not validate syntax or resolve object names.
 pub fn sql_tokens(sql: &str) -> impl Iterator<Item = crate::Result<SqlToken<'_>>> {
+    pieces(sql).filter_map(|piece| match piece {
+        Ok((Some(kind), start, text)) => Some(Ok(SqlToken { kind, start, text })),
+        Ok((None, ..)) => None,
+        Err(error) => Some(Err(error)),
+    })
+}
+
+/// Keep comments and whitespace with byte offsets for the SQL documentation
+/// parser.
+pub fn pieces(
+    sql: &str,
+) -> impl Iterator<Item = crate::Result<(Option<SqlTokenKind>, usize, &str)>> {
     let mut pos = 0;
     iter::from_fn(move || {
-        while pos < sql.len() {
-            if pos == 0
-                && let Some(offset) = sql.find('\0')
-            {
-                pos = sql.len();
-                return Some(Err(SandboxError::Rejected(
-                    SandboxRejection::InvalidSyntax { offset },
-                )
-                .into()));
-            }
-            let start = pos;
-            let tail = &sql[start..];
-            match next_token(tail) {
-                Some((kind, len)) => {
-                    pos += len;
-                    if let Some(kind) = kind {
-                        return Some(Ok(SqlToken {
-                            text: &tail[..len],
-                            start,
-                            kind,
-                        }));
-                    }
-                }
-                None => {
-                    pos = sql.len();
-                    return Some(Err(SandboxError::Rejected(
-                        SandboxRejection::InvalidSyntax { offset: start },
-                    )
-                    .into()));
-                }
-            }
+        if pos >= sql.len() {
+            return None;
         }
-        None
+        let start = pos;
+        let tail = &sql[start..];
+        let nul = (start == 0).then(|| sql.find('\0')).flatten();
+        if nul.is_none()
+            && let Some((kind, len)) = next_token(tail)
+        {
+            pos += len;
+            return Some(Ok((kind, start, &tail[..len])));
+        }
+        pos = sql.len();
+        Some(Err(SandboxError::Rejected(
+            SandboxRejection::InvalidSyntax {
+                offset: nul.unwrap_or(start),
+            },
+        )
+        .into()))
     })
 }
 

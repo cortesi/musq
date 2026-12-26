@@ -63,7 +63,7 @@ mod tests {
         let (_temp, path) = fixture()?;
         let writer = open(&path).await?;
         let options = SandboxQueryOptions::new();
-        assert!(writer.inventory(&options).await?.1.is_empty());
+        assert!(writer.inventory(&options).await?.relations.is_empty());
         writer.begin(&options).await?;
         assert_eq!(
             execute(
@@ -92,7 +92,11 @@ mod tests {
             execute(&writer, "ALTER TABLE items ADD COLUMN price INTEGER").await?,
             0
         );
-        let (selection, tables) = writer.inventory(&options).await?;
+        let musq::SurfaceInventory {
+            selection,
+            relations: tables,
+            ..
+        } = writer.inventory(&options).await?;
         assert_eq!(selection.function_kind("count"), "aggregate");
         assert_eq!(tables.len(), 1);
         assert_eq!(tables[0].columns.len(), 3);
@@ -258,7 +262,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert_eq!(writer.inventory(&options).await?.1.len(), 1);
+        assert_eq!(writer.inventory(&options).await?.relations.len(), 1);
         writer.close().await?;
         Ok(())
     }
@@ -430,7 +434,7 @@ mod tests {
         release.send(())?;
         writer.close().await?;
         let reopened = open(&path).await?;
-        assert!(reopened.inventory(&options).await?.1.is_empty());
+        assert!(reopened.inventory(&options).await?.relations.is_empty());
         reopened.close().await?;
         Ok(())
     }

@@ -16,6 +16,7 @@ use crate::{
 
 /// Trusted definitions grouped by module.
 mod builder;
+pub(super) mod metadata;
 mod private;
 pub(super) use builder::{Declaration, invalid, unique};
 pub use builder::{QuerySurfaceBuilder, Scope, TableBuilder};
@@ -48,6 +49,21 @@ pub type SandboxPrepareHook = Arc<
         + Sync,
 >;
 
+/// Public function documentation. Empty fields express no claim.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct FunctionMetadata {
+    /// Grouping label.
+    pub purpose: Option<String>,
+    /// Public meaning.
+    pub description: Option<String>,
+    /// Call syntax.
+    pub signature: Option<String>,
+    /// Input and result bounds.
+    pub limits: Option<String>,
+    /// Host-reviewed examples.
+    pub examples: Vec<String>,
+}
+
 /// Optional host-supplied documentation for one allowlisted sandbox view and
 /// its projected columns.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -56,6 +72,16 @@ pub struct ViewMetadata {
     pub description: Option<String>,
     /// Optional column descriptions keyed by lowercased column name.
     pub columns: BTreeMap<String, String>,
+    /// Unique tuples, in declaration order.
+    pub(super) keys: Vec<Vec<String>>,
+    /// Ordered pairs of columns.
+    pub(super) joins: Vec<crate::SandboxJoin>,
+    /// Comments bound by result position when SQLite resolves the shape.
+    pub(super) positions: BTreeMap<usize, (metadata::Location, String)>,
+    /// Coordinates of key declarations.
+    key_locations: Vec<metadata::Location>,
+    /// Coordinates of join declarations.
+    join_locations: Vec<metadata::Location>,
 }
 
 /// Declarative read-only SQL surface exposed by a [`crate::Module`] or host to
@@ -84,6 +110,8 @@ pub struct QuerySurface {
     pub prepare_hooks: Vec<SandboxPrepareHook>,
     /// Optional view and column descriptions keyed by lowercased view name.
     pub view_metadata: BTreeMap<String, ViewMetadata>,
+    /// Guidance for public functions only.
+    pub function_metadata: BTreeMap<String, FunctionMetadata>,
 }
 
 impl Debug for QuerySurface {
@@ -192,7 +220,7 @@ impl QuerySurface {
                 } else {
                     complete.select(&names)?
                 };
-                selected.view_metadata.extend(self.view_metadata.clone());
+                selected.merge_metadata(self)?;
                 selected
             }
             _ => return Err(invalid()),
@@ -212,6 +240,7 @@ impl QuerySurface {
             && self.allowed_functions.is_empty()
             && self.prepare_hooks.is_empty()
             && self.view_metadata.is_empty()
+            && self.function_metadata.is_empty()
     }
 
     /// Expose a trusted table function. Select it by its public relation
@@ -291,31 +320,41 @@ impl QuerySurface {
     }
 
     /// Attach a human-readable description to view `view`.
-    #[must_use]
     pub fn describe_view(
         mut self,
         view: impl Into<String>,
         description: impl Into<String>,
-    ) -> Self {
+    ) -> Result<Self> {
         let key = view.into().to_ascii_lowercase();
-        self.view_metadata.entry(key).or_default().description = Some(description.into());
-        self
+        if self
+            .view_metadata
+            .entry(key)
+            .or_default()
+            .description
+            .replace(description.into())
+            .is_some()
+        {
+            return Err(invalid());
+        }
+        Ok(self)
     }
 
     /// Attach a human-readable description to `column` of view `view`.
-    #[must_use]
     pub fn describe_column(
         self,
         view: impl Into<String>,
         column: impl Into<String>,
         description: impl Into<String>,
-    ) -> Self {
+    ) -> Result<Self> {
         self.describe_columns(view, [(column, description)])
     }
 
     /// Attach human-readable descriptions to multiple columns of view `view`.
-    #[must_use]
-    pub fn describe_columns<I, K, V>(mut self, view: impl Into<String>, descriptions: I) -> Self
+    pub fn describe_columns<I, K, V>(
+        mut self,
+        view: impl Into<String>,
+        descriptions: I,
+    ) -> Result<Self>
     where
         I: IntoIterator<Item = (K, V)>,
         K: Into<String>,
@@ -324,11 +363,47 @@ impl QuerySurface {
         let view_key = view.into().to_ascii_lowercase();
         let entry = self.view_metadata.entry(view_key).or_default();
         for (col, desc) in descriptions {
-            entry
+            if entry
                 .columns
-                .insert(col.into().to_ascii_lowercase(), desc.into());
+                .insert(col.into().to_ascii_lowercase(), desc.into())
+                .is_some()
+            {
+                return Err(invalid());
+            }
         }
-        self
+        Ok(self)
+    }
+
+    /// Document a unique tuple on a public result.
+    pub fn describe_key(mut self, view: &str, columns: &[&str]) -> Result<Self> {
+        let names = columns.iter().map(|s| (*s).to_owned()).collect();
+        self.view_metadata
+            .entry(view.to_ascii_lowercase())
+            .or_default()
+            .key(names, metadata::Location::default())?;
+        Ok(self)
+    }
+
+    /// Document a relationship. Supply local and target column names in pair
+    /// order.
+    pub fn describe_join(mut self, view: &str, join: crate::SandboxJoin) -> Result<Self> {
+        self.view_metadata
+            .entry(view.to_ascii_lowercase())
+            .or_default()
+            .join(join, metadata::Location::default())?;
+        Ok(self)
+    }
+
+    /// Document a callable public function.
+    pub fn describe_function(mut self, name: &str, meta: FunctionMetadata) -> Result<Self> {
+        if self
+            .function_metadata
+            .insert(name.to_ascii_lowercase(), meta)
+            .is_some()
+        {
+            return Err(invalid());
+        }
+        Ok(self)
     }
 
     /// Return the host-supplied description for `view`, if present.
@@ -411,7 +486,8 @@ impl QuerySurface {
 
     /// Merge `other` into `self`, deduplicating allowlist entries and combining
     /// view metadata.
-    pub fn merge(&mut self, other: &Self) {
+    pub fn merge(&mut self, other: &Self) -> Result<()> {
+        self.merge_metadata(other)?;
         self.tables.extend(other.tables.iter().cloned());
         self.declarations.extend(other.declarations.iter().cloned());
         self.resolvers.extend(other.resolvers.iter().cloned());
@@ -424,30 +500,35 @@ impl QuerySurface {
         }
         self.prepare_hooks
             .extend(other.prepare_hooks.iter().cloned());
-        for (view_key, meta) in &other.view_metadata {
-            let entry = self
-                .view_metadata
-                .entry(view_key.to_ascii_lowercase())
-                .or_default();
-            if let Some(desc) = &meta.description {
-                entry.description = Some(desc.clone());
-            }
-            for (col_key, col_desc) in &meta.columns {
-                entry
-                    .columns
-                    .insert(col_key.to_ascii_lowercase(), col_desc.clone());
-            }
+        Ok(())
+    }
+
+    /// Validate first so a duplicate leaves the receiver unchanged.
+    fn merge_metadata(&mut self, other: &Self) -> Result<()> {
+        if other
+            .function_metadata
+            .keys()
+            .any(|k| self.function_metadata.contains_key(k))
+        {
+            return Err(invalid());
         }
+        if !other.view_metadata.is_empty() {
+            let mut next = self.view_metadata.clone();
+            metadata::merge(&mut next, other.view_metadata.clone())?;
+            self.view_metadata = next;
+        }
+        self.function_metadata
+            .extend(other.function_metadata.clone());
+        Ok(())
     }
 
     /// Return the union of all surfaces in `surfaces`.
-    #[must_use]
-    pub fn union<'a>(surfaces: impl IntoIterator<Item = &'a Self>) -> Self {
+    pub fn union<'a>(surfaces: impl IntoIterator<Item = &'a Self>) -> Result<Self> {
         let mut combined = Self::new();
         for surface in surfaces {
-            combined.merge(surface);
+            combined.merge(surface)?;
         }
-        combined
+        Ok(combined)
     }
 }
 
@@ -468,9 +549,13 @@ mod tests {
         let base = QuerySurface::new()
             .with_allowed_views(["v_items", "v_wf_runs", "v_wf_steps"])
             .describe_view("v_items", "Public items")
+            .unwrap()
             .describe_columns("v_items", [("id", "Item ID"), ("name", "Item label")])
+            .unwrap()
             .describe_view("v_wf_runs", "Internal workflow runs")
-            .describe_column("v_wf_runs", "run_id", "Workflow run ID");
+            .unwrap()
+            .describe_column("v_wf_runs", "run_id", "Workflow run ID")
+            .unwrap();
 
         let filtered = base.clone().filter_views(|name| !name.starts_with("v_wf_"));
         assert_eq!(filtered.allowed_views, ["v_items"]);
@@ -496,13 +581,17 @@ mod tests {
         let a = QuerySurface::new()
             .with_allowed_view("v_items")
             .describe_view("v_items", "Items view")
-            .describe_column("v_items", "id", "Primary identifier");
+            .unwrap()
+            .describe_column("v_items", "id", "Primary identifier")
+            .unwrap();
         let b = QuerySurface::new()
             .with_allowed_view("v_tags")
             .describe_column("V_ITEMS", "name", "Display name")
-            .describe_view("v_tags", "Tags view");
+            .unwrap()
+            .describe_view("v_tags", "Tags view")
+            .unwrap();
 
-        let merged = QuerySurface::union([&a, &b]);
+        let merged = QuerySurface::union([&a, &b]).unwrap();
         assert_eq!(merged.allowed_views, ["v_items", "v_tags"]);
         assert_eq!(merged.view_description("v_items"), Some("Items view"));
         assert_eq!(

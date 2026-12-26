@@ -139,7 +139,7 @@ mod tests {
         let other = QuerySurface::builder()
             .public_views("CREATE TEMP VIEW other AS SELECT 1 AS n")
             .build()?;
-        let narrowed = QuerySurface::union([&surface, &other]).select(&["other"])?;
+        let narrowed = QuerySurface::union([&surface, &other])?.select(&["other"])?;
         ReadOnlySandbox::from_surface(&path, false, narrowed)
             .selection(&opts)
             .await?;
@@ -273,7 +273,7 @@ mod tests {
             .public_views("CREATE TEMP VIEW x AS SELECT path FROM helper")
             .build()?;
         assert!(
-            ReadOnlySandbox::from_surface(&path, false, QuerySurface::union([&good, &second]))
+            ReadOnlySandbox::from_surface(&path, false, QuerySurface::union([&good, &second])?)
                 .selection(&opts)
                 .await
                 .is_err()

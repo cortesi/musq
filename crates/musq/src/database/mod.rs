@@ -30,15 +30,16 @@ pub use self::{
     module::{Module, ModuleMount, ModuleRecord, module_record_on, verify_module_on},
     registry::DatabaseRegistry,
     sandbox::{
-        ReadOnlySandbox, ReadSession, SandboxColumnInfo, SandboxQueryOptions, SandboxQueryResult,
-        SandboxTableInfo, SandboxTableSchema, SearchCorpus, SearchFragments, SearchPage,
-        SearchSource, SearchTokenizer, Selection, WritableSandbox, fleet_query, fleet_query_pinned,
+        JoinCardinality, ReadOnlySandbox, ReadSession, SandboxColumnInfo, SandboxFunctionInfo,
+        SandboxJoin, SandboxQueryOptions, SandboxQueryResult, SandboxTableInfo, SandboxTableSchema,
+        SearchCorpus, SearchFragments, SearchPage, SearchSource, SearchTokenizer, Selection,
+        SurfaceInventory, WritableSandbox, fleet_query, fleet_query_pinned,
         validate_single_statement,
     },
     storage::{StorageReport, TreeKind, TreeStorage},
     surface::{
-        PrivateRows, QuerySurface, QuerySurfaceBuilder, SandboxPrepareHook, Scope, TableBuilder,
-        ViewMetadata,
+        FunctionMetadata, PrivateRows, QuerySurface, QuerySurfaceBuilder, SandboxPrepareHook,
+        Scope, TableBuilder, ViewMetadata,
     },
 };
 use crate::{
@@ -708,7 +709,7 @@ impl Database {
             }
             selected.push(guard.get(*id).ok_or_else(surface::invalid)?);
         }
-        Ok(QuerySurface::union(selected))
+        QuerySurface::union(selected)
     }
 
     /// Compact the database and publish a standalone archive after both

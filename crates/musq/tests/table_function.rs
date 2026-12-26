@@ -190,7 +190,7 @@ mod tests {
         let view = QuerySurface::new()
             .with_temp_view("CREATE TEMP VIEW owners AS SELECT 'a' AS id, 'k' AS k, 0 AS lo, 6 AS hi, 8 AS missing")
             .with_allowed_view("owners");
-        let combined = QuerySurface::union([&view, &surface(&sample)]);
+        let combined = QuerySurface::union([&view, &surface(&sample)]).unwrap();
         let db = ReadOnlySandbox::from_surface(&path, false, combined);
         let opts = SandboxQueryOptions::new();
         let corpus = SearchCorpus {
@@ -352,7 +352,7 @@ mod tests {
         let view = QuerySurface::new()
             .with_temp_view("CREATE TEMP VIEW owners AS SELECT 'a' AS id UNION ALL SELECT 'b'")
             .with_allowed_view("owners");
-        let combined = QuerySurface::union([&view, &surface(&sample)]);
+        let combined = QuerySurface::union([&view, &surface(&sample)]).unwrap();
         let db = ReadOnlySandbox::from_surface(&path, false, combined.clone());
         let opts = SandboxQueryOptions::new();
         let none = SandboxBindings::None;

@@ -76,6 +76,16 @@ pub struct SchemaCatalog {
 }
 
 impl SchemaCatalog {
+    /// Rule out a declared collation before inferring a bound on matches.
+    pub(super) fn default_collation(&self) -> bool {
+        self.objects
+            .iter()
+            .filter_map(|obj| obj.sql.as_deref())
+            .all(|sql| {
+                sql_tokens(sql).all(|t| t.is_ok_and(|t| !t.text.eq_ignore_ascii_case("collate")))
+            })
+    }
+
     /// Open a dedicated read-only file connection for trusted catalog work.
     ///
     /// SQLite applies the limits before reading the schema. Use
@@ -161,7 +171,7 @@ impl SchemaCatalog {
                 .table(name)
                 .columns(columns)
                 .build()?;
-            surface.merge(&declaration);
+            surface.merge(&declaration)?;
         }
         Ok(surface)
     }

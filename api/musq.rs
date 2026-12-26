@@ -1904,6 +1904,21 @@ pub struct FunctionFlags {
     pub innocuous: bool,
 }
 
+/// Public function documentation. Empty fields express no claim.
+#[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
+pub struct FunctionMetadata {
+    /// Grouping label.
+    pub purpose: Option<String>,
+    /// Public meaning.
+    pub description: Option<String>,
+    /// Call syntax.
+    pub signature: Option<String>,
+    /// Input and result bounds.
+    pub limits: Option<String>,
+    /// Host-reviewed examples.
+    pub examples: Vec<String>,
+}
+
 /// Messages returned by a SQLite integrity check.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct IntegrityReport {
@@ -1931,6 +1946,19 @@ impl InterruptHandle {
     /// the transaction back. The next `commit` or `rollback` then returns
     /// [`Error::TransactionAborted`]. Later statements run normally.
     pub fn interrupt(&self);
+}
+
+/// Multiplicity bound for matching rows. A match need not exist.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum JoinCardinality {
+    /// Neither side repeats.
+    OneToOne,
+    /// Only the target may repeat.
+    OneToMany,
+    /// Only the source may repeat.
+    ManyToOne,
+    /// Both sides can repeat.
+    ManyToMany,
 }
 
 /// Refer to [SQLite documentation] for the meaning of the database journaling mode.
@@ -2981,6 +3009,8 @@ pub struct QuerySurface {
     pub prepare_hooks: Vec<SandboxPrepareHook>,
     /// Optional view and column descriptions keyed by lowercased view name.
     pub view_metadata: BTreeMap<String, ViewMetadata>,
+    /// Guidance for public functions only.
+    pub function_metadata: BTreeMap<String, FunctionMetadata>,
     /* private fields */
 }
 
@@ -2993,25 +3023,40 @@ impl QuerySurface {
     pub fn column_description(&self, view: &str, column: &str) -> Option<&str>;
 
     /// Attach a human-readable description to `column` of view `view`.
-    #[must_use]
     pub fn describe_column(
         self,
         view: impl Into<String>,
         column: impl Into<String>,
         description: impl Into<String>,
-    ) -> Self;
+    ) -> crate::Result<Self>;
 
     /// Attach human-readable descriptions to multiple columns of view `view`.
-    #[must_use]
-    pub fn describe_columns<I, K, V>(self, view: impl Into<String>, descriptions: I) -> Self
+    pub fn describe_columns<I, K, V>(
+        self,
+        view: impl Into<String>,
+        descriptions: I,
+    ) -> crate::Result<Self>
     where
         I: IntoIterator<Item = (K, V)>,
         K: Into<String>,
         V: Into<String>;
 
+    /// Document a callable public function.
+    pub fn describe_function(self, name: &str, meta: FunctionMetadata) -> crate::Result<Self>;
+
+    /// Document a relationship. Supply local and target column names in pair
+    /// order.
+    pub fn describe_join(self, view: &str, join: SandboxJoin) -> crate::Result<Self>;
+
+    /// Document a unique tuple on a public result.
+    pub fn describe_key(self, view: &str, columns: &[&str]) -> crate::Result<Self>;
+
     /// Attach a human-readable description to view `view`.
-    #[must_use]
-    pub fn describe_view(self, view: impl Into<String>, description: impl Into<String>) -> Self;
+    pub fn describe_view(
+        self,
+        view: impl Into<String>,
+        description: impl Into<String>,
+    ) -> crate::Result<Self>;
 
     /// Consume `self` and retain only allowlisted views matching `predicate`.
     #[must_use]
@@ -3024,15 +3069,14 @@ impl QuerySurface {
 
     /// Merge `other` into `self`, deduplicating allowlist entries and combining
     /// view metadata.
-    pub fn merge(&mut self, other: &Self);
+    pub fn merge(&mut self, other: &Self) -> crate::Result<()>;
 
     /// Construct an empty [`QuerySurface`].
     #[must_use]
     pub fn new() -> Self;
 
     /// Return the union of all surfaces in `surfaces`.
-    #[must_use]
-    pub fn r#union<'a>(surfaces: impl IntoIterator<Item = &'a Self>) -> Self;
+    pub fn r#union<'a>(surfaces: impl IntoIterator<Item = &'a Self>) -> crate::Result<Self>;
 
     /// Retain only allowlisted views matching `predicate` and drop metadata for
     /// excluded views.
@@ -3439,6 +3483,9 @@ impl ReadSession {
         options: &SandboxQueryOptions,
     ) -> crate::Result<SandboxQueryResult>;
 
+    /// Describe all public relations and functions on this pinned source.
+    pub async fn inventory(&self) -> crate::Result<SurfaceInventory>;
+
     /// Execute an independently authorized statement.
     pub async fn query(
         &self,
@@ -3556,7 +3603,7 @@ impl SandboxCancellation {
 
 /// Metadata for one projected column of an allowlisted [`ReadOnlySandbox`]
 /// view.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct SandboxColumnInfo {
     /// Projected column name.
     pub name: String,
@@ -3681,6 +3728,30 @@ pub enum SandboxFailureKind {
     /// The code does not establish a more specific cause.
     #[error("SQLite failure")]
     Other,
+}
+
+/// A callable public function on the selected surface.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct SandboxFunctionInfo {
+    /// Registered name.
+    pub name: String,
+    /// SQLite function kind.
+    pub kind: String,
+    /// Documentation supplied by the host.
+    pub metadata: FunctionMetadata,
+}
+
+/// One complete relationship between visible relations.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct SandboxJoin {
+    /// Related relation.
+    pub relation: String,
+    /// Local and related column pairs in declaration order.
+    pub columns: Vec<(String, String)>,
+    /// None when uniqueness cannot be established.
+    pub cardinality: Option<JoinCardinality>,
+    /// Optional explanation of the relationship.
+    pub description: Option<String>,
 }
 
 /// SQLite limits for every connection of a [`crate::ReadOnlySandbox`].
@@ -3958,7 +4029,7 @@ pub struct SandboxTableInfo {
 
 /// Detailed schema metadata for one allowlisted view exposed by a
 /// [`ReadOnlySandbox`].
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct SandboxTableSchema {
     /// Allowlisted view name.
     pub name: String,
@@ -3974,11 +4045,16 @@ pub struct SandboxTableSchema {
     pub primary_key: Vec<String>,
     /// Complete unconditional unique keys other than the primary key.
     pub unique_keys: Vec<Vec<String>>,
-    /// Foreign keys whose columns are visible on both selected tables.
-    pub joins: Vec<(String, Vec<(String, String)>)>,
+    /// Complete physical and documented relationships in both directions.
+    pub joins: Vec<SandboxJoin>,
     /// Public table shape. The implementation and its dependencies stay
     /// private.
     pub sql: String,
+}
+
+impl SandboxTableSchema {
+    /// Describe this result without the private query or its source names.
+    pub fn schema_sql(&self) -> String;
 }
 
 /// Operation context for bounded, cooperative host work. Call [`Self::check`]
@@ -4439,6 +4515,23 @@ impl StorageReport {
     /// and its connection separate from the sandbox. A file can contain
     /// pointer map pages that belong to neither a tree nor the freelist.
     pub async fn read(tx: &mut Transaction<&mut Connection>) -> crate::Result<Self>;
+}
+
+/// The permitted schema and callable functions for one pinned selection.
+#[derive(Clone, Eq, Hash, PartialEq)]
+pub struct SurfaceInventory {
+    /// Identity of the selection used for this inventory.
+    pub selection: Selection,
+    /// Visible relations in name order.
+    pub relations: Vec<SandboxTableSchema>,
+    /// Callable public functions in name order.
+    pub functions: Vec<SandboxFunctionInfo>,
+}
+
+impl SurfaceInventory {
+    /// Render the public shapes in inventory order. No private statements are
+    /// included.
+    pub fn schema_sql(&self) -> String;
 }
 
 /// Refer to [SQLite documentation] for the meaning of various synchronous settings.
@@ -4916,6 +5009,7 @@ pub struct ViewMetadata {
     pub description: Option<String>,
     /// Optional column descriptions keyed by lowercased column name.
     pub columns: BTreeMap<String, String>,
+    /* private fields */
 }
 
 /// Result of a WAL checkpoint operation.
@@ -5017,10 +5111,8 @@ impl WritableSandbox {
 
     /// Read ordinary table metadata and available functions on one snapshot.
     /// Include this transaction's uncommitted changes.
-    pub async fn inventory(
-        &self,
-        options: &SandboxQueryOptions,
-    ) -> crate::Result<(Selection, Vec<SandboxTableSchema>)>;
+    pub async fn inventory(&self, options: &SandboxQueryOptions)
+    -> crate::Result<SurfaceInventory>;
 
     /// Open an existing, exclusively named regular file. To create a database,
     /// the host first creates an empty file exclusively and captures its

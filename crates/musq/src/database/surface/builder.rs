@@ -1,7 +1,7 @@
 //! Host declarations for one module or one standalone selection.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex, PoisonError},
 };
 
@@ -111,6 +111,8 @@ pub struct QuerySurfaceBuilder {
     declaration: Declaration,
     /// Tables awaiting their predicates.
     tables: Vec<Projection>,
+    /// Documentation from public view scripts only.
+    view_metadata: BTreeMap<String, super::ViewMetadata>,
     /// First invalid operation, reported by build.
     error: Option<Error>,
 }
@@ -285,6 +287,12 @@ impl QuerySurfaceBuilder {
         match view_names(&script) {
             Ok(names) => {
                 if public {
+                    if let Err(error) = super::metadata::parse(&script)
+                        .and_then(|docs| super::metadata::merge(&mut self.view_metadata, docs))
+                    {
+                        self.error.get_or_insert(error);
+                        return self;
+                    }
                     self.declaration.exports.extend(names.iter().cloned());
                     self.declaration.public_views.extend(names.iter().cloned());
                 }
@@ -416,6 +424,7 @@ impl QuerySurfaceBuilder {
             return Err(invalid());
         }
         Ok(QuerySurface {
+            view_metadata: self.view_metadata,
             allowed_views: d.exports.clone(),
             declarations: vec![Arc::new(self.declaration)],
             ..QuerySurface::new()

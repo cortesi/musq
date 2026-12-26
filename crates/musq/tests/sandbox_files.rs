@@ -50,13 +50,15 @@ mod tests {
         assert_eq!(schema.unique_keys, [["y", "x"]]);
         assert_eq!(
             schema.joins,
-            vec![(
-                "parent".to_owned(),
-                vec![
+            vec![musq::SandboxJoin {
+                relation: "parent".to_owned(),
+                cardinality: Some(musq::JoinCardinality::OneToOne),
+                description: None,
+                columns: vec![
                     ("x".to_owned(), "b".to_owned()),
                     ("y".to_owned(), "a".to_owned())
                 ]
-            )]
+            }]
         );
         let session = file.read_session(&opts).await?;
         assert_eq!(session.tables().await?, file.tables(&opts).await?);

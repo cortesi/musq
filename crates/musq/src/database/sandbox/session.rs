@@ -180,6 +180,19 @@ impl ReadSession {
             .await
     }
 
+    /// Describe all public relations and functions on this pinned source.
+    pub async fn inventory(&self) -> Result<super::SurfaceInventory> {
+        self.run(async |reader| {
+            Ok(Ok(super::inventory::inspect(
+                &reader.conn,
+                &reader.ready.surface,
+                &reader.ready.schema,
+            )
+            .await?))
+        })
+        .await
+    }
+
     /// List the installed public relations on the pinned source.
     pub async fn tables(&self) -> Result<Vec<SandboxTableInfo>> {
         self.run(async |reader| {
@@ -424,7 +437,9 @@ mod tests {
             )
             .with_allowed_views(["åLIAS \"one\"", "ÅLIAS \"one\""])
             .describe_view("ålias \"One\"", "Labels.")
-            .describe_column("Ålias \"One\"", "Label", "Item name.");
+            .unwrap()
+            .describe_column("Ålias \"One\"", "Label", "Item name.")
+            .unwrap();
         let sandbox = ReadOnlySandbox::from_surface(&path, false, surface);
         let session = sandbox.read_session(&SandboxQueryOptions::new()).await?;
         let stats = || session.run(async |reader| Ok(reader.conn.statement_stats().await));
