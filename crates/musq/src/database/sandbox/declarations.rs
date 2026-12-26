@@ -269,7 +269,8 @@ struct Reads {
     functions: BTreeSet<(String, String)>,
 }
 
-/// Extract the SELECT body after the first `AS` keyword of a stored CREATE VIEW.
+/// Extract the SELECT body after the first `AS` keyword of a stored CREATE
+/// VIEW.
 fn view_body_sql(view: &ViewShape) -> Result<&str> {
     for token in sql_tokens(&view.sql) {
         let token = token.map_err(|_| rejected(SandboxRejection::Surface))?;
@@ -280,8 +281,8 @@ fn view_body_sql(view: &ViewShape) -> Result<&str> {
     Err(rejected(SandboxRejection::Surface))
 }
 
-/// Prepare all trusted view bodies under one shared recording authorizer without
-/// executing any row or expanding their stubbed children.
+/// Prepare all trusted view bodies under one shared recording authorizer
+/// without executing any row or expanding their stubbed children.
 fn record_all_sync(
     session: &mut WorkerSession,
     shapes: &[ViewShape],
@@ -636,7 +637,7 @@ pub(super) async fn validate(conn: &Connection, selected: &QuerySurface) -> Resu
                 .columns
                 .iter()
                 .chain(sig.inputs)
-                .any(|(n, _)| !identifier(n) || !columns.insert(n.to_ascii_lowercase()))
+                .any(|c| !identifier(c.name) || !columns.insert(c.name.to_ascii_lowercase()))
         {
             return Err(rejected(SandboxRejection::Surface));
         }
@@ -688,7 +689,8 @@ async fn validate_views(conn: &Connection, surface: &QuerySurface) -> Result<Acc
         .await
 }
 
-/// Synchronous body of [`validate_views`] running directly on the worker thread.
+/// Synchronous body of [`validate_views`] running directly on the worker
+/// thread.
 pub(super) fn validate_views_sync(
     session: &mut WorkerSession,
     surface: &QuerySurface,

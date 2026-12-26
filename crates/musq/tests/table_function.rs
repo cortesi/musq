@@ -14,9 +14,9 @@ mod tests {
     use musq::{
         Error, JournalMode, Musq, PrivateLookup, QuerySurface, ReadOnlySandbox, Result,
         SandboxBindings, SandboxCancellation, SandboxError, SandboxQueryOptions, SandboxWorkLimits,
-        SearchCorpus, SearchFragments, SearchTokenizer, TableContext, TableCursor, TableFunction,
-        TableSignature,
-        TableType::{Blob, Integer, Text},
+        SearchCorpus, SearchFragments, SearchTokenizer, TableColumn, TableContext, TableCursor,
+        TableFunction, TableSignature,
+        TableType::{Blob, Integer, Real, Text},
         Value, WorkResource,
         encode::Encode,
         query,
@@ -54,37 +54,39 @@ mod tests {
     }
     impl TableFunction for Sample {
         fn signature(&self) -> TableSignature {
-            TableSignature {
-                name: "sample_bytes",
-                inputs: &[
-                    ("arg_owner", Text),
-                    ("arg_key", Text),
-                    ("arg_start", Integer),
-                    ("arg_stop", Integer),
-                ],
-                columns: &[
-                    ("owner", Text),
-                    ("key", Text),
-                    ("start_byte", Integer),
-                    ("bytes", Blob),
-                ],
-                lookups: &[
-                    READ,
-                    PrivateLookup {
-                        sql: "SELECT pos FROM main.chunks WHERE owner=?1 AND key=?2 AND pos<=?3 ORDER BY pos DESC LIMIT 1",
-                        ..READ
-                    },
-                    PrivateLookup {
-                        sql: "SELECT data FROM main.chunks",
-                        tables: &[],
-                        inputs: &[],
-                    },
-                    PrivateLookup {
-                        sql: "SELECT bytes FROM sample_bytes('a','k',0,1)",
-                        tables: &[],
-                        inputs: &[],
-                    },
-                ],
+            const {
+                TableSignature {
+                    name: "sample_bytes",
+                    inputs: &[
+                        TableColumn::required("arg_owner", Text),
+                        TableColumn::required("arg_key", Text),
+                        TableColumn::required("arg_start", Integer),
+                        TableColumn::required("arg_stop", Integer),
+                    ],
+                    columns: &[
+                        TableColumn::required("owner", Text),
+                        TableColumn::required("key", Text),
+                        TableColumn::required("start_byte", Integer),
+                        TableColumn::required("bytes", Blob),
+                    ],
+                    lookups: &[
+                        READ,
+                        PrivateLookup {
+                            sql: "SELECT pos FROM main.chunks WHERE owner=?1 AND key=?2 AND pos<=?3 ORDER BY pos DESC LIMIT 1",
+                            ..READ
+                        },
+                        PrivateLookup {
+                            sql: "SELECT data FROM main.chunks",
+                            tables: &[],
+                            inputs: &[],
+                        },
+                        PrivateLookup {
+                            sql: "SELECT bytes FROM sample_bytes('a','k',0,1)",
+                            tables: &[],
+                            inputs: &[],
+                        },
+                    ],
+                }
             }
         }
         fn open(
@@ -241,11 +243,16 @@ mod tests {
 
     impl TableFunction for Pieces {
         fn signature(&self) -> TableSignature {
-            TableSignature {
-                name: "pieces",
-                inputs: &[("id", Integer)],
-                columns: &[("pos", Integer), ("data", Blob)],
-                lookups: &[],
+            const {
+                TableSignature {
+                    name: "pieces",
+                    inputs: &[TableColumn::required("id", Integer)],
+                    columns: &[
+                        TableColumn::required("pos", Integer),
+                        TableColumn::required("data", Blob),
+                    ],
+                    lookups: &[],
+                }
             }
         }
 
@@ -357,6 +364,7 @@ mod tests {
         assert_eq!(session.tables().await?, tables);
         let schema = db.schema("sample_bytes", &opts).await?;
         assert_eq!(schema.columns.len(), 4);
+        assert_eq!(schema.nullable, [Some(false); 4]);
         assert_eq!(session.schema("SAMPLE_BYTES").await?, schema);
         session.close().await?;
         db.explain(CALL, &none, &opts).await?;
@@ -573,6 +581,64 @@ mod tests {
             db.query(CALL, &SandboxBindings::None, &opts).await?.rows[1][3].blob()?,
             b"xyz"
         );
+        Ok(())
+    }
+
+    struct Echo;
+    struct EchoCursor(Option<Value>);
+
+    impl TableFunction for Echo {
+        fn signature(&self) -> TableSignature {
+            const {
+                TableSignature {
+                    name: "echo_real",
+                    inputs: &[TableColumn::nullable("arg", Real)],
+                    columns: &[TableColumn::nullable("answer", Real)],
+                    lookups: &[],
+                }
+            }
+        }
+        fn open(
+            &self,
+            _: &mut TableContext<'_>,
+            args: &[Value],
+            _: u32,
+        ) -> Result<Box<dyn TableCursor>> {
+            Ok(Box::new(EchoCursor(Some(args[0].clone()))))
+        }
+    }
+
+    impl TableCursor for EchoCursor {
+        fn next(&mut self, _: &mut TableContext<'_>) -> Result<Option<Vec<Value>>> {
+            Ok(self.0.take().map(|v| vec![v]))
+        }
+    }
+
+    #[tokio::test]
+    async fn nullable_inputs_and_results_preserve_real_values() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("nullable.db");
+        let _pool = fixture(&path).await?;
+        let db = ReadOnlySandbox::from_surface(
+            &path,
+            false,
+            QuerySurface::new().with_table_function(Echo),
+        );
+        let opts = SandboxQueryOptions::new();
+        let schema = db.schema("echo_real", &opts).await?;
+        assert_eq!(schema.nullable, [Some(true)]);
+        assert_eq!(schema.columns[0].data_type.as_deref(), Some("REAL"));
+        let result=db.query("WITH v(x) AS (VALUES(NULL),(1.25)) SELECT answer FROM v CROSS JOIN echo_real(x) ORDER BY answer", &SandboxBindings::None, &opts).await?;
+        assert_eq!(result.rows.len(), 2);
+        assert!(result.rows[0][0].is_null());
+        assert_eq!(result.rows[1][0].double()?, 1.25);
+        for arg in ["", "1", "'1.25'", "CAST(X'ff' AS TEXT)"] {
+            let sql = format!("SELECT * FROM echo_real({arg})");
+            assert!(
+                db.query(&sql, &SandboxBindings::None, &opts).await.is_err(),
+                "{sql}"
+            );
+        }
         Ok(())
     }
 }

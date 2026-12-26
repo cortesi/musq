@@ -190,8 +190,14 @@ impl SearchFragments<'_> {
     ) -> Result<String> {
         let sig = surface.table_signature(self.function).ok_or_else(invalid)?;
         if self.arguments.len() != sig.inputs.len()
-            || !sig.columns.contains(&(self.offset, TableType::Integer))
-            || !sig.columns.contains(&(self.value, TableType::Blob))
+            || !sig
+                .columns
+                .iter()
+                .any(|c| c.name == self.offset && c.ty == TableType::Integer && !c.nullable)
+            || !sig
+                .columns
+                .iter()
+                .any(|c| c.name == self.value && c.ty == TableType::Blob && !c.nullable)
         {
             return Err(invalid());
         }

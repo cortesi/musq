@@ -116,7 +116,12 @@ impl<'a> Projection<'a> {
 /// Only direct projections inherit physical constraints.
 pub(super) fn describe(surface: &QuerySurface, schema: &mut SandboxTableSchema) {
     let Some(source) = Projection::selected(surface, &schema.name) else {
-        schema.kind = if surface.table_signature(&schema.name).is_some() {
+        schema.kind = if let Some(sig) = surface.table_signature(&schema.name) {
+            schema.nullable = sig
+                .columns
+                .iter()
+                .map(|column| Some(column.nullable))
+                .collect();
             "table_function"
         } else if surface.declarations.is_empty() {
             "view"

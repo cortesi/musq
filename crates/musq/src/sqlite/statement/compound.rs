@@ -304,7 +304,8 @@ pub fn prepare_oneshot(
         let query_ptr = tail.as_ptr() as *const c_char;
         let query_len = tail.len() as i32;
 
-        // SAFETY: `conn` owns a live connection; `query_ptr` points to `query_len` valid bytes.
+        // SAFETY: `conn` owns a live connection; `query_ptr` points to
+        // `query_len` valid bytes.
         unsafe {
             ffi::prepare_v3(
                 conn.as_ptr(),

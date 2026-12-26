@@ -48,8 +48,9 @@ async fn pin(conn: &Connection) -> Result<()> {
                 Ok(())
             })?;
             verify_snapshot_sync(session)?;
-            // A hook can replace a read transaction with another read transaction.
-            // Keep a tracked savepoint across resolution and setup to detect this.
+            // A hook can replace a read transaction with another read
+            // transaction. Keep a tracked savepoint across resolution and setup
+            // to detect this.
             session.begin_sync(TransactionBehavior::Deferred)
         })
         .await
@@ -1311,7 +1312,7 @@ impl AuthorizerPolicy {
                 arg1.is_some_and(|n| n.eq_ignore_ascii_case(sig.name))
                     && arg2.is_some_and(|col| {
                         col.is_empty()
-                            || sig.columns.iter().any(|(n, _)| n.eq_ignore_ascii_case(col))
+                            || sig.columns.iter().any(|c| c.name.eq_ignore_ascii_case(col))
                     })
             })
         {
@@ -1508,8 +1509,9 @@ async fn read_surface_names(
         return conn
             .worker
             .batch(move |session| {
-                // Release the setup savepoint. If a hook ended the original transaction
-                // the savepoint is gone, even if main is back in read mode.
+                // Release the setup savepoint. If a hook ended the original
+                // transaction the savepoint is gone, even if main is back in
+                // read mode.
                 verify_snapshot_sync(session)?;
                 session.commit_sync()?;
                 verify_snapshot_sync(session)?;

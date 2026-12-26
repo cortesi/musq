@@ -4444,8 +4444,27 @@ impl TableBuilder {
     -> QuerySurfaceBuilder;
 }
 
-/// Column name and required storage class.
-pub type TableColumn = (&'static str, TableType);
+/// A visible result column or hidden argument. NULL is independent of storage
+/// class.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct TableColumn {
+    /// SQL identifier, unique across inputs and results.
+    pub name: &'static str,
+    /// SQLite storage class for non-null values.
+    pub ty: TableType,
+    /// Accept SQL NULL in addition to the declared class.
+    pub nullable: bool,
+}
+
+impl TableColumn {
+    /// Permit SQL NULL. A nullable input still requires an argument.
+    #[must_use]
+    pub const fn nullable(name: &'static str, ty: TableType) -> Self;
+
+    /// Require a non-null value of the declared storage class.
+    #[must_use]
+    pub const fn required(name: &'static str, ty: TableType) -> Self;
+}
 
 /// Access to the current operation inside a synchronous worker callback.
 pub struct TableContext<'a> {/* private fields */}
@@ -4466,7 +4485,7 @@ impl !Sync for TableContext {}
 /// and 16 required inputs are supported.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct TableSignature {
-    /// Public relation name.
+    /// Relation name.
     pub name: &'static str,
     /// Required hidden arguments.
     pub inputs: &'static [TableColumn],
@@ -4481,6 +4500,8 @@ pub struct TableSignature {
 pub enum TableType {
     /// Signed 64-bit integer.
     Integer,
+    /// SQLite floating point value.
+    Real,
     /// UTF-8 string.
     Text,
     /// Binary data.

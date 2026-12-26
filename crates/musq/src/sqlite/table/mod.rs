@@ -23,6 +23,8 @@ mod callbacks;
 pub enum TableType {
     /// Signed 64-bit integer.
     Integer,
+    /// SQLite floating point value.
+    Real,
     /// UTF-8 string.
     Text,
     /// Binary data.
@@ -34,12 +36,17 @@ impl TableType {
     pub(crate) fn sql(self) -> &'static str {
         match self {
             Self::Integer => "INTEGER",
+            Self::Real => "REAL",
             Self::Text => "TEXT",
             Self::Blob => "BLOB",
         }
     }
     /// Check before calling host code or returning a row.
     fn accepts(self, value: &Value) -> bool {
+        // SQLite maps NaN to NULL on output. Require an explicit NULL instead.
+        if let (Self::Real, Value::Double { value, .. }) = (self, value) {
+            return !value.is_nan();
+        }
         matches!(
             (self, value),
             (Self::Text, Value::Text { .. })
@@ -49,8 +56,44 @@ impl TableType {
     }
 }
 
-/// Column name and required storage class.
-pub type TableColumn = (&'static str, TableType);
+/// A visible result column or hidden argument. NULL is independent of storage
+/// class.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct TableColumn {
+    /// SQL identifier, unique across inputs and results.
+    pub name: &'static str,
+    /// SQLite storage class for non-null values.
+    pub ty: TableType,
+    /// Accept SQL NULL in addition to the declared class.
+    pub nullable: bool,
+}
+
+impl TableColumn {
+    /// Require a non-null value of the declared storage class.
+    #[must_use]
+    pub const fn required(name: &'static str, ty: TableType) -> Self {
+        Self {
+            name,
+            ty,
+            nullable: false,
+        }
+    }
+
+    /// Permit SQL NULL. A nullable input still requires an argument.
+    #[must_use]
+    pub const fn nullable(name: &'static str, ty: TableType) -> Self {
+        Self {
+            name,
+            ty,
+            nullable: true,
+        }
+    }
+
+    /// Validate the storage class before the host or caller sees the value.
+    fn accepts(self, value: &Value) -> bool {
+        self.ty.accepts(value) || (self.nullable && matches!(value, Value::Null { .. }))
+    }
+}
 
 /// Reviewed single SELECT. Use numbered parameters and qualify tables with
 /// main. The first row is the result. Functions, virtual tables and views are
@@ -69,7 +112,7 @@ pub struct PrivateLookup {
 /// and 16 required inputs are supported.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct TableSignature {
-    /// Public relation name.
+    /// Relation name.
     pub name: &'static str,
     /// Required hidden arguments.
     pub inputs: &'static [TableColumn],
@@ -281,7 +324,8 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        Definition, Module, TableContext, TableCursor, TableFunction, TableSignature, TableType,
+        Definition, Module, TableColumn, TableContext, TableCursor, TableFunction, TableSignature,
+        TableType,
     };
     use crate::{Musq, Result, SandboxQueryOptions, SandboxWork, Value, query};
 
@@ -293,11 +337,13 @@ mod tests {
     }
     impl TableFunction for Empty {
         fn signature(&self) -> TableSignature {
-            TableSignature {
-                name: "direct",
-                inputs: &[("arg", TableType::Integer)],
-                columns: &[("n", TableType::Integer)],
-                lookups: &[],
+            const {
+                TableSignature {
+                    name: "direct",
+                    inputs: &[TableColumn::required("arg", TableType::Integer)],
+                    columns: &[TableColumn::required("n", TableType::Integer)],
+                    lookups: &[],
+                }
             }
         }
         fn open(

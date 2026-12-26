@@ -293,7 +293,8 @@ impl StatementHandle {
     pub(crate) fn column_index(&self, expected: &str) -> crate::Result<usize> {
         let count = self.column_count();
         for index in 0..count {
-            // SAFETY: this handle owns a live prepared statement and `index < count`.
+            // SAFETY: this handle owns a live prepared statement and `index <
+            // count`.
             let name = unsafe { ffi::column_name(self.ptr.as_ptr(), index as i32) };
             if name.is_null() {
                 return Err(self.last_error().into());

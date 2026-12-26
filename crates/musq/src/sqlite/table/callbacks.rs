@@ -102,11 +102,11 @@ unsafe extern "C" fn connect(
         let fields = sig
             .columns
             .iter()
-            .map(|(n, t)| format!("{} {}", quote_identifier(n), t.sql()))
+            .map(|col| format!("{} {}", quote_identifier(col.name), col.ty.sql()))
             .chain(
                 sig.inputs
                     .iter()
-                    .map(|(n, _)| format!("{} HIDDEN", quote_identifier(n))),
+                    .map(|col| format!("{} HIDDEN", quote_identifier(col.name))),
             )
             .collect::<Vec<_>>()
             .join(",");
@@ -205,7 +205,7 @@ impl Scan {
                 .columns
                 .iter()
                 .zip(&values)
-                .all(|((_, ty), v)| ty.accepts(v))
+                .all(|(col, v)| col.accepts(v))
         {
             return Err(refused());
         }
@@ -285,10 +285,14 @@ unsafe extern "C" fn filter(
         let memory = work.reserve(size)?;
         let def = &ctx.module.definition;
         let mut values = Vec::with_capacity(ptrs.len());
-        for (&ptr, (_, ty)) in ptrs.iter().zip(def.signature.inputs) {
+        for (&ptr, col) in ptrs.iter().zip(def.signature.inputs) {
             // SAFETY: SQLite owns this value until xFilter returns.
             let v = unsafe { value_from_sqlite(ptr) };
-            if !ty.accepts(&v) {
+            // Invalid UTF-8 also decodes to Value::Null. Only a real SQL NULL
+            // can satisfy a nullable argument.
+            // SAFETY: ptr is a live argument of this callback.
+            let null = unsafe { sys::sqlite3_value_type(ptr) == sys::SQLITE_NULL };
+            if v.is_null() != null || !col.accepts(&v) {
                 return Err(refused());
             }
             values.push(v);

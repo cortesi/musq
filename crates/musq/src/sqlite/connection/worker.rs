@@ -1187,7 +1187,8 @@ impl WorkerSession {
         res
     }
 
-    /// Install an authorizer callback synchronously and clear cached statements.
+    /// Install an authorizer callback synchronously and clear cached
+    /// statements.
     pub(crate) fn set_authorizer_sync(
         &mut self,
         callback: sqlite_hooks::AuthorizerFn,
