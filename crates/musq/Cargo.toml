@@ -21,6 +21,7 @@ bstr = ["dep:bstr"]
 json = ["dep:serde", "dep:serde_json", "dep:base64"]
 
 [dependencies]
+blake3.workspace = true
 base64 = { version = "0.22", optional = true }
 tempfile.workspace = true
 musq-macros.workspace = true

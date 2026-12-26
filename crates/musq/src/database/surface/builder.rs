@@ -7,7 +7,7 @@ use std::{
 
 use futures_core::future::BoxFuture;
 
-use super::{QuerySurface, SandboxPrepareHook};
+use super::{PrivateRows, PrivateTable, QuerySurface, SandboxPrepareHook};
 use crate::{
     ActionCode, AuthResult, Connection, Error, FunctionFlags, Result, SandboxError,
     SandboxRejection, SandboxWork, Value, quote_identifier, sql_tokens,
@@ -50,7 +50,9 @@ pub(in crate::database) struct Declaration {
     pub scripts: Vec<String>,
     /// Names of public views, excluding direct projections and table functions.
     pub public_views: Vec<String>,
-    /// Names installed by every view script, including private helpers.
+    /// Session tables installed by this declaration.
+    pub private_tables: Vec<PrivateTable>,
+    /// Names of views, projections and private tables.
     pub view_names: Vec<String>,
     /// Public names before narrowing.
     pub exports: Vec<String>,
@@ -234,6 +236,34 @@ impl QuerySurfaceBuilder {
             if table.predicate.replace(predicate.clone()).is_some() {
                 self.fail();
                 break;
+            }
+        }
+        self
+    }
+
+    /// Load indexed rows for this declaration's private views once per reader.
+    /// Supply one CREATE TEMP TABLE statement. Use INTEGER, INT, TEXT, REAL
+    /// or BLOB columns with optional NOT NULL, PRIMARY KEY and UNIQUE.
+    /// STRICT and WITHOUT ROWID are optional. Read the pinned snapshot from
+    /// the connection and push values in column order into the supplied sink.
+    pub fn private_table<F>(mut self, ddl: impl Into<String>, load: F) -> Self
+    where
+        F: for<'a> Fn(
+                &'a Connection,
+                &'a SandboxWork,
+                &'a mut PrivateRows,
+            ) -> BoxFuture<'a, Result<()>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        match PrivateTable::new(ddl.into(), Arc::new(load)) {
+            Ok(table) => {
+                self.declaration.view_names.push(table.name.clone());
+                self.declaration.private_tables.push(table);
+            }
+            Err(e) => {
+                self.error.get_or_insert(e);
             }
         }
         self

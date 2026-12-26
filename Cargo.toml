@@ -24,6 +24,7 @@ categories = ["database", "asynchronous"]
 authors = ["Aldo Cortesi <aldo@corte.si>"]
 
 [workspace.dependencies]
+blake3 = "1"
 same-file = "1"
 tempfile = "3"
 musq = { path = "crates/musq", version = "0.0.4" }

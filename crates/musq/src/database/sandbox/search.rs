@@ -320,19 +320,7 @@ impl Index {
         work: &SandboxWork,
         options: &SandboxQueryOptions,
     ) -> Result<()> {
-        let (size,): (u64,) = query_as("PRAGMA temp.page_size").fetch_one(conn).await?;
-        let pages = work
-            .limits()
-            .temp_bytes
-            .checked_div(size)
-            .filter(|n| *n > 0)
-            .ok_or_else(|| work.fail(WorkResource::TempBytes))?;
-        let (actual,): (u64,) = query_as(&format!("PRAGMA temp.max_page_count={pages}"))
-            .fetch_one(conn)
-            .await?;
-        if actual > pages {
-            return Err(work.fail(WorkResource::TempBytes));
-        }
+        super::private::bound_pages(conn, work).await?;
         conn.register_function(
             "_musq_ref",
             1,

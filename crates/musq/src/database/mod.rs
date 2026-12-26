@@ -37,7 +37,8 @@ pub use self::{
     },
     storage::{StorageReport, TreeKind, TreeStorage},
     surface::{
-        QuerySurface, QuerySurfaceBuilder, SandboxPrepareHook, Scope, TableBuilder, ViewMetadata,
+        PrivateRows, QuerySurface, QuerySurfaceBuilder, SandboxPrepareHook, Scope, TableBuilder,
+        ViewMetadata,
     },
 };
 use crate::{

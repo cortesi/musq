@@ -2706,6 +2706,16 @@ pub struct PrivateLookup {
     pub inputs: &'static [TableType],
 }
 
+/// A budgeted input buffer for one session's private table. Submit rows in
+/// stable order so identical snapshots have identical selection identities.
+pub struct PrivateRows {/* private fields */}
+
+impl PrivateRows {
+    /// Append a row in declared column order. Nulls require nullable columns.
+    /// No SQLite coercion or automatic assignment of integer keys is allowed.
+    pub fn push(&mut self, row: Vec<Value>) -> crate::Result<()>;
+}
+
 /// Raw SQL query with bind parameters. Returned by [`query`].
 #[derive(Clone, Debug)]
 #[must_use = "query must be executed to affect database"]
@@ -3133,6 +3143,22 @@ impl QuerySurfaceBuilder {
         flags: FunctionFlags,
         function: impl 'static + Fn(&[Value], &SandboxWork) -> crate::Result<Value> + Send + Sync,
     ) -> Self;
+
+    /// Load indexed rows for this declaration's private views once per reader.
+    /// Supply one CREATE TEMP TABLE statement. Use INTEGER, INT, TEXT, REAL
+    /// or BLOB columns with optional NOT NULL, PRIMARY KEY and UNIQUE.
+    /// STRICT and WITHOUT ROWID are optional. Read the pinned snapshot from
+    /// the connection and push values in column order into the supplied sink.
+    pub fn private_table<F>(self, ddl: impl Into<String>, load: F) -> Self
+    where
+        F: 'static
+            + Send
+            + Sync
+            + for<'a> Fn(
+                &'a Connection,
+                &'a SandboxWork,
+                &'a mut PrivateRows,
+            ) -> BoxFuture<'a, crate::Result<()>>;
 
     /// Install private TEMP views that may access this owner's storage.
     pub fn private_views(self, ddl: impl Into<String>) -> Self;

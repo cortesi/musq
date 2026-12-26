@@ -16,8 +16,11 @@ use crate::{
 
 /// Trusted definitions grouped by module.
 mod builder;
+mod private;
 pub(super) use builder::{Declaration, invalid, unique};
 pub use builder::{QuerySurfaceBuilder, Scope, TableBuilder};
+pub use private::PrivateRows;
+pub(super) use private::PrivateTable;
 
 /// Produce the complete surface for one pinned snapshot.
 type Resolver = Arc<

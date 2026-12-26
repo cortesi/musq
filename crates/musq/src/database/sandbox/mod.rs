@@ -30,6 +30,7 @@ use crate::{
 mod declarations;
 /// Public facts for selected projections.
 mod facts;
+mod private;
 mod search;
 mod session;
 mod writable;
@@ -1504,6 +1505,7 @@ async fn read_surface_names(
     conn: &Connection,
     surface: &QuerySurface,
 ) -> Result<SandboxSchemaNames> {
+    let private = private::load(conn, surface).await?;
     if surface.tables.is_empty() {
         let surface = surface.clone();
         return conn
@@ -1515,7 +1517,9 @@ async fn read_surface_names(
                 verify_snapshot_sync(session)?;
                 session.commit_sync()?;
                 verify_snapshot_sync(session)?;
-                let access = Arc::new(declarations::validate_views_sync(session, &surface)?);
+                let mut access = declarations::validate_views_sync(session, &surface)?;
+                access.selection.private_tables = private;
+                let access = Arc::new(access);
                 let mut temp_views = Vec::new();
                 session.query_oneshot_sync(
                     "SELECT name FROM temp.sqlite_schema WHERE type = 'view'",
@@ -1544,7 +1548,9 @@ async fn read_surface_names(
             verify_snapshot_sync(session)
         })
         .await?;
-    let access = Arc::new(declarations::validate(conn, surface).await?);
+    let mut access = declarations::validate(conn, surface).await?;
+    access.selection.private_tables = private;
+    let access = Arc::new(access);
     let (temp_views, main_tables) = conn
         .worker
         .batch(|session| {
@@ -2364,6 +2370,7 @@ impl Ready {
                 &defs,
                 &self.surface.allowed_views,
                 &self.schema.temp_views,
+                &self.schema.access.selection,
             )?;
             Ok(defs)
         });
@@ -2494,10 +2501,14 @@ fn reject_colliding_cte_names(
     cte_defs: &[CteDef],
     allowed_views: &[String],
     temp_views: &[String],
+    selection: &Selection,
 ) -> Result<()> {
     for def in cte_defs {
         if contains_ascii_ci(allowed_views, &def.name)
             || contains_ascii_ci(temp_views, &def.name)
+            || selection
+                .private_tables
+                .contains_key(&def.name.to_ascii_lowercase())
             || is_forbidden_catalog_table(&def.name)
             || is_builtin_table_function(&def.name)
         {

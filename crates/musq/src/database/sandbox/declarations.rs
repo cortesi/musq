@@ -22,6 +22,8 @@ use crate::{
 /// Scope values never enter SQL, discovery results or debug output.
 #[derive(Clone, PartialEq, Eq, Hash, Default)]
 pub struct Selection {
+    /// Private table definitions and rows. Only the digest survives setup.
+    pub(super) private_tables: BTreeMap<String, [u8; 32]>,
     /// Trusted signatures, including private SQL and dependencies.
     signatures: Vec<crate::TableSignature>,
     /// Physical dependencies of the public roots.
@@ -427,6 +429,14 @@ impl Graph<'_> {
                 if projection.is_some() || (target != index && !contains_ascii_ci(&d.uses, table)) {
                     return Err(rejected(SandboxRejection::Surface));
                 }
+            } else if d
+                .private_tables
+                .iter()
+                .any(|t| t.name.eq_ignore_ascii_case(table))
+            {
+                if public || projection.is_some() {
+                    return Err(rejected(SandboxRejection::Surface));
+                }
             } else if !db.is_empty() {
                 return Err(rejected(SandboxRejection::Surface));
             }
@@ -477,6 +487,12 @@ impl Graph<'_> {
                     "main"
                 } else if self.views.contains_key(table) {
                     pending.push(table.clone());
+                    "temp"
+                } else if d
+                    .private_tables
+                    .iter()
+                    .any(|t| t.name.eq_ignore_ascii_case(table))
+                {
                     "temp"
                 } else {
                     continue;
