@@ -984,7 +984,8 @@ impl Connection {
     /// handle. Dropping a connection also shuts the worker down when the
     /// command channel is dropped. Call `close` when you need to wait for
     /// that shutdown and handle errors from `PRAGMA optimize` when
-    /// optimize-on-close is enabled.
+    /// optimize-on-close is enabled. The connection is closed also when
+    /// `close` returns such an error.
     ///
     /// The returned future **must** be awaited to ensure the connection is
     /// fully closed.

@@ -4,7 +4,9 @@ mod support;
 
 #[cfg(test)]
 mod tests {
-    use musq::{Musq, query, query_scalar};
+    use std::sync::Arc;
+
+    use musq::{ActionCode, AuthResult, Connection, Error, Musq, query, query_scalar};
     use tokio::time::{Duration, sleep};
 
     use crate::support::connection;
@@ -28,6 +30,34 @@ mod tests {
             .await?;
         assert_eq!(count, 1);
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn close_waits_for_the_worker_when_optimize_fails() -> anyhow::Result<()> {
+        // Without the wait, the worker can still win the race, so try often.
+        for _ in 0..64 {
+            let conn = Connection::connect_with(&Musq::new().optimize_on_close(true)).await?;
+            let open = Arc::new(());
+            let watch = Arc::downgrade(&open);
+            conn.set_authorizer(move |action, _, _, _, _| {
+                let _open = &open;
+                if action == ActionCode::Pragma {
+                    AuthResult::Deny
+                } else {
+                    AuthResult::Ok
+                }
+            })
+            .await?;
+
+            let error = conn.close().await.expect_err("optimize is denied");
+            assert!(matches!(error, Error::Sqlite(_)), "{error:?}");
+            // The worker drops the authorizer when it closes the connection.
+            assert!(
+                watch.upgrade().is_none(),
+                "close returned with an open connection"
+            );
+        }
         Ok(())
     }
 
