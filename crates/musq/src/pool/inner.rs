@@ -107,11 +107,16 @@ impl PoolInner {
     }
 
     /// Close all idle connections currently sitting in the idle queue.
-    async fn close_idle_connections(&self) {
-        while let Some(conn) = self.idle_conns.pop() {
-            self.num_idle.fetch_sub(1, Ordering::AcqRel);
-            let _close_result = conn.close().await;
-            self.size.fetch_sub(1, Ordering::AcqRel);
+    ///
+    /// Each connection holds a permit while it closes, as a checked-out one
+    /// does. A concurrent close then waits for it, and a cancelled close still
+    /// gives back its permit and its place in the pool.
+    async fn close_idle_connections(self: &Arc<Self>) {
+        while let Ok(permit) = self.semaphore.acquire().await {
+            let Ok(floating) = self.pop_idle(permit) else {
+                return;
+            };
+            let _close_result = floating.close().await;
         }
     }
 
