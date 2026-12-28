@@ -404,12 +404,11 @@ impl Drop for StatementHandle {
         // SAFETY: we have exclusive access to the `StatementHandle` here
         {
             // Ensure the statement is reset before finalizing so that
-            // sqlite3_finalize does not return SQLITE_BUSY.
+            // sqlite3_finalize does not return SQLITE_BUSY. A reset only
+            // repeats the error of the last step, which its caller has.
             // SAFETY: this handle still owns the statement until finalize
             // returns.
-            if let Err(e) = unsafe { ffi::reset(self.ptr.as_ptr()) } {
-                tracing::error!(codes = ?e.codes(), "sqlite3_reset before finalize failed");
-            }
+            let _last_step = unsafe { ffi::reset(self.ptr.as_ptr()) };
 
             // https://sqlite.org/c3ref/finalize.html
             // Never touch the statement pointer after finalize, and never panic
@@ -426,6 +425,16 @@ mod tests {
     use std::{
         ffi::CString,
         ptr::{self, NonNull},
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+
+    use tracing::{
+        Event, Metadata, Subscriber,
+        span::{Attributes, Id, Record},
+        subscriber::with_default,
     };
 
     use super::*;
@@ -491,11 +500,44 @@ mod tests {
         }
     }
 
+    /// Counts every log event of the thread.
+    struct CountEvents(Arc<AtomicUsize>);
+
+    impl Subscriber for CountEvents {
+        fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _attrs: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &Id, _values: &Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+
+        fn event(&self, _event: &Event<'_>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn enter(&self, _span: &Id) {}
+
+        fn exit(&self, _span: &Id) {}
+    }
+
     #[test]
-    fn drop_after_failed_step_does_not_panic() {
+    fn drop_after_failed_step_is_silent_and_does_not_panic() {
         let db = open_memory();
         let stmt = prepare_failing_insert(db);
-        drop(StatementHandle::new(stmt));
+        let events = Arc::new(AtomicUsize::new(0));
+        with_default(CountEvents(Arc::clone(&events)), || {
+            drop(StatementHandle::new(stmt));
+        });
+        assert_eq!(
+            events.load(Ordering::SeqCst),
+            0,
+            "the caller of the step already has its error"
+        );
         unsafe { ffi::close(db) }.unwrap();
     }
 }
