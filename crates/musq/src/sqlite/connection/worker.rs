@@ -812,10 +812,7 @@ impl WorkerSession {
     /// Compile `query`, warm the statement cache, and return its result
     /// column names.
     fn prepare(&mut self, query: &str, tx: oneshot::Sender<Result<Prepared>>) {
-        let _timeout = arm_timeout(self.timeout.as_deref());
-        let res = prepare(&mut self.conn, query);
-        reconcile_transaction_depth(&mut self.conn, &self.shared, &mut self.transaction_aborted);
-        tx.send(res).ok();
+        tx.send(self.prepare_sync(query)).ok();
     }
 
     /// Step the authorized statement and reset all bindings before replying.
@@ -880,25 +877,10 @@ impl WorkerSession {
         behavior: TransactionBehavior,
         tx: rendezvous_oneshot::Sender<Result<()>>,
     ) -> bool {
-        self.transaction_aborted = false;
-        let _timeout = arm_timeout(self.timeout.as_deref());
-        let depth = self.conn.transaction_depth;
-        let sql = begin_sql(depth, behavior);
-        let res = {
-            let _logger = self
-                .conn
-                .log_settings
-                .filter(LogSettings::is_enabled)
-                .map(|settings| QueryLogger::new(&sql, settings));
-            self.conn.handle.exec(&sql)
-        }
-        .map(|_| {
-            set_transaction_depth(&mut self.conn, &self.shared, depth + 1);
-        });
-        reconcile_transaction_depth(&mut self.conn, &self.shared, &mut self.transaction_aborted);
+        let res = self.begin_sync(behavior);
         let res_ok = res.is_ok();
-
         if tx.blocking_send(res).is_err() && res_ok {
+            let _timeout = arm_timeout(self.timeout.as_deref());
             let depth = self.conn.transaction_depth;
             if let Err(error) = self.conn.handle.exec(rollback_sql(depth)).map(|_| {
                 set_transaction_depth(&mut self.conn, &self.shared, depth - 1);
@@ -912,42 +894,7 @@ impl WorkerSession {
 
     /// Commit the current transaction or savepoint.
     fn commit(&mut self, tx: rendezvous_oneshot::Sender<Result<()>>) {
-        if self.transaction_aborted {
-            tx.blocking_send(Err(Error::TransactionAborted)).ok();
-            return;
-        }
-
-        debug_assert_depth_matches_autocommit(&self.conn);
-        let _timeout = arm_timeout(self.timeout.as_deref());
-        let depth = self.conn.transaction_depth;
-        let res = if depth > 0 {
-            let sql = commit_sql(depth);
-            let exec_res = {
-                let _logger = self
-                    .conn
-                    .log_settings
-                    .filter(LogSettings::is_enabled)
-                    .map(|settings| QueryLogger::new(&sql, settings));
-                self.conn.handle.exec(&sql)
-            };
-            exec_res.map(|_| {
-                set_transaction_depth(&mut self.conn, &self.shared, depth - 1);
-            })
-        } else {
-            Ok(())
-        };
-        if res.is_err() {
-            reconcile_transaction_depth(
-                &mut self.conn,
-                &self.shared,
-                &mut self.transaction_aborted,
-            );
-        } else {
-            debug_assert_depth_matches_autocommit(&self.conn);
-            if depth == 1 {
-                self.maybe_delta_wal_checkpoint();
-            }
-        }
+        let res = self.commit_sync();
         let res_ok = res.is_ok();
         if tx.blocking_send(res).is_err() && res_ok {
             self.ignore_next_start_rollback = true;
@@ -961,41 +908,7 @@ impl WorkerSession {
             return;
         }
 
-        if self.transaction_aborted {
-            if let Some(tx) = tx {
-                tx.blocking_send(Err(Error::TransactionAborted)).ok();
-            }
-            return;
-        }
-
-        debug_assert_depth_matches_autocommit(&self.conn);
-        let _timeout = arm_timeout(self.timeout.as_deref());
-        let depth = self.conn.transaction_depth;
-        let res = if depth > 0 {
-            let sql = rollback_sql(depth);
-            let exec_res = {
-                let _logger = self
-                    .conn
-                    .log_settings
-                    .filter(LogSettings::is_enabled)
-                    .map(|settings| QueryLogger::new(&sql, settings));
-                self.conn.handle.exec(&sql)
-            };
-            exec_res.map(|_| {
-                set_transaction_depth(&mut self.conn, &self.shared, depth - 1);
-            })
-        } else {
-            Ok(())
-        };
-        if res.is_err() {
-            reconcile_transaction_depth(
-                &mut self.conn,
-                &self.shared,
-                &mut self.transaction_aborted,
-            );
-        } else {
-            debug_assert_depth_matches_autocommit(&self.conn);
-        }
+        let res = self.rollback_sync();
         let res_ok = res.is_ok();
         if let Some(tx) = tx
             && tx.blocking_send(res).is_err()
@@ -1048,40 +961,18 @@ impl WorkerSession {
         tx.send(Ok(())).ok();
     }
 
-    /// Install an authorizer callback and clear cached statements so all future
-    /// prepares are checked by the new authorizer.
+    /// Install an authorizer callback.
     fn install_authorizer(
         &mut self,
         callback: sqlite_hooks::AuthorizerFn,
         tx: oneshot::Sender<Result<()>>,
     ) {
-        let db = self.conn.handle.as_ptr();
-        let state = sqlite_hooks::AuthorizerState::new(callback);
-        // SAFETY: the worker owns a live SQLite connection handle.
-        let res = unsafe { sqlite_hooks::set_authorizer(db, state) }.map(|ptr| {
-            if let Some(prev) = self.authorizer.replace(ptr) {
-                // SAFETY: `prev` was replaced in SQLite and is no longer
-                // referenced.
-                unsafe { sqlite_hooks::drop_authorizer(prev) };
-            }
-            self.clear_statements();
-        });
-        tx.send(res.map_err(Error::from)).ok();
+        tx.send(self.set_authorizer_sync(callback)).ok();
     }
 
-    /// Remove the active authorizer callback and clear cached statements.
+    /// Remove the active authorizer callback.
     fn clear_authorizer(&mut self, tx: oneshot::Sender<Result<()>>) {
-        let db = self.conn.handle.as_ptr();
-        // SAFETY: the worker owns a live SQLite connection handle.
-        let res = unsafe { sqlite_hooks::clear_authorizer(db) }.map(|()| {
-            if let Some(prev) = self.authorizer.take() {
-                // SAFETY: SQLite authorizer has been cleared so `prev` is no
-                // longer referenced.
-                unsafe { sqlite_hooks::drop_authorizer(prev) };
-            }
-            self.clear_statements();
-        });
-        tx.send(res.map_err(Error::from)).ok();
+        tx.send(self.clear_authorizer_sync()).ok();
     }
 
     /// Register a scalar function on this connection and clear cached
@@ -1200,7 +1091,7 @@ impl WorkerSession {
     }
 
     /// Install an authorizer callback synchronously and clear cached
-    /// statements.
+    /// statements so all future prepares are checked by the new authorizer.
     pub(crate) fn set_authorizer_sync(
         &mut self,
         callback: sqlite_hooks::AuthorizerFn,
@@ -1237,21 +1128,23 @@ impl WorkerSession {
             .map_err(Error::from)
     }
 
+    /// Execute transaction control SQL under the query logger.
+    fn exec_logged(&self, sql: &str) -> Result<()> {
+        let _logger = self
+            .conn
+            .log_settings
+            .filter(LogSettings::is_enabled)
+            .map(|settings| QueryLogger::new(sql, settings));
+        self.conn.handle.exec(sql)
+    }
+
     /// Begin a transaction or nested savepoint synchronously on this worker.
     pub(crate) fn begin_sync(&mut self, behavior: TransactionBehavior) -> Result<()> {
         self.transaction_aborted = false;
         let _timeout = arm_timeout(self.timeout.as_deref());
         let depth = self.conn.transaction_depth;
         let sql = begin_sql(depth, behavior);
-        let res = {
-            let _logger = self
-                .conn
-                .log_settings
-                .filter(LogSettings::is_enabled)
-                .map(|settings| QueryLogger::new(&sql, settings));
-            self.conn.handle.exec(&sql)
-        }
-        .map(|_| {
+        let res = self.exec_logged(&sql).map(|()| {
             set_transaction_depth(&mut self.conn, &self.shared, depth + 1);
         });
         reconcile_transaction_depth(&mut self.conn, &self.shared, &mut self.transaction_aborted);
@@ -1268,16 +1161,7 @@ impl WorkerSession {
         let _timeout = arm_timeout(self.timeout.as_deref());
         let depth = self.conn.transaction_depth;
         let res = if depth > 0 {
-            let sql = commit_sql(depth);
-            let exec_res = {
-                let _logger = self
-                    .conn
-                    .log_settings
-                    .filter(LogSettings::is_enabled)
-                    .map(|settings| QueryLogger::new(&sql, settings));
-                self.conn.handle.exec(&sql)
-            };
-            exec_res.map(|_| {
+            self.exec_logged(&commit_sql(depth)).map(|()| {
                 set_transaction_depth(&mut self.conn, &self.shared, depth - 1);
             })
         } else {
@@ -1307,16 +1191,7 @@ impl WorkerSession {
         let _timeout = arm_timeout(self.timeout.as_deref());
         let depth = self.conn.transaction_depth;
         let res = if depth > 0 {
-            let sql = rollback_sql(depth);
-            let exec_res = {
-                let _logger = self
-                    .conn
-                    .log_settings
-                    .filter(LogSettings::is_enabled)
-                    .map(|settings| QueryLogger::new(&sql, settings));
-                self.conn.handle.exec(&sql)
-            };
-            exec_res.map(|_| {
+            self.exec_logged(&rollback_sql(depth)).map(|()| {
                 set_transaction_depth(&mut self.conn, &self.shared, depth - 1);
             })
         } else {
