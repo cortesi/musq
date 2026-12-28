@@ -303,7 +303,12 @@ impl WritableSandbox {
                 .check()
                 .and_then(|()| operation(&call, session, &mut phase));
             let result = result.map_err(|error| {
-                if !session.is_autocommit_sync() && session.rollback_sync().is_err() {
+                // This also ends a transaction that SQLite rolled back, so that
+                // the next operation can begin one.
+                if !matches!(
+                    session.rollback_sync(),
+                    Ok(()) | Err(Error::TransactionAborted)
+                ) {
                     call.access.abandoned.cancel();
                 }
                 if phase == Phase::Active {

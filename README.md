@@ -242,9 +242,10 @@ locals across `await`.
 
 `Connection::interrupt` cancels the statement that is currently running. An
 interrupted write inside a transaction rolls that transaction back, and the
-next `commit` or `rollback` returns `Error::TransactionAborted`. Later
-statements run normally. `Musq::statement_timeout` sets a per-statement
-deadline through `sqlite3_progress_handler`.
+next `commit` or `rollback` returns `Error::TransactionAborted`. A nested
+`begin` on that transaction returns it too. Later statements run normally.
+`Musq::statement_timeout` sets a per-statement deadline through
+`sqlite3_progress_handler`.
 
 <!-- snips: crates/musq/examples/readme_snippets.rs#transaction -->
 ```rust

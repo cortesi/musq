@@ -1771,8 +1771,10 @@ pub enum Error {
     WorkerCrashed,
     /// SQLite rolled back the explicit transaction.
     ///
-    /// The next `commit` or `rollback` on this connection returns this error
-    /// instead of running SQL at depth zero. Later statements run normally.
+    /// The `commit` or `rollback` of that transaction, and of each savepoint
+    /// that was open in it, returns this error instead of running SQL. Until
+    /// they have all ended, `begin` returns it too. Later statements run
+    /// normally.
     #[error("SQLite rolled back the transaction")]
     TransactionAborted,
     /// Attempted a write, mount, or migration on a read-only database host.

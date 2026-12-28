@@ -6,8 +6,9 @@ mod support;
 mod tests {
     use std::time::Duration;
 
+    use futures::FutureExt as _;
     use musq::{
-        Database, DatabaseOptions, Error, Musq, TransactionBehavior, TxnState,
+        Connection, Database, DatabaseOptions, Error, Musq, TransactionBehavior, TxnState,
         error::{ExtendedErrCode, PrimaryErrCode},
         query, query_scalar,
     };
@@ -185,6 +186,143 @@ mod tests {
         assert_eq!(
             query_scalar::<i64>("SELECT x FROM t")
                 .fetch_one(&conn)
+                .await?,
+            2
+        );
+        Ok(())
+    }
+
+    /// SQLite rolls back the open transaction and its savepoints.
+    async fn abort_transaction(conn: &Connection) {
+        let error = query("INSERT OR ROLLBACK INTO t VALUES (1)")
+            .execute(conn)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.as_sqlite().expect("constraint error").primary,
+            PrimaryErrCode::Constraint
+        );
+    }
+
+    /// Count the rows that the connection sees outside a transaction.
+    async fn count(conn: &Connection) -> anyhow::Result<i64> {
+        Ok(query_scalar("SELECT COUNT(*) FROM t")
+            .fetch_one(conn)
+            .await?)
+    }
+
+    #[tokio::test]
+    async fn a_nested_begin_does_not_hide_a_rolled_back_transaction() -> anyhow::Result<()> {
+        let mut conn = connection().await?;
+        query("CREATE TABLE t (x INTEGER UNIQUE)")
+            .execute(&conn)
+            .await?;
+
+        let mut outer = conn.begin().await?;
+        query("INSERT INTO t VALUES (1)").execute(&outer).await?;
+        abort_transaction(&outer).await;
+        // The caller handles the error and tries again in a savepoint.
+        assert!(matches!(
+            outer.begin().await,
+            Err(Error::TransactionAborted)
+        ));
+        assert!(
+            matches!(outer.commit().await, Err(Error::TransactionAborted)),
+            "the first insert is lost, so the commit must not succeed"
+        );
+        assert_eq!(count(&conn).await?, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn begin_works_again_after_each_aborted_guard_has_ended() -> anyhow::Result<()> {
+        let mut conn = connection().await?;
+        query("CREATE TABLE t (x INTEGER UNIQUE)")
+            .execute(&conn)
+            .await?;
+
+        let mut outer = conn.begin().await?;
+        query("INSERT INTO t VALUES (1)").execute(&outer).await?;
+        let mut middle = outer.begin().await?;
+        let inner = middle.begin().await?;
+        abort_transaction(&inner).await;
+        // A dropped guard, a commit and a rollback each end one guard.
+        drop(inner);
+        assert!(matches!(
+            middle.begin().await,
+            Err(Error::TransactionAborted)
+        ));
+        assert!(matches!(
+            middle.commit().await,
+            Err(Error::TransactionAborted)
+        ));
+        assert!(matches!(
+            outer.begin().await,
+            Err(Error::TransactionAborted)
+        ));
+        assert!(matches!(
+            outer.rollback().await,
+            Err(Error::TransactionAborted)
+        ));
+
+        let tx = conn.begin().await?;
+        query("INSERT INTO t VALUES (2)").execute(&tx).await?;
+        tx.commit().await?;
+        assert_eq!(count(&conn).await?, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_commit_ends_its_aborted_guard_once() -> anyhow::Result<()> {
+        let mut conn = connection().await?;
+        query("CREATE TABLE t (x INTEGER UNIQUE)")
+            .execute(&conn)
+            .await?;
+
+        for end_with_commit in [true, false].repeat(20) {
+            let mut outer = conn.begin().await?;
+            query("INSERT INTO t VALUES (1)").execute(&outer).await?;
+            let inner = outer.begin().await?;
+            abort_transaction(&inner).await;
+            // One poll queues the command. The drop then loses its reply.
+            if end_with_commit {
+                inner.commit().now_or_never();
+            } else {
+                inner.rollback().now_or_never();
+            }
+            assert!(matches!(
+                outer.commit().await,
+                Err(Error::TransactionAborted)
+            ));
+
+            let tx = conn.begin().await?;
+            assert!(!tx.is_autocommit().await?);
+            tx.rollback().await?;
+        }
+        assert_eq!(count(&conn).await?, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_pooled_connection_begins_again_after_an_aborted_transaction_drops()
+    -> anyhow::Result<()> {
+        let pool = Musq::new().max_connections(1).open_in_memory().await?;
+        query("CREATE TABLE t (x INTEGER UNIQUE)")
+            .execute(&pool)
+            .await?;
+
+        let mut tx = pool.begin().await?;
+        query("INSERT INTO t VALUES (1)").execute(&tx).await?;
+        abort_transaction(&tx).await;
+        assert!(matches!(tx.begin().await, Err(Error::TransactionAborted)));
+        drop(tx);
+
+        let tx = pool.begin().await?;
+        query("INSERT INTO t VALUES (2)").execute(&tx).await?;
+        tx.commit().await?;
+        assert_eq!(
+            query_scalar::<i64>("SELECT x FROM t")
+                .fetch_one(&pool)
                 .await?,
             2
         );

@@ -489,10 +489,11 @@ pub struct WorkerSession {
     /// Optional delta-based WAL checkpoint tracker (must drop after `conn`).
     wal_delta: Option<Box<WalDeltaCheckpoint>>,
     /// Skip the next drop-triggered rollback after a lost commit or rollback
-    /// ack.
+    /// ack: the lost reply had already ended the guard.
     ignore_next_start_rollback: bool,
-    /// Set when SQLite has rolled back an explicit transaction.
-    transaction_aborted: bool,
+    /// How many transaction guards are still open from a transaction that
+    /// SQLite rolled back. The tracked depth stays zero until each has ended.
+    aborted_guards: usize,
     /// Raw userdata pointer for the active `sqlite3_set_authorizer` callback.
     authorizer: Option<*mut c_void>,
 }
@@ -581,7 +582,7 @@ impl WorkerSession {
             timeout,
             wal_delta: None,
             ignore_next_start_rollback: false,
-            transaction_aborted: false,
+            aborted_guards: 0,
             authorizer: None,
         })
     }
@@ -853,7 +854,7 @@ impl WorkerSession {
             // Reset preserves the plan mode, including on an early exit.
             self.conn.statements.clear();
         }
-        reconcile_transaction_depth(&mut self.conn, &self.shared, &mut self.transaction_aborted);
+        reconcile_transaction_depth(&mut self.conn, &self.shared, &mut self.aborted_guards);
         result
     }
 
@@ -866,7 +867,7 @@ impl WorkerSession {
     ) {
         let _timeout = arm_timeout(self.timeout.as_deref());
         stream_rows(&mut self.conn, query, arguments, tx);
-        reconcile_transaction_depth(&mut self.conn, &self.shared, &mut self.transaction_aborted);
+        reconcile_transaction_depth(&mut self.conn, &self.shared, &mut self.aborted_guards);
         self.maybe_delta_wal_checkpoint();
     }
 
@@ -895,8 +896,8 @@ impl WorkerSession {
     /// Commit the current transaction or savepoint.
     fn commit(&mut self, tx: rendezvous_oneshot::Sender<Result<()>>) {
         let res = self.commit_sync();
-        let res_ok = res.is_ok();
-        if tx.blocking_send(res).is_err() && res_ok {
+        let ended = ends_guard(&res);
+        if tx.blocking_send(res).is_err() && ended {
             self.ignore_next_start_rollback = true;
         }
     }
@@ -909,12 +910,18 @@ impl WorkerSession {
         }
 
         let res = self.rollback_sync();
-        let res_ok = res.is_ok();
-        if let Some(tx) = tx
-            && tx.blocking_send(res).is_err()
-            && res_ok
-        {
-            self.ignore_next_start_rollback = true;
+        let ended = ends_guard(&res);
+        match tx {
+            Some(tx) => {
+                if tx.blocking_send(res).is_err() && ended {
+                    self.ignore_next_start_rollback = true;
+                }
+            }
+            // The guard is gone, so a failed rollback ends it too.
+            None if !ended => {
+                self.end_aborted_guard();
+            }
+            None => {}
         }
     }
 
@@ -1040,7 +1047,7 @@ impl WorkerSession {
             }
             Ok(())
         })();
-        reconcile_transaction_depth(&mut self.conn, &self.shared, &mut self.transaction_aborted);
+        reconcile_transaction_depth(&mut self.conn, &self.shared, &mut self.aborted_guards);
         res
     }
 
@@ -1061,7 +1068,7 @@ impl WorkerSession {
             self.conn.stats += handle.take_stats();
             out
         })();
-        reconcile_transaction_depth(&mut self.conn, &self.shared, &mut self.transaction_aborted);
+        reconcile_transaction_depth(&mut self.conn, &self.shared, &mut self.aborted_guards);
         res
     }
 
@@ -1070,7 +1077,7 @@ impl WorkerSession {
     pub(crate) fn prepare_sync(&mut self, sql: &str) -> Result<Prepared> {
         let _timeout = arm_timeout(self.timeout.as_deref());
         let res = prepare(&mut self.conn, sql);
-        reconcile_transaction_depth(&mut self.conn, &self.shared, &mut self.transaction_aborted);
+        reconcile_transaction_depth(&mut self.conn, &self.shared, &mut self.aborted_guards);
         res
     }
 
@@ -1086,7 +1093,7 @@ impl WorkerSession {
             }
             Ok(statements)
         })();
-        reconcile_transaction_depth(&mut self.conn, &self.shared, &mut self.transaction_aborted);
+        reconcile_transaction_depth(&mut self.conn, &self.shared, &mut self.aborted_guards);
         res
     }
 
@@ -1128,6 +1135,14 @@ impl WorkerSession {
             .map_err(Error::from)
     }
 
+    /// End one guard of a transaction that SQLite rolled back. Returns `false`
+    /// when no such guard is open.
+    const fn end_aborted_guard(&mut self) -> bool {
+        let aborted = self.aborted_guards > 0;
+        self.aborted_guards = self.aborted_guards.saturating_sub(1);
+        aborted
+    }
+
     /// Execute transaction control SQL under the query logger.
     fn exec_logged(&self, sql: &str) -> Result<()> {
         let _logger = self
@@ -1139,22 +1154,27 @@ impl WorkerSession {
     }
 
     /// Begin a transaction or nested savepoint synchronously on this worker.
+    ///
+    /// Refuse while a guard of a transaction that SQLite rolled back is open:
+    /// the caller asks for a savepoint in a transaction that is lost.
     pub(crate) fn begin_sync(&mut self, behavior: TransactionBehavior) -> Result<()> {
-        self.transaction_aborted = false;
+        if self.aborted_guards > 0 {
+            return Err(Error::TransactionAborted);
+        }
         let _timeout = arm_timeout(self.timeout.as_deref());
         let depth = self.conn.transaction_depth;
         let sql = begin_sql(depth, behavior);
         let res = self.exec_logged(&sql).map(|()| {
             set_transaction_depth(&mut self.conn, &self.shared, depth + 1);
         });
-        reconcile_transaction_depth(&mut self.conn, &self.shared, &mut self.transaction_aborted);
+        reconcile_transaction_depth(&mut self.conn, &self.shared, &mut self.aborted_guards);
         res
     }
 
     /// Commit the current transaction or release the nested savepoint
     /// synchronously on this worker.
     pub(crate) fn commit_sync(&mut self) -> Result<()> {
-        if self.transaction_aborted {
+        if self.end_aborted_guard() {
             return Err(Error::TransactionAborted);
         }
         debug_assert_depth_matches_autocommit(&self.conn);
@@ -1168,11 +1188,7 @@ impl WorkerSession {
             Ok(())
         };
         if res.is_err() {
-            reconcile_transaction_depth(
-                &mut self.conn,
-                &self.shared,
-                &mut self.transaction_aborted,
-            );
+            reconcile_transaction_depth(&mut self.conn, &self.shared, &mut self.aborted_guards);
         } else {
             debug_assert_depth_matches_autocommit(&self.conn);
             if depth == 1 {
@@ -1184,7 +1200,7 @@ impl WorkerSession {
 
     /// Roll back the current transaction or nested savepoint synchronously.
     pub(crate) fn rollback_sync(&mut self) -> Result<()> {
-        if self.transaction_aborted {
+        if self.end_aborted_guard() {
             return Err(Error::TransactionAborted);
         }
         debug_assert_depth_matches_autocommit(&self.conn);
@@ -1198,11 +1214,7 @@ impl WorkerSession {
             Ok(())
         };
         if res.is_err() {
-            reconcile_transaction_depth(
-                &mut self.conn,
-                &self.shared,
-                &mut self.transaction_aborted,
-            );
+            reconcile_transaction_depth(&mut self.conn, &self.shared, &mut self.aborted_guards);
         } else {
             debug_assert_depth_matches_autocommit(&self.conn);
         }
@@ -1651,15 +1663,22 @@ fn set_transaction_depth(conn: &mut ConnectionState, shared: &WorkerSharedState,
     shared.transaction_depth.store(depth, Ordering::Release);
 }
 
-/// Restore the tracked depth when SQLite rolls back the whole transaction.
+/// Return whether a commit or rollback with this result ended its guard.
+/// After any other error the guard is still open and rolls back on drop.
+const fn ends_guard(res: &Result<()>) -> bool {
+    matches!(res, Ok(()) | Err(Error::TransactionAborted))
+}
+
+/// Restore the tracked depth when SQLite rolls back the whole transaction, and
+/// record how many guards of it are still open.
 fn reconcile_transaction_depth(
     conn: &mut ConnectionState,
     shared: &WorkerSharedState,
-    transaction_aborted: &mut bool,
+    aborted_guards: &mut usize,
 ) {
     // SAFETY: The worker owns the live connection handle.
     if conn.transaction_depth > 0 && unsafe { ffi::get_autocommit(conn.handle.as_ptr()) } {
-        *transaction_aborted = true;
+        *aborted_guards = conn.transaction_depth;
         set_transaction_depth(conn, shared, 0);
     }
 }
@@ -2050,7 +2069,7 @@ mod tests {
             timeout: None,
             wal_delta: None,
             ignore_next_start_rollback: false,
-            transaction_aborted: false,
+            aborted_guards: 0,
             authorizer: None,
         };
 

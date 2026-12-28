@@ -378,6 +378,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_rollback_by_sqlite_leaves_the_writer_usable() -> anyhow::Result<()> {
+        let (_temp, path) = fixture()?;
+        let writer = open(&path).await?;
+        let options = SandboxQueryOptions::new();
+        execute(&writer, "CREATE TABLE items(n UNIQUE)").await?;
+        execute(&writer, "INSERT INTO items VALUES(1)").await?;
+        // SQLite ends the transaction of a standalone statement.
+        assert!(
+            execute(&writer, "INSERT OR ROLLBACK INTO items VALUES(1)")
+                .await
+                .is_err()
+        );
+        execute(&writer, "INSERT INTO items VALUES(2)").await?;
+        assert_eq!(count(&writer).await?, 2);
+
+        // SQLite ends an explicit transaction.
+        writer.begin(&options).await?;
+        execute(&writer, "INSERT INTO items VALUES(3)").await?;
+        assert!(
+            execute(&writer, "INSERT OR ROLLBACK INTO items VALUES(1)")
+                .await
+                .is_err()
+        );
+        assert!(writer.commit(&options).await.is_err());
+        writer.rollback().await?;
+        assert_eq!(count(&writer).await?, 2);
+        writer.begin(&options).await?;
+        execute(&writer, "INSERT INTO items VALUES(4)").await?;
+        writer.commit(&options).await?;
+        assert_eq!(count(&writer).await?, 3);
+        writer.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn revocation_prevents_commit_and_preserves_completed_writes() -> anyhow::Result<()> {
         let (_temp, path) = fixture()?;
         let options = SandboxQueryOptions::new();
