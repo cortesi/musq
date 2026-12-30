@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod tests {
     use std::{
+        future::pending,
         path::Path,
         sync::{
             Arc,
@@ -12,9 +13,9 @@ mod tests {
     };
 
     use musq::{
-        Error, Musq, QuerySurface, ReadOnlySandbox, SandboxBindings, SandboxCancellation,
-        SandboxError, SandboxQueryOptions, SandboxWorkLimits, SearchCorpus, SearchTokenizer, Text,
-        Value, WorkResource, query, query_as,
+        Error, JournalMode, Musq, Pool, QuerySurface, ReadOnlySandbox, SandboxBindings,
+        SandboxCancellation, SandboxError, SandboxQueryOptions, SandboxWorkLimits, SearchCorpus,
+        SearchTokenizer, Text, Value, WalCheckpointMode, WorkResource, query, query_as,
     };
 
     const PATHS: &str = "CREATE TEMP TABLE _visible_paths (
@@ -212,6 +213,106 @@ mod tests {
                 }
             })
         })
+    }
+
+    async fn host_reader(path: &Path) -> musq::Result<(Pool, ReadOnlySandbox)> {
+        let writer = Musq::new()
+            .create_if_missing(true)
+            .journal_mode(JournalMode::Wal)
+            .open(path)
+            .await?;
+        query(
+            "CREATE TABLE node(id INTEGER PRIMARY KEY,body TEXT);
+               INSERT INTO node VALUES (1,'old'),(2,'hidden')",
+        )
+        .execute(&writer)
+        .await?;
+        let surface = build("ok")
+            .private_views(HELPERS)
+            .public_views(PUBLIC)
+            .build()?;
+        Ok((writer, ReadOnlySandbox::from_surface(path, false, surface)))
+    }
+
+    #[tokio::test]
+    async fn finish_with_reads_private_membership_and_original_rows() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (writer, sandbox) = host_reader(&dir.path().join("finish.db")).await?;
+        let session = sandbox.read_session(&SandboxQueryOptions::new()).await?;
+        let sql =
+            "SELECT body FROM temp._visible_paths JOIN main.node ON node.id=node_id WHERE path=?";
+        let args = SandboxBindings::Positional(vec![text("/")]);
+        assert!(matches!(
+            session.query(sql, &args).await,
+            Err(Error::Sandbox(SandboxError::Denied(_)))
+        ));
+        let selected = session
+            .query("SELECT path FROM nodes", &SandboxBindings::None)
+            .await?;
+        query("UPDATE node SET body='new' WHERE id=1")
+            .execute(&writer)
+            .await?;
+        let path = selected.rows[0][0].text()?;
+        let (body,): (String,) = session
+            .finish_with(async |conn| {
+                let (read_only,): (bool,) = query_as("PRAGMA query_only").fetch_one(conn).await?;
+                assert!(read_only);
+                query_as(sql).bind(path).fetch_one(conn).await
+            })
+            .await??;
+        assert_eq!(body, "old");
+        writer
+            .wal_checkpoint(Some("main"), WalCheckpointMode::Truncate)
+            .await?;
+        let (actual,): (String,) = query_as("SELECT body FROM node WHERE id=1")
+            .fetch_one(&writer)
+            .await?;
+        assert_eq!(actual, "new");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn finish_with_rejects_replaced_snapshot() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (_writer, sandbox) = host_reader(&dir.path().join("replaced.db")).await?;
+        let session = sandbox.read_session(&SandboxQueryOptions::new()).await?;
+        let result = session
+            .finish_with(async |conn| {
+                query("COMMIT; BEGIN; SELECT * FROM main.node")
+                    .execute(conn)
+                    .await
+                    .unwrap();
+            })
+            .await;
+        assert!(result.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn finish_with_obeys_session_cancellation() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (writer, sandbox) = host_reader(&dir.path().join("cancel-read.db")).await?;
+        let token = SandboxCancellation::new();
+        let opts = SandboxQueryOptions::new().cancellation(token.clone());
+        let session = sandbox.read_session(&opts).await?;
+        session.query("SELECT 1", &SandboxBindings::None).await?;
+        query("INSERT INTO node VALUES(3,'new')")
+            .execute(&writer)
+            .await?;
+        let result = session
+            .finish_with(async |_| {
+                token.cancel();
+                pending::<()>().await
+            })
+            .await;
+        assert!(matches!(
+            result,
+            Err(Error::Sandbox(SandboxError::Cancelled))
+        ));
+        writer
+            .wal_checkpoint(Some("main"), WalCheckpointMode::Truncate)
+            .await?;
+        Ok(())
     }
 
     #[tokio::test]

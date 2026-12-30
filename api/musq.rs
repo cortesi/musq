@@ -3498,6 +3498,19 @@ impl ReadSession {
         options: &SandboxQueryOptions,
     ) -> crate::Result<SandboxQueryResult>;
 
+    /// Run a final trusted host read on the pinned snapshot, then close the
+    /// session. The callback borrows the query-only connection and can read
+    /// private tables. Use host SQL only and bind any values from the caller.
+    /// The host must check access to the rows it returns and handle its own
+    /// errors. The sandbox does not filter these rows or redact callback
+    /// errors.
+    ///
+    /// The session deadline, cancellation signal and work budget still apply.
+    /// The callback must leave the transaction open. This method returns an
+    /// error if the callback replaces the snapshot.
+    pub async fn finish_with<T>(self, read: impl AsyncFnOnce(&Connection) -> T)
+    -> crate::Result<T>;
+
     /// Describe all public relations and functions on this pinned source.
     pub async fn inventory(&self) -> crate::Result<SurfaceInventory>;
 

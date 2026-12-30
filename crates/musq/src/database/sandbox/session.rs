@@ -152,6 +152,33 @@ impl ReadSession {
             .map_err(|_| rejected(SandboxRejection::Surface))?
     }
 
+    /// Run a final trusted host read on the pinned snapshot, then close the
+    /// session. The callback borrows the query-only connection and can read
+    /// private tables. Use host SQL only and bind any values from the caller.
+    /// The host must check access to the rows it returns and handle its own
+    /// errors. The sandbox does not filter these rows or redact callback
+    /// errors.
+    ///
+    /// The session deadline, cancellation signal and work budget still apply.
+    /// The callback must leave the transaction open. This method returns an
+    /// error if the callback replaces the snapshot.
+    pub async fn finish_with<T>(self, read: impl AsyncFnOnce(&Connection) -> T) -> Result<T> {
+        let result = self
+            .run(async move |reader| {
+                // Ending the pinned transaction removes this savepoint.
+                let tx = reader.conn.begin().await?;
+                let value = read(&tx).await;
+                tx.rollback().await?;
+                verify_snapshot(&reader.conn).await?;
+                Ok(Ok(value))
+            })
+            .await;
+        let closed = self.close().await;
+        let value = result?;
+        closed?;
+        Ok(value)
+    }
+
     /// Only a clean verdict lets another call use the connection.
     async fn run<T>(
         &self,
