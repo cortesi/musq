@@ -40,6 +40,7 @@ mod database;
 mod debugfn;
 /// Decoding support for database values.
 pub mod decode;
+mod diagnostic;
 /// Encoding support for database values.
 pub mod encode;
 /// Error types and result helpers.
@@ -102,6 +103,7 @@ pub use crate::{
         TableBuilder, TreeKind, TreeStorage, ViewMetadata, WritableSandbox, ensure_no_live_wal,
         fleet_query, fleet_query_pinned, validate_single_statement,
     },
+    diagnostic::{StatementDiagnostic, StatementIssue},
     encode::Null,
     error::{
         BindingError, DecodeError, EncodeError, Error, ModuleError, Result, SandboxDenial,

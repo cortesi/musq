@@ -3714,6 +3714,15 @@ pub enum SandboxError {
     TargetChanged,
 }
 
+impl SandboxError {
+    /// Describe a caller error on a read-only sandbox. Supply the unmodified
+    /// statement, or an empty string when the text is unavailable. A host,
+    /// setup, execution or resource failure needs separate handling. Never
+    /// fall back to printing the underlying error to the caller.
+    #[must_use]
+    pub fn statement_diagnostic(&self, sql: &str) -> Option<StatementDiagnostic>;
+}
+
 /// Safe SQLite diagnostics for a sandbox operation.
 #[derive(Clone, Copy, Debug, Display, Eq, PartialEq, std::error::Error)]
 #[error("{kind} during {stage:?} ({primary})")]
@@ -4495,6 +4504,39 @@ pub struct SqliteRuntimeInfo {
     pub source_id: String,
     /// Compile options reported by the active SQLite runtime.
     pub compile_options: Vec<String>,
+}
+
+/// A statement error safe to show to the caller who submitted the SQL.
+/// Names come only from that caller's statement and parameter keys.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct StatementDiagnostic {
+    /// Category for the host's error code and optional suggestions.
+    pub issue: StatementIssue,
+    /// Description including a location if SQLite identified one.
+    pub message: String,
+    /// Zero-based byte offset in the submitted SQL.
+    pub offset: Option<usize>,
+    /// Optional advice independent of the host's schema.
+    pub hint: Option<&'static str>,
+}
+
+/// What the caller can correct in a sandbox statement.
+#[derive(Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum StatementIssue {
+    /// Invalid SQL or an invalid token.
+    Syntax,
+    /// The last part of the caller's column reference, when available.
+    UnknownColumn(Option<String>),
+    /// An unknown or disallowed function.
+    Function,
+    /// A missing or inaccessible relation.
+    Relation,
+    /// A write or administrative operation on a reader.
+    Write,
+    /// Invalid arguments, bindings, statement count or result shape.
+    Argument,
 }
 
 /// Work from SQLite statement counters. These diagnostics contain no SQL or
